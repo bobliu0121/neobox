@@ -1247,7 +1247,24 @@ pub fn mux_nbmusic_file(options: &NbmusicMuxOptions) -> Result<NbmusicMuxResult,
     file.extend_from_slice(&ebml);
     file.extend_from_slice(&segment);
 
-    std::fs::write(&options.output_path, &file).map_err(|e| format!("写入 .nbmusic 失败: {e}"))?;
+    // 先写同目录临时文件再替换：编辑工程时输出路径可能正是源文件，
+    // 直接覆盖写入若中途失败会把原文件截断成半成品。
+    let output_path = std::path::PathBuf::from(&options.output_path);
+    let temp_path = output_path.with_extension(format!(
+        "nbmusic.{}.part",
+        std::process::id()
+    ));
+    std::fs::write(&temp_path, &file).map_err(|e| format!("写入 .nbmusic 失败: {e}"))?;
+    if output_path.exists() {
+        if let Err(error) = std::fs::remove_file(&output_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("覆盖原 .nbmusic 失败: {error}"));
+        }
+    }
+    if let Err(error) = std::fs::rename(&temp_path, &output_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("保存 .nbmusic 失败: {error}"));
+    }
     let size = file.len() as u64;
 
     log::info!(
@@ -1770,6 +1787,7 @@ pub fn read_basic_metadata(path: &str) -> Result<(String, String, String, u64), 
 /// 把 `.nbmusic` 解成可编辑工程：音频 / 封面 / 字体落到临时目录，
 /// 字幕 Cue 与标签直接转为结构化 JSON，供编辑页面加载后再次 mux。
 pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
+    cleanup_stray_cover_files(path);
     let demux = demux_nbmusic(path)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1964,12 +1982,64 @@ fn pick_subtitle<'a>(
         .or_else(|| demux.subtitle_tracks.iter().find(|track| !track.cues.is_empty()))
 }
 
+/// `.nbmusic` 封面缓存目录：放在系统临时目录（%TEMP%），
+/// 封面只在显示期间使用，随系统临时文件清理自动回收，不占用 AppData 播放缓存。
+pub fn cover_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("neobox-nbmusic-cover")
+}
+
+/// 只允许把封面缓存写进系统临时目录或 %LOCALAPPDATA% 下的缓存目录。
+/// 用户音频/工程所在目录绝不能出现封面缓存文件。
+fn is_cache_like_dir(dir: &Path) -> bool {
+    let dir = dir.to_string_lossy().to_lowercase();
+    if dir.starts_with(&std::env::temp_dir().to_string_lossy().to_lowercase()) {
+        return true;
+    }
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|value| dir.starts_with(&value.to_lowercase()))
+        .unwrap_or(false)
+}
+
+/// 清理旧版本遗留在 `.nbmusic` 同目录的封面缓存（`{文件名}_cover.jpg` 等）。
+/// 这些文件属于历史 bug 产物，确认模式匹配后才删除。
+pub fn cleanup_stray_cover_files(path: &str) {
+    let source = Path::new(path);
+    let (Some(dir), Some(name)) = (
+        source.parent(),
+        source.file_name().and_then(|value| value.to_str()),
+    ) else {
+        return;
+    };
+    for ext in ["jpg", "jpeg", "png", "gif", "webp"] {
+        let candidate = dir.join(format!("{name}_cover.{ext}"));
+        if candidate.is_file() && std::fs::remove_file(&candidate).is_ok() {
+            log::info!("[NBMusic] 已清理同目录残留封面 {}", candidate.display());
+        }
+    }
+}
+
 fn write_cover_cache(
     cache_dir: &Path,
     cache_key: &str,
     cover: &Option<(String, Vec<u8>)>,
 ) -> Option<String> {
     let (mime, data) = cover.as_ref()?;
+
+    // 兜底守卫：任何调用方传进来的路径只要不是缓存/临时目录，一律改写回临时目录，
+    // 避免把封面缓存写进用户放 .nbmusic 的文件夹。
+    let fallback_dir;
+    let cache_dir = if is_cache_like_dir(cache_dir) {
+        cache_dir
+    } else {
+        fallback_dir = cover_cache_dir();
+        log::warn!(
+            "[NBMusic] 拒绝在非缓存目录写封面：{}，改写到 {}",
+            cache_dir.display(),
+            fallback_dir.display()
+        );
+        fallback_dir.as_path()
+    };
 
     // 播放缓存不落 PNG：PNG 封面解码后统一转成 JPEG 写入。
     // 这样播放/导入 `.nbmusic` 时缓存目录只会有 jpg，不会每次生成大体积 png。
@@ -2009,6 +2079,7 @@ fn write_cover_cache(
         ("jpg", data.as_slice())
     };
 
+    let _ = std::fs::create_dir_all(cache_dir);
     let path = cache_dir.join(format!("{cache_key}_cover.{ext}"));
     let intact = std::fs::metadata(&path)
         .map(|meta| meta.len() == bytes.len() as u64)
@@ -2034,6 +2105,7 @@ pub fn extract_playable_audio(
     cache_dir: &Path,
     cache_key: &str,
 ) -> Result<(String, Option<String>, u64), String> {
+    cleanup_stray_cover_files(path);
     let demux = demux_nbmusic(path)?;
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("创建播放缓存目录失败: {e}"))?;
 
@@ -2070,7 +2142,7 @@ pub fn extract_playable_audio(
         extract_single_track_playable(audio, &demux, cache_dir, cache_key)?
     };
 
-    let cover_path = write_cover_cache(cache_dir, cache_key, &demux.cover);
+    let cover_path = write_cover_cache(&cover_cache_dir(), cache_key, &demux.cover);
 
     // 字体缓存：为后续字幕渲染预留，失败不影响播放。
     for (index, font) in demux.fonts.iter().enumerate() {
@@ -2080,6 +2152,159 @@ pub fn extract_playable_audio(
     }
 
     Ok((playable.to_string_lossy().to_string(), cover_path, demux.duration_ms))
+}
+
+// ─────────────────── 多音轨播放：列出 / 切换音轨 ───────────────────
+
+/// 可播放音轨选项（前端音轨选择器用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicAudioTrackOption {
+    pub index: usize,
+    pub uid: String,
+    pub codec: String,
+    pub sample_rate: f64,
+    pub channels: u64,
+    pub language: String,
+    pub title: String,
+    pub default: bool,
+    pub dual_role: Option<String>,
+}
+
+pub fn list_audio_tracks(path: &str) -> Result<Vec<NbmusicAudioTrackOption>, String> {
+    let demux = demux_nbmusic(path)?;
+    if demux.audio_tracks.is_empty() {
+        return Err(".nbmusic 没有可用音频轨".to_string());
+    }
+    Ok(demux
+        .audio_tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| NbmusicAudioTrackOption {
+            index,
+            uid: track.uid.clone(),
+            codec: track.codec_id.clone(),
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+            language: track.language.clone(),
+            title: track.title.clone(),
+            default: track.default,
+            dual_role: track.dual_role.clone(),
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicTrackPlayback {
+    pub play_path: String,
+    pub duration_ms: u64,
+    pub lyrics: String,
+    /// 实际播放的音轨序号；null 表示双声道混音/默认轨
+    pub track_index: Option<usize>,
+}
+
+/// 单条音轨对应的字幕：优先按 dualSide 标记找同侧字幕轨；
+/// 旧文件没有 dualSide 时，按该音轨在左右对中的位置对应字幕轨顺序
+/// （两条字幕轨都是 roles=[original]、语言一致，否则会一律取到左侧字幕）。
+fn single_track_lrc(demux: &NbmusicDemux, track: &DemuxAudioTrack) -> String {
+    let side = track.dual_role.as_deref();
+    let by_side = side.and_then(|side| {
+        demux
+            .subtitle_tracks
+            .iter()
+            .find(|subtitle| !subtitle.cues.is_empty() && subtitle.dual_side.as_deref() == Some(side))
+    });
+    let by_order = if by_side.is_none() {
+        dual_audio_tracks(demux).and_then(|(left, right)| {
+            let subtitles = dual_subtitle_tracks(demux);
+            if subtitles.len() < 2 {
+                return None;
+            }
+            if left.uid == track.uid {
+                Some(subtitles[0])
+            } else if right.uid == track.uid {
+                Some(subtitles[1])
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let chosen = by_side
+        .or(by_order)
+        .or_else(|| pick_subtitle(demux, track))
+        .or_else(|| {
+            demux
+                .subtitle_tracks
+                .iter()
+                .find(|subtitle| !subtitle.cues.is_empty())
+        });
+    chosen
+        .map(|subtitle| subtitle_lrc_from_cues(&subtitle.cues))
+        .unwrap_or_default()
+}
+
+/// 解出指定音轨（None = 双声道混音/默认轨）的可播放文件与配套字幕。
+/// 选中单轨时缓存文件名带 `.t{index}` 后缀，与导入时的混音缓存互不覆盖。
+pub fn prepare_track_playback(
+    path: &str,
+    cache_dir: &Path,
+    cache_key: &str,
+    track_index: Option<usize>,
+) -> Result<NbmusicTrackPlayback, String> {
+    let demux = demux_nbmusic(path)?;
+    std::fs::create_dir_all(cache_dir).map_err(|e| format!("创建播放缓存目录失败: {e}"))?;
+    if demux.audio_tracks.is_empty() {
+        return Err(".nbmusic 没有可用音频轨".to_string());
+    }
+
+    match track_index {
+        Some(index) => {
+            let track = demux
+                .audio_tracks
+                .get(index)
+                .ok_or_else(|| format!("音轨序号超出范围：{index}"))?;
+            let playable = write_track_playable(
+                track,
+                demux.duration_ms,
+                cache_dir,
+                &format!("{cache_key}.t{index}"),
+            )?;
+            Ok(NbmusicTrackPlayback {
+                play_path: playable.to_string_lossy().to_string(),
+                duration_ms: demux.duration_ms,
+                lyrics: single_track_lrc(&demux, track),
+                track_index: Some(index),
+            })
+        }
+        None => {
+            let (playable, lyrics) = if dual_audio_tracks(&demux).is_some() {
+                (
+                    build_dual_stereo_playable(&demux, cache_dir, cache_key)?,
+                    dual_subtitle_lrc(&demux),
+                )
+            } else {
+                let track = demux
+                    .audio_tracks
+                    .iter()
+                    .find(|track| track.default)
+                    .or_else(|| demux.audio_tracks.first())
+                    .ok_or_else(|| ".nbmusic 没有可用音频轨".to_string())?;
+                (
+                    write_track_playable(track, demux.duration_ms, cache_dir, cache_key)?,
+                    single_track_lrc(&demux, track),
+                )
+            };
+            Ok(NbmusicTrackPlayback {
+                play_path: playable.to_string_lossy().to_string(),
+                duration_ms: demux.duration_ms,
+                lyrics,
+                track_index: None,
+            })
+        }
+    }
 }
 
 fn audio_codec_extension(codec_id: &str) -> Result<(&'static str, bool), String> {
@@ -2431,11 +2656,12 @@ pub fn subtitle_lrc_from_path(path: &str) -> Result<String, String> {
 
 pub fn extract_cover_to_cache(
     path: &str,
-    cache_dir: &Path,
+    _cache_dir: &Path,
     cache_key: &str,
 ) -> Option<String> {
     let demux = demux_nbmusic(path).ok()?;
-    write_cover_cache(cache_dir, cache_key, &demux.cover)
+    // 封面统一写系统临时目录，忽略调用方传入的持久缓存目录
+    write_cover_cache(&cover_cache_dir(), cache_key, &demux.cover)
 }
 
 // ─────────────────────────── Tauri 命令 ───────────────────────────
@@ -2459,6 +2685,35 @@ pub async fn load_nbmusic_project(path: String) -> Result<NbmusicProject, String
     tauri::async_runtime::spawn_blocking(move || load_nbmusic_project_file(&path))
         .await
         .map_err(|error| format!("NBMusic 编辑工程解包异常: {error}"))?
+}
+
+#[tauri::command]
+pub async fn nbmusic_list_audio_tracks(path: String) -> Result<Vec<NbmusicAudioTrackOption>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_audio_tracks(&path))
+        .await
+        .map_err(|error| format!("NBMusic 音轨枚举任务异常: {error}"))?
+}
+
+#[tauri::command]
+pub async fn nbmusic_select_audio_track(
+    app: tauri::AppHandle,
+    path: String,
+    track_index: Option<usize>,
+) -> Result<NbmusicTrackPlayback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let audio_path = std::path::Path::new(&path);
+        if !audio_path.is_file() {
+            return Err(format!("文件不存在：{path}"));
+        }
+        let play_dir = crate::music::play_cache_dir(&app)?;
+        let id = std::fs::canonicalize(audio_path)
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.clone());
+        let cache_key = crate::music::playback_cache_key(audio_path, &id);
+        prepare_track_playback(&path, &play_dir, &cache_key, track_index)
+    })
+    .await
+    .map_err(|error| format!("NBMusic 音轨切换任务异常: {error}"))?
 }
 
 fn contains_cjk(text: &str) -> bool {

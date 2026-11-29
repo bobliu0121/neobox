@@ -18,11 +18,18 @@ import { useDynamicIsland } from "@/components/ui/dynamic-island";
 import { useTranslation } from "react-i18next";
 import { store } from "@/lib/store";
 import { useAppStartup } from "@/contexts/app-startup-context";
-import { fetchLatestRelease, compareVersions, type ReleaseInfo } from "@/lib/update-checker";
+import {
+  fetchLatestRelease,
+  compareVersions,
+  type ReleaseInfo,
+  type UpdateSource,
+} from "@/lib/update-checker";
 import { IS_STORE_BUILD } from "@/lib/build-flags";
 
-const CURRENT_VERSION = "v1.4.1";
+const CURRENT_VERSION = "v1.4.2";
 const AUTO_UPDATE_KEY = "neobox_auto_update";
+const UPDATE_SOURCE_KEY = "neobox_update_source";
+const DEFAULT_UPDATE_SOURCE: UpdateSource = "gitee";
 /** 灵动岛更新下载岛的固定 id */
 const UPDATE_ISLAND_ID = "update-download";
 
@@ -37,6 +44,8 @@ interface UpdateContextValue {
   isModalOpen: boolean;
   autoUpdateEnabled: boolean;
   setAutoUpdateEnabled: (value: boolean) => Promise<void>;
+  updateSource: UpdateSource;
+  setUpdateSource: (value: UpdateSource) => Promise<void>;
   openModal: () => void;
   closeModal: () => void;
   toggleModal: () => void;
@@ -68,6 +77,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const [isChecking, setIsChecking] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [autoUpdateLoaded, setAutoUpdateLoaded] = useState(false);
+  const [updateSource, setUpdateSourceState] = useState<UpdateSource>(DEFAULT_UPDATE_SOURCE);
+  const [updateSourceLoaded, setUpdateSourceLoaded] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0); // 目标进度
   const [displayProgress, setDisplayProgress] = useState(0); // 平滑显示的进度
   const [isDownloadComplete, setIsDownloadComplete] = useState(false);
@@ -77,6 +88,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const downloadStartedRef = useRef(false);
   const autoUpdateLoadedRef = useRef(false);
   const autoUpdateEnabledRef = useRef(true);
+  const updateSourceLoadedRef = useRef(false);
+  const updateSourceRef = useRef<UpdateSource>(DEFAULT_UPDATE_SOURCE);
   const downloadCancelledRef = useRef(false);
   const isDownloadingRef = useRef(false);
   const targetProgressRef = useRef(0);
@@ -132,6 +145,46 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     })();
   }, []);
 
+  // 读取更新源设置（默认 Gitee 优先，GitHub 备用）
+  useEffect(() => {
+    (async () => {
+      let v: UpdateSource = DEFAULT_UPDATE_SOURCE;
+      try {
+        const raw = await store.get<unknown>(UPDATE_SOURCE_KEY);
+        if (raw === "github" || raw === "gitee") {
+          v = raw;
+        } else {
+          const ls = localStorage.getItem(UPDATE_SOURCE_KEY);
+          if (ls === "github" || ls === "gitee") {
+            v = ls;
+          }
+        }
+      } catch (error) {
+        console.error("Failed to load update source setting:", error);
+      } finally {
+        setUpdateSourceState(v);
+        updateSourceRef.current = v;
+        updateSourceLoadedRef.current = true;
+        setUpdateSourceLoaded(true);
+      }
+    })();
+  }, []);
+
+  // 监听更新源设置变更广播（设置页等同步）
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<UpdateSource>).detail;
+      if (detail === "github" || detail === "gitee") {
+        setUpdateSourceState(detail);
+        updateSourceRef.current = detail;
+      }
+    };
+    window.addEventListener("update-source-setting-changed", handler as EventListener);
+    return () => {
+      window.removeEventListener("update-source-setting-changed", handler as EventListener);
+    };
+  }, []);
+
   // 监听静默更新设置变更广播（设置页等同步）
   useEffect(() => {
     const handler = (e: Event) => {
@@ -151,6 +204,9 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     autoUpdateEnabledRef.current = autoUpdateEnabled;
   }, [autoUpdateEnabled]);
+  useEffect(() => {
+    updateSourceRef.current = updateSource;
+  }, [updateSource]);
   useEffect(() => {
     isDownloadingRef.current = isDownloading;
   }, [isDownloading]);
@@ -211,6 +267,19 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       toast.closePersistent(UPDATE_ISLAND_ID);
     }
   }, [toast]);
+
+  const setUpdateSource = useCallback(async (value: UpdateSource) => {
+    setUpdateSourceState(value);
+    updateSourceRef.current = value;
+    localStorage.setItem(UPDATE_SOURCE_KEY, value);
+    window.dispatchEvent(new CustomEvent("update-source-setting-changed", { detail: value }));
+    try {
+      await store.set(UPDATE_SOURCE_KEY, value);
+      await store.save();
+    } catch (error) {
+      console.error("Failed to save update source setting:", error);
+    }
+  }, []);
 
   // 下载进度事件：后端已按 200ms 节流，此处直接更新目标值，并静默同步灵动岛进度
   useEffect(() => {
@@ -322,9 +391,12 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           release.assets.find((a) => /\.(msi|exe)$/i.test(a.name));
         if (asset) {
           const downloadUrl = asset.browser_download_url;
-          // 根据文件大小自动选择线程数（16-256）
+          // 根据文件大小自动选择线程数（16-256）；Gitee 接口不返回 size 时交给后端探测后自动决定
           const sizeMB = asset.size / (1024 * 1024);
-          const maxSegments = Math.min(256, Math.max(16, Math.round(sizeMB / 5) * 16));
+          const maxSegments =
+            asset.size > 0
+              ? Math.min(256, Math.max(16, Math.round(sizeMB / 5) * 16))
+              : 0;
           // 获取 exe 所在目录，下载更新包到同目录
           const exeDir = await invoke<string>("get_exe_dir");
           // 调用内置下载器（加速器）下载更新包
@@ -468,11 +540,12 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     if (getCurrentWindow().label !== "main") return;
     if (!isStartupComplete) return;
     if (!autoUpdateLoaded) return;
+    if (!updateSourceLoaded) return;
     if (downloadStartedRef.current) return;
 
     (async () => {
       try {
-        const release = await fetchLatestRelease();
+        const release = await fetchLatestRelease(updateSourceRef.current);
         if (release) {
           const found = compareVersions(CURRENT_VERSION, release.tag_name);
           if (found) {
@@ -490,7 +563,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         console.error("[Update] 启动更新检查失败:", error);
       }
     })();
-  }, [isStartupComplete, autoUpdateLoaded, startDownload]);
+  }, [isStartupComplete, autoUpdateLoaded, updateSourceLoaded, startDownload]);
 
   // 托盘"检查更新"事件
   useEffect(() => {
@@ -505,7 +578,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 
       setTimeout(async () => {
         // 等待静默更新设置加载完成，避免竞态误用默认值（true）
-        while (!autoUpdateLoadedRef.current) {
+        while (!autoUpdateLoadedRef.current || !updateSourceLoadedRef.current) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
         // 静默更新已关闭：托盘检查不再下载、不再弹窗，仅提示已关闭
@@ -524,7 +597,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           return;
         }
         try {
-          const release = await fetchLatestRelease();
+          const release = await fetchLatestRelease(updateSourceRef.current);
           if (release) {
             const found = compareVersions(CURRENT_VERSION, release.tag_name);
             if (found) {
@@ -572,7 +645,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     }
     setIsChecking(true);
     try {
-      const release = await fetchLatestRelease();
+      const release = await fetchLatestRelease(updateSourceRef.current);
       if (release) {
         const found = compareVersions(CURRENT_VERSION, release.tag_name);
         if (found) {
@@ -617,7 +690,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     if (isDownloading || isDownloadComplete) return;
     let release = latestRelease;
     if (!release) {
-      release = await fetchLatestRelease();
+      release = await fetchLatestRelease(updateSourceRef.current);
     }
     if (!release) {
       toast({
@@ -683,6 +756,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       isModalOpen,
       autoUpdateEnabled,
       setAutoUpdateEnabled,
+      updateSource,
+      setUpdateSource,
       openModal,
       closeModal,
       toggleModal,
@@ -702,6 +777,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       isModalOpen,
       autoUpdateEnabled,
       setAutoUpdateEnabled,
+      updateSource,
+      setUpdateSource,
       openModal,
       closeModal,
       toggleModal,

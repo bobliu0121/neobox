@@ -36,6 +36,27 @@ interface QishuiDepsStatusPayload {
   downloading: boolean;
 }
 
+/** `.nbmusic` 可选音轨（对应 Rust 端 NbmusicAudioTrackOption） */
+export interface NbmusicAudioTrackOption {
+  index: number;
+  uid: string;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  language: string;
+  title: string;
+  default: boolean;
+  dualRole: string | null;
+}
+
+/** `.nbmusic` 音轨切换结果（对应 Rust 端 NbmusicTrackPlayback） */
+interface NbmusicTrackPlaybackPayload {
+  playPath: string;
+  durationMs: number;
+  lyrics: string;
+  trackIndex: number | null;
+}
+
 // 模块级：无版权自动跳过控制
 let isAutoSkipping = false;
 let unplayableSkipCount = 0;
@@ -217,6 +238,12 @@ interface MusicState {
   // 键盘媒体键控制内置播放器（设置 → 高级 → 媒体键控制）
   mediaKeysEnabled: boolean;
 
+  // .nbmusic 多音轨：可选音轨列表（null = 当前歌曲无需选择）与当前选中音轨（null = 双声道混音/默认轨）
+  nbmusicTracks: NbmusicAudioTrackOption[] | null;
+  nbmusicTrackIndex: number | null;
+  /** 选中单轨后的专属字幕（可能为空），用于阻止容器整轨字幕覆盖 */
+  nbmusicTrackLyrics: Lyrics | null;
+
   // Toast 通知
   musicToast: { type: "warning" | "success" | "error"; message: string } | null;
 
@@ -297,6 +324,10 @@ interface MusicState {
   loadHeartbeatSongs: (baseSong: Song | null) => Promise<void>;
   setPlaybackQuality: (quality: PlaybackQuality) => Promise<void>;
   setLyricsFontSize: (size: number) => Promise<void>;
+  /** 读取当前 `.nbmusic` 的音轨列表（仅多音轨时填充，单轨清空） */
+  loadNbmusicTracks: (song: Song | null) => Promise<void>;
+  /** 切换 `.nbmusic` 播放音轨；null 表示双声道混音/默认轨 */
+  selectNbmusicTrack: (trackIndex: number | null) => Promise<void>;
   setLyricsHighlightColor: (color: string) => Promise<void>;
   setVinylColorMode: (mode: "auto" | "custom") => Promise<void>;
   setVinylCustomColor: (color: string) => Promise<void>;
@@ -1124,6 +1155,9 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   dynamicEnabled: false,
   coverFilmEffect: false,
   mediaKeysEnabled: true,
+  nbmusicTracks: null,
+  nbmusicTrackIndex: null,
+  nbmusicTrackLyrics: null,
   proxyPort: 0,
 
   qishuiQrOpen: false,
@@ -2108,6 +2142,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
     set({ currentSong: song, currentTime: 0, duration: 0, isPlaying: false });
     get().loadLyricsForSong(song);
+    // `.nbmusic` 多音轨：读取可选音轨列表，供播放器音轨选择器使用（单轨会自动清空）
+    void get().loadNbmusicTracks(song);
     // 心动模式：仅对"我喜欢"歌单生效。
     // 用户手动播放（传入 queue）且队列非"我喜欢"歌单时自动降级为随机播放；
     // 心动模式自动续播（不传 queue）不触发降级，保证相似歌曲连续播放
@@ -2802,6 +2838,78 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         console.error("Failed to switch quality:", e);
         notifyQishuiDepsMissing(e);
       }
+    }
+  },
+
+  loadNbmusicTracks: async (song) => {
+    const path = song && song.provider === "local" ? song._localPath || song.hash || "" : "";
+    if (!path || !/\.nbmusic$/i.test(path)) {
+      if (get().nbmusicTracks !== null) set({ nbmusicTracks: null, nbmusicTrackIndex: null, nbmusicTrackLyrics: null });
+      return;
+    }
+    try {
+      const tracks = await invoke<NbmusicAudioTrackOption[]>("nbmusic_list_audio_tracks", { path });
+      // 单轨工程没有可选项，直接清空，播放器不显示音轨入口
+      set({
+        nbmusicTracks: tracks.length > 1 ? tracks : null,
+        nbmusicTrackIndex: null,
+      });
+    } catch (e) {
+      console.warn("[Music] 读取 .nbmusic 音轨失败:", e);
+      set({ nbmusicTracks: null, nbmusicTrackIndex: null, nbmusicTrackLyrics: null });
+    }
+  },
+
+  selectNbmusicTrack: async (trackIndex) => {
+    const state = get();
+    const song = state.currentSong;
+    if (!song || song.provider !== "local") return;
+    const rawPath = song._localPath || song.hash || "";
+    if (!rawPath) return;
+
+    const audio = state.audioRef;
+    const resumeAt = audio?.currentTime ?? state.currentTime ?? 0;
+    const wasPlaying = !!audio && !audio.paused;
+
+    try {
+      const result = await invoke<NbmusicTrackPlaybackPayload>("nbmusic_select_audio_track", {
+        path: rawPath,
+        trackIndex,
+      });
+      const trackLyrics: Lyrics | null = result.lyrics.trim() ? { lyric: result.lyrics } : null;
+      // 只改当前歌曲的播放路径：不写入本地曲库，避免把临时选择持久化成默认音轨
+      set((st) => ({
+        currentSong:
+          st.currentSong && st.currentSong.id === song.id
+            ? { ...st.currentSong, _localPlayPath: result.playPath }
+            : st.currentSong,
+        nbmusicTrackIndex: result.trackIndex ?? null,
+        nbmusicTrackLyrics: trackLyrics,
+        currentLyrics: trackLyrics,
+        currentLyricsSongId: song.id,
+        duration: result.durationMs > 0 ? result.durationMs / 1000 : st.duration,
+      }));
+      pushSmtc(true);
+      if (get().desktopLyricsVisible) get().emitDesktopLyricsData();
+
+      if (audio) {
+        audio.src = convertFileSrc(result.playPath);
+        audio.volume = get().volume;
+        const resume = () => {
+          try {
+            audio.currentTime = resumeAt;
+          } catch {
+            /* 元数据尚未就绪时忽略，交给播放器按 0 开始 */
+          }
+          if (wasPlaying) void audio.play().catch(() => {});
+        };
+        if (audio.readyState >= 1) resume();
+        else audio.addEventListener("loadedmetadata", resume, { once: true });
+        audio.load();
+      }
+    } catch (e) {
+      console.error("[Music] 切换 .nbmusic 音轨失败:", e);
+      set({ musicToast: { type: "warning", message: `切换音轨失败：${String(e)}` } });
     }
   },
 
@@ -3710,11 +3818,25 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   loadLyricsForSong: async (song) => {
     // 本地导入歌曲：读取同目录的同名 .lrc 歌词文件
     if (song.provider === "local") {
+      const localPath = song._localPath || song.hash || "";
+      // `.nbmusic` 手动切过音轨：容器内置缓存字幕是整首/双声道版本，
+      // 重新读取会把单轨字幕覆盖回去，导致字幕与正在播放的音轨对不上
+      if (
+        get().nbmusicTrackIndex !== null
+        && get().currentSong?.id === song.id
+        && /\.nbmusic$/i.test(localPath)
+      ) {
+        set({
+          loadingLyrics: false,
+          currentLyrics: get().nbmusicTrackLyrics,
+          currentLyricsSongId: song.id,
+        });
+        return;
+      }
       // 加载期间清空归属标记，避免用残留的旧歌词（切歌时 currentLyrics 不立即清空）误判布局
       set({ loadingLyrics: true, currentLyricsSongId: null });
       try {
         let hasLyric = false;
-        const localPath = song._localPath || song.hash || "";
         if (localPath) {
           const lrcText = await invoke<string>("get_local_lyric", { path: localPath });
           if (lrcText && lrcText.trim()) {

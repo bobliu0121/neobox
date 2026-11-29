@@ -10,7 +10,7 @@
 
 import { useEffect, useRef, useState, memo, useMemo } from "react";
 import type { KaraokeLine } from "@/types/music";
-import { getLineProgress, calculateScrollOffset } from "@/lib/karaoke-lyrics";
+import { getLineProgress, calculateScrollOffset, getDualRightText } from "@/lib/karaoke-lyrics";
 
 interface LyricsCanvasProps {
   lines: KaraokeLine[];
@@ -207,7 +207,7 @@ function ActiveKaraokeLine({
 }
 
 function buildRightLine(line: KaraokeLine): KaraokeLine | null {
-  const text = line.dual && line.translation ? line.translation.trim() : "";
+  const text = getDualRightText(line);
   if (!text) return null;
   return {
     ...line,
@@ -351,17 +351,25 @@ function LyricsCanvasInner({
           </div>
         </div>
       ) : (
-        <ActiveKaraokeLine
-          line={currentLine}
-          nextLine={nextLine}
-          currentTime={currentTime}
-          fontSize={fontSize}
-          fontFamily={fontFamily}
-          highlightColor={highlightColor}
-          baseColor={baseColor}
-          isPlaying={isPlaying}
-          showTranslation={showTranslation}
-        />
+        <div
+          style={{
+            width: "100%",
+            display: "flex",
+            justifyContent: "center",
+          }}
+        >
+          <ActiveKaraokeLine
+            line={currentLine}
+            nextLine={nextLine}
+            currentTime={currentTime}
+            fontSize={fontSize}
+            fontFamily={fontFamily}
+            highlightColor={highlightColor}
+            baseColor={baseColor}
+            isPlaying={isPlaying}
+            showTranslation={showTranslation && !currentLine.dual}
+          />
+        </div>
       )}
 
       {lineCount === 2 && nextLine && (
@@ -388,7 +396,7 @@ function LyricsCanvasInner({
           ) : (
             <>
               <PreviewLine text={nextLine.text} fontSize={fontSize} fontFamily={fontFamily} baseColor={baseColor} />
-              {showTranslation && nextLine.translation && (
+              {showTranslation && !nextLine.dual && nextLine.translation && (
                 <span
                   style={{
                     display: "block",

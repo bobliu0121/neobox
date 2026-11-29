@@ -21,6 +21,7 @@ import { useEffect, useRef, useState, memo } from "react";
 import { Box, Text, Spinner, VStack } from "@chakra-ui/react";
 import { Music as MusicIcon } from "lucide-react";
 import type { KaraokeLine } from "@/types/music";
+import { getDualRightText } from "@/lib/karaoke-lyrics";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
 
 // 动画时长（ms）：旧句退场与新句入场并行播放，入场最晚 800ms（重影）
@@ -153,6 +154,8 @@ function ImmersiveLyricsViewInner({
   // 切歌标记：lines 变化后等待新歌 currentTime 回落再恢复更新
   const waitingForNewSongRef = useRef(false);
   const lastCurrentTimeRef = useRef(0);
+  // 等待起点：同一首歌换音轨时 currentTime 会跳到更大的值，超宽限窗后必须恢复跟随
+  const waitingSinceRef = useRef(0);
 
   // 监听容器高度，歌词字号随窗口缩放
   useEffect(() => {
@@ -170,11 +173,16 @@ function ImmersiveLyricsViewInner({
   const startEnter = (idx: number) => {
     const line = linesRef.current[idx];
     const raw = (line?.text || "").trim();
+    const dualRight = line ? getDualRightText(line) : null;
     setDisplay({
       index: idx,
       text: raw || "♪ ♪ ♪",
-      translation: line?.translation?.trim() || undefined,
-      dual: Boolean(line?.dual && line?.translation?.trim()),
+      // 双声道行不把 translation 当普通翻译渲染：相同则丢弃，不同则只在左右分列分支使用
+      translation: line?.dual
+        ? dualRight ?? undefined
+        : line?.translation?.trim() || undefined,
+      // 左右字幕相同时 getDualRightText 返回 null，按单行居中渲染
+      dual: Boolean(dualRight),
       phase: "enter",
       // 转动 / 字符靠拢 随机二选一（与字数无关）
       anim: Math.random() < 0.5 ? "rotate" : "spread",
@@ -195,6 +203,7 @@ function ImmersiveLyricsViewInner({
     if (enterTimerRef.current) { clearTimeout(enterTimerRef.current); enterTimerRef.current = null; }
     if (audioRef) lastCurrentTimeRef.current = audioRef.currentTime;
     waitingForNewSongRef.current = true;
+    waitingSinceRef.current = Date.now();
   }, [lines]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 组件卸载：清理全部定时器
@@ -227,12 +236,13 @@ function ImmersiveLyricsViewInner({
 
       // 切歌后等待 currentTime 回落到较小值（新歌曲从 0 开始播放）
       if (waitingForNewSongRef.current) {
-        if (Math.abs(t - lastCurrentTimeRef.current) < 0.5) {
+        const last = lastCurrentTimeRef.current;
+        const expired = Date.now() - waitingSinceRef.current > 1200;
+        if (Math.abs(t - last) < 0.5 || t < last - 1 || t > last + 5 || expired) {
           waitingForNewSongRef.current = false;
-        } else if (t > 2.0 && t >= lastCurrentTimeRef.current - 1) {
+        } else {
           return;
         }
-        waitingForNewSongRef.current = false;
       }
 
       // 提前切换：距下一句开始不足 LEAD_MS 时直接预切换到下一句，
@@ -310,9 +320,15 @@ function ImmersiveLyricsViewInner({
     : "0 2px 28px rgba(0,0,0,0)";
   const fgSubColor = isLightText ? "rgba(31,36,48,0.55)" : "rgba(255,255,255,0.55)";
 
-  // 前景主歌词字号：跟随窗口高度缩放（约 11% 容器高），并考虑歌词字号设置
-  const fgFromView = Math.round(viewH * 0.11);
-  const fgSize = Math.min(84, Math.max(30, fgFromView, Math.round(baseFontSize * 1.7)));
+  // 前景主歌词字号：跟随窗口高度缩放（约 9.5% 容器高），并以歌词字号设置作为缩放倍率。
+  // 18px 为默认基准（与全局歌词默认字号一致）；向下留出 0.7 倍空间，向上最高 1.75 倍，
+  // 避免旧逻辑里“窗口高度取最大值”导致拖动字号滑块几乎不生效。
+  const fontScale =
+    baseFontSize >= 18
+      ? 1 + (baseFontSize - 18) * 0.025
+      : 0.7 + (baseFontSize - 17) * 0.3;
+  const fgFromView = Math.round(viewH * 0.095 * fontScale);
+  const fgSize = Math.min(140, Math.max(28, fgFromView));
   // 重影再放大 2.6 倍
   const ghostSize = Math.round(fgSize * 2.6);
 
@@ -339,6 +355,8 @@ function ImmersiveLyricsViewInner({
     // 双声道：左右字幕分列显示；相同时后端已合并成单行，不会进入此分支。
     if (st.dual && st.translation) {
       const dualSize = Math.max(24, Math.round(fgSize * 0.64));
+      // 双声道分立时每侧的重影字号：跟随该侧前景字号放大，略小于单行重影（避免两列叠在一起）
+      const dualGhostSize = Math.max(34, Math.round(dualSize * 1.9));
       const sideAnim =
         st.phase === "exit"
           ? "immersiveExit 0.52s ease-in forwards"
@@ -362,39 +380,74 @@ function ImmersiveLyricsViewInner({
           px={8}
         >
           <Box display="flex" alignItems="center" justifyContent="center" gap={6} w="88%">
-            {[st.text, st.translation].map((text, side) => (
-              <Box
-                key={side}
-                flex={1}
-                minW={0}
-                display="flex"
-                justifyContent="center"
-                textAlign="center"
-              >
+            {[st.text, st.translation].map((text, side) => {
+              // 单侧重影：与单行模式同一套取字规则（约 35%、2~4 字），
+              // 各自居中在自己那一列的背后，灰色大字垫底
+              const sidePlain = text.replace(/\s/g, "");
+              const sideGhostCount = Math.min(4, Math.max(2, Math.round(sidePlain.length * 0.35)));
+              const sideGhostText = sidePlain.slice(0, Math.min(sideGhostCount, sidePlain.length));
+              return (
                 <Box
-                  sx={{
-                    animation: sideAnim,
-                    ...(st.phase === "hold" ? { filter: "blur(0px)", opacity: 1 } : {}),
-                  }}
+                  key={side}
+                  flex={1}
+                  minW={0}
+                  position="relative"
+                  display="flex"
+                  alignItems="center"
+                  justifyContent="center"
+                  textAlign="center"
                 >
-                  <Text
+                  {/* 背景重影层：放大灰色大字，z 在前景之下 */}
+                  <Box
+                    position="absolute"
+                    left="50%"
+                    top="50%"
+                    zIndex={1}
                     sx={{
-                      fontSize: `${dualSize}px`,
+                      transform: "translate(-50%, -50%)",
+                      fontSize: `${dualGhostSize}px`,
                       fontWeight: 900,
+                      color: ghostColor,
                       fontFamily: LYRIC_FONT,
-                      color: fgTextColor,
-                      textShadow: fgTextShadow,
-                      animation: sideShadowAnim,
-                      lineHeight: 1.3,
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "keep-all",
+                      whiteSpace: "nowrap",
+                      lineHeight: 1,
+                      userSelect: "none",
+                      ...(st.phase === "hold"
+                        ? { filter: "blur(0px)", transform: "translate(-50%, -50%) rotate(0deg)" }
+                        : {}),
+                      animation: gAnim,
                     }}
                   >
-                    {text}
-                  </Text>
+                    {sideGhostText}
+                  </Box>
+                  {/* 前景声道字幕 */}
+                  <Box
+                    position="relative"
+                    zIndex={2}
+                    sx={{
+                      animation: sideAnim,
+                      ...(st.phase === "hold" ? { filter: "blur(0px)", opacity: 1 } : {}),
+                    }}
+                  >
+                    <Text
+                      sx={{
+                        fontSize: `${dualSize}px`,
+                        fontWeight: 900,
+                        fontFamily: LYRIC_FONT,
+                        color: fgTextColor,
+                        textShadow: fgTextShadow,
+                        animation: sideShadowAnim,
+                        lineHeight: 1.3,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "keep-all",
+                      }}
+                    >
+                      {text}
+                    </Text>
+                  </Box>
                 </Box>
-              </Box>
-            ))}
+              );
+            })}
           </Box>
         </Box>
       );

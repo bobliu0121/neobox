@@ -942,6 +942,8 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const currentQuality = useMusicStore((s) => s.currentQuality);
   const currentBitrate = useMusicStore((s) => s.currentBitrate);
   const lyricsFontSize = useMusicStore((s) => s.lyricsFontSize);
+  const nbmusicTracks = useMusicStore((s) => s.nbmusicTracks);
+  const nbmusicTrackIndex = useMusicStore((s) => s.nbmusicTrackIndex);
   const lyricsHighlightColor = useMusicStore((s) => s.lyricsHighlightColor);
   const vinylColorMode = useMusicStore((s) => s.vinylColorMode);
   const vinylCustomColor = useMusicStore((s) => s.vinylCustomColor);
@@ -1154,6 +1156,22 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const menuMuted = "#666";
 
   const ModeIcon = playMode === "one" ? Repeat1 : playMode === "shuffle" ? Shuffle : playMode === "heartbeat" ? HeartPulse : Repeat;
+
+  // `.nbmusic` 多音轨选择：双声道工程可切回混音，普通多轨工程按音轨单选
+  const nbmusicHasDual = !!nbmusicTracks
+    && nbmusicTracks.some((track) => track.dualRole === "left")
+    && nbmusicTracks.some((track) => track.dualRole === "right");
+  const nbmusicActiveTrack = nbmusicTracks && nbmusicTracks.length > 0
+    ? (nbmusicTrackIndex === null
+        ? nbmusicTracks.find((track) => track.default) ?? nbmusicTracks[0]
+        : nbmusicTracks.find((track) => track.index === nbmusicTrackIndex))
+    : undefined;
+  const nbmusicTrackTitle = (track: { index: number; title: string; dualRole: string | null }) =>
+    track.title.trim()
+    || (track.dualRole === "left" ? "左声道" : track.dualRole === "right" ? "右声道" : `音轨 ${track.index + 1}`);
+  const nbmusicCurrentLabel = nbmusicTrackIndex === null && nbmusicHasDual
+    ? "双声道"
+    : nbmusicActiveTrack ? nbmusicTrackTitle(nbmusicActiveTrack) : "音轨";
 
   // memoize scrollbarSx，避免每次渲染创建新对象导致 KaraokeLyricsView 不必要重渲染
   const memoScrollbarSx = useMemo(() => scrollbarSx(activeColor), [activeColor]);
@@ -2035,12 +2053,12 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           </Box>
         </HStack>
 
-          {/* 歌词高亮颜色 + 歌词字体大小 + 音质选择 - 右侧（沉浸/音域回响模式隐藏歌词高亮/字号） */}
+          {/* 歌词高亮颜色 + 歌词字体大小 + 音质选择 - 右侧（音域回响模式隐藏歌词高亮/字号） */}
           <Box position="absolute" right={0} top="50%" transform="translateY(-50%)">
             <HStack spacing={2} align="center">
-              {!isImmersive && !isSpectrum && (
+              {!isSpectrum && (
               <>
-              {!playerOnly && (
+              {!playerOnly && !isImmersive && (
               <>
               {/* 歌词高亮颜色选择器（透明彩胶下联动胶片颜色：选色即固定为手动色） */}
               <Tooltip label={isVinyl ? "胶片/歌词颜色" : "歌词高亮颜色"}>
@@ -2075,7 +2093,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
               )}
               </>
               )}
-              <Tooltip label={`${playerOnly ? "字幕字号" : "歌词字号"}: ${lyricsFontSize}px`}>
+              <Tooltip label={`${isImmersive ? "沉浸字号" : playerOnly ? "字幕字号" : "歌词字号"}: ${lyricsFontSize}`}>
                 <HStack spacing={1} align="center">
                   <Text fontSize="xs" color={effectiveSubTextColor} fontWeight="bold" flexShrink={0}>A</Text>
                   <Box
@@ -2100,6 +2118,69 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                 </HStack>
               </Tooltip>
               </>
+              )}
+              {nbmusicTracks && nbmusicTracks.length > 1 && (
+              <Popover placement="top-end" isLazy strategy="fixed">
+                <Tooltip label={`播放音轨：${nbmusicCurrentLabel}`}>
+                  <PopoverTrigger>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      leftIcon={<ListMusic size={15} />}
+                      px={2}
+                      borderRadius="lg"
+                      sx={{ color: activeColor, _hover: { bg: effectiveHoverBg } }}
+                    >
+                      <Text fontSize="xs" fontWeight="bold" maxW="80px" noOfLines={1}>{nbmusicCurrentLabel}</Text>
+                    </Button>
+                  </PopoverTrigger>
+                </Tooltip>
+                <Portal>
+                  <Fade in>
+                    <PopoverContent w="232px" bg={menuBg} border="1px solid" borderColor={menuBorder} borderRadius="lg" boxShadow="lg">
+                      <PopoverBody p={1}>
+                        {nbmusicHasDual && (
+                          <Box
+                            px={3}
+                            py={1.5}
+                            cursor="pointer"
+                            borderRadius="md"
+                            bg={nbmusicTrackIndex === null ? `${activeColor}22` : "transparent"}
+                            _hover={{ bg: "rgba(0,0,0,0.05)" }}
+                            onClick={() => void useMusicStore.getState().selectNbmusicTrack(null)}
+                          >
+                            <Text fontSize="sm" fontWeight={nbmusicTrackIndex === null ? "bold" : "normal"} color={menuText}>双声道混音</Text>
+                            <Text fontSize="2xs" color={menuMuted}>左右音轨分别送入左/右声道</Text>
+                          </Box>
+                        )}
+                        {nbmusicTracks.map((track) => {
+                          const active = nbmusicTrackIndex === track.index;
+                          const detail = [
+                            track.language && track.language !== "und" ? track.language : "",
+                            track.channels === 1 ? "单声道" : track.channels === 2 ? "立体声" : `${track.channels} 声道`,
+                            track.default ? "默认" : "",
+                          ].filter(Boolean).join(" · ");
+                          return (
+                            <Box
+                              key={track.index}
+                              px={3}
+                              py={1.5}
+                              cursor="pointer"
+                              borderRadius="md"
+                              bg={active ? `${activeColor}22` : "transparent"}
+                              _hover={{ bg: "rgba(0,0,0,0.05)" }}
+                              onClick={() => void useMusicStore.getState().selectNbmusicTrack(track.index)}
+                            >
+                              <Text fontSize="sm" fontWeight={active ? "bold" : "normal"} color={menuText} noOfLines={1}>{nbmusicTrackTitle(track)}</Text>
+                              {detail && <Text fontSize="2xs" color={menuMuted}>{detail}</Text>}
+                            </Box>
+                          );
+                        })}
+                      </PopoverBody>
+                    </PopoverContent>
+                  </Fade>
+                </Portal>
+              </Popover>
               )}
               {!playerOnly && (
               <Popover placement="top-end" isLazy strategy="fixed">

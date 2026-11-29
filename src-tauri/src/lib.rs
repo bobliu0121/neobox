@@ -703,6 +703,8 @@ pub fn run() {
         nbmusic::probe_nbmusic,
         nbmusic::load_nbmusic_project,
         nbmusic::parse_nbmusic_subtitle,
+        nbmusic::nbmusic_list_audio_tracks,
+        nbmusic::nbmusic_select_audio_track,
         // === 音乐播放器 API ===
         music_api::music_search,
         music_api::music_song_url,
