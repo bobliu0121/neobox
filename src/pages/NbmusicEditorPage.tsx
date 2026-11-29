@@ -324,8 +324,9 @@ function channelName(total: number, index: number): string {
 }
 
 function defaultOutput(project: Project): string {
+  // 编辑已有工程时默认直接覆盖原文件；需要另存时手动点“选择”改路径。
   if (project.sourcePath) {
-    return project.sourcePath.replace(/\.nbmusic$/i, "") + ".edited.nbmusic";
+    return project.sourcePath;
   }
   const first = project.audioTracks[0]?.path;
   return first ? first.replace(/\.[^.\\/]+$/, "") + ".nbmusic" : "";
@@ -559,9 +560,8 @@ export default function NbmusicEditorPage() {
       try {
         const loaded = await invoke<Project>("load_nbmusic_project", { path });
         setProject(loaded);
-        setOutputPath(
-          loaded.sourcePath.replace(/\.nbmusic$/i, "") + ".edited.nbmusic",
-        );
+        // 默认直接覆盖原文件
+        setOutputPath(loaded.sourcePath);
         setActiveSubtitle(0);
         setActiveCue(0);
         setActiveTab(0);
@@ -910,13 +910,6 @@ export default function NbmusicEditorPage() {
       return;
     }
     const finalTarget = target.toLowerCase().endsWith(".nbmusic") ? target : `${target}.nbmusic`;
-    if (
-      project.sourcePath &&
-      finalTarget.toLowerCase() === project.sourcePath.toLowerCase() &&
-      !window.confirm("输出路径与源文件相同，将覆盖原 .nbmusic，继续？")
-    ) {
-      return;
-    }
     setMuxing(true);
     setError(null);
     setResult(null);

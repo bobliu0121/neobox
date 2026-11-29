@@ -51,7 +51,7 @@ fn cover_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// 播放缓存目录：MKA 解封装出的音频放在这里（应用缓存目录下的 playback 子目录）
-fn play_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn play_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_cache_dir()
@@ -512,7 +512,7 @@ pub async fn get_music_files() -> Result<Vec<MusicFile>, String> {
 }
 
 /// Matroska 系容器（MKA / NBMusic）播放缓存键：路径 + 大小 + 修改时间，文件变化后自动失效。
-fn playback_cache_key(path: &Path, id: &str) -> String {
+pub(crate) fn playback_cache_key(path: &Path, id: &str) -> String {
     let size = std::fs::metadata(path)
         .map(|meta| meta.len())
         .unwrap_or(0);
@@ -671,14 +671,21 @@ fn build_local_song_info(
                         has_lyric = true;
                     }
                     // 缓存封面可能因清理工具缺失，重新解封装一次以提取封面。
+                    // `.nbmusic` 的封面缓存在系统临时目录（%TEMP%），单独查找。
                     let mut cover_found = false;
-                    for ext in ["jpg", "png", "webp", "gif"] {
-                        let candidate = play_dir.join(format!("{cache_key}_cover.{ext}"));
-                        if candidate.is_file() {
-                            cover_path = candidate.to_string_lossy().to_string();
-                            cover_source = "embedded".to_string();
-                            cover_found = true;
-                            break;
+                    let mut cover_dirs: Vec<PathBuf> = vec![play_dir.to_path_buf()];
+                    if extension == "nbmusic" {
+                        cover_dirs.push(crate::nbmusic::cover_cache_dir());
+                    }
+                    'cover: for dir in &cover_dirs {
+                        for ext in ["jpg", "png", "webp", "gif"] {
+                            let candidate = dir.join(format!("{cache_key}_cover.{ext}"));
+                            if candidate.is_file() {
+                                cover_path = candidate.to_string_lossy().to_string();
+                                cover_source = "embedded".to_string();
+                                cover_found = true;
+                                break 'cover;
+                            }
                         }
                     }
                     if !cover_found {

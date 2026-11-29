@@ -24,7 +24,7 @@
   <img src="https://img.shields.io/badge/i18n-zh%20%2F%20zh--TW%20%2F%20en-4B8BD6?style=flat-square" alt="i18n">
 </p>
 
-> 当前版本：**v1.4.1** · 作者：**Bobliu** · 基于 [NexBox](https://github.com/MuLiuSaMa/NexBox) 定制维护
+> 当前版本：**v1.4.2** · 作者：**Bobliu** · 基于 [NexBox](https://github.com/MuLiuSaMa/NexBox) 定制维护
 
 NeoBox 是一个基于 **Tauri 2 + React 19** 的 Windows 桌面工具箱。所有功能均在本地运行，把常用的系统监控、维护和桌面增强能力整合到一个轻量界面里，不依赖云端账号。
 
@@ -81,6 +81,7 @@ NeoBox 是一个基于 **Tauri 2 + React 19** 的 Windows 桌面工具箱。所�
 1. 解压到任意目录（路径建议使用纯英文，避免部分工具读取中文路径失败）。
 2. 双击 `neobox.exe` 启动，按提示授予管理员权限。
 3. 首次启动会在同目录创建配置与缓存，卸载时直接删除整个目录即可。
+4. 便携版已内置 `resources\ffmpeg.exe`（含 dshow / gdigrab 采集与 libx264、AAC 编码），录制等功能无需另装 FFmpeg。
 
 系统要求：Windows 10 1809+ / Windows 11（x64），已安装 **WebView2 Runtime**（Windows 11 与新版 Windows 10 通常自带）。
 

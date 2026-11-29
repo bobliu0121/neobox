@@ -20,6 +20,7 @@ import { useEffect, useRef, useState, memo } from "react";
 import { Box, VStack, Spinner, Text } from "@chakra-ui/react";
 import { Music as MusicIcon } from "lucide-react";
 import type { KaraokeLine } from "@/types/music";
+import { getDualRightText } from "@/lib/karaoke-lyrics";
 import { KaraokeLyricLine } from "./KaraokeLyricLine";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
 
@@ -93,6 +94,9 @@ function KaraokeLyricsViewInner({
   // 防止旧歌曲末尾的 currentTime 用新歌词算出高 activeIndex 导致滚到底部
   const waitingForNewSongRef = useRef(false);
   const lastCurrentTimeRef = useRef(0);
+  // 等待起点时间戳：同一首歌换音轨时 currentTime 可能突然跳到更大值（不是旧歌尾巴），
+  // 不能永久停更，超过该宽限窗后无条件恢复跟随播放
+  const waitingSinceRef = useRef(0);
 
   // 新歌曲歌词加载时，重置滚动位置和 activeIndex
   useEffect(() => {
@@ -102,6 +106,7 @@ function KaraokeLyricsViewInner({
       lastCurrentTimeRef.current = audioRef.currentTime;
     }
     waitingForNewSongRef.current = true;
+    waitingSinceRef.current = Date.now();
     if (scrollRef.current) {
       scrollRef.current.scrollTo({ top: 0, behavior: "auto" });
     }
@@ -124,14 +129,15 @@ function KaraokeLyricsViewInner({
       // 切歌后等待 currentTime 回落到较小值（新歌曲从 0 开始播放）
       // 用「当前时间比上次记录的小很多」来判断新歌曲已开始
       if (waitingForNewSongRef.current) {
-        // 同一首歌重新挂载（收起再展开）：时间几乎没变，直接清除标记
-        if (Math.abs(t - lastCurrentTimeRef.current) < 0.5) {
+        const last = lastCurrentTimeRef.current;
+        // 同一首歌换音轨 / 拖动进度：时间可能直接跳到更大值，超宽限窗后强制恢复
+        const expired = Date.now() - waitingSinceRef.current > 1200;
+        if (Math.abs(t - last) < 0.5 || t < last - 1 || t > last + 5 || expired) {
           waitingForNewSongRef.current = false;
-        } else if (t > 2.0 && t >= lastCurrentTimeRef.current - 1) {
+        } else {
           // 仍在旧歌曲位置（时间没明显变小），跳过
           return;
         }
-        waitingForNewSongRef.current = false; // 新歌曲开始，清除标记
       }
 
       const newIdx = calcActiveIndex(linesRef.current, t);
@@ -219,7 +225,7 @@ function KaraokeLyricsViewInner({
             const clickable = Boolean(onSeekToLine);
             // 双声道：左声道 text、右声道 translation，两列并排；
             // 左右内容相同或只有一侧有字幕时，保持单行居中。
-            const dualRight = line.dual && line.translation ? line.translation.trim() : "";
+            const dualRight = getDualRightText(line) ?? "";
             const dualRightLine: KaraokeLine | null = dualRight
               ? {
                   ...line,
@@ -248,7 +254,7 @@ function KaraokeLyricsViewInner({
                   ...(lineScale ? { transform: isActive ? "scale(1.02)" : "scale(1)" } : {}),
                 }}
               >
-                {dualRightLine ? (
+                {line.dual ? (
                   <Box
                     display="grid"
                     gridTemplateColumns="1fr 1fr"
@@ -256,37 +262,59 @@ function KaraokeLyricsViewInner({
                     alignItems="start"
                     w="100%"
                   >
-                    <Box minW={0}>
-                      <KaraokeLyricLine
-                        line={line}
-                        nextLine={lines[idx + 1]}
-                        isActive={isActive}
-                        isPlaying={isPlaying}
-                        fontSize={fontSize}
-                        activeColor={activeColor}
-                        highlightColor={highlightColor}
-                        textColor={textColor}
-                        subTextColor={subTextColor}
-                        audioRef={audioRef}
-                        align={align}
-                        showTranslation={false}
-                      />
-                    </Box>
-                    <Box minW={0}>
-                      <KaraokeLyricLine
-                        line={dualRightLine}
-                        isActive={isActive}
-                        isPlaying={isPlaying}
-                        fontSize={fontSize}
-                        activeColor={activeColor}
-                        highlightColor={highlightColor}
-                        textColor={textColor}
-                        subTextColor={subTextColor}
-                        audioRef={audioRef}
-                        align={align}
-                        showTranslation={false}
-                      />
-                    </Box>
+                    {dualRightLine ? (
+                      <>
+                        <Box minW={0}>
+                          <KaraokeLyricLine
+                            line={line}
+                            nextLine={lines[idx + 1]}
+                            isActive={isActive}
+                            isPlaying={isPlaying}
+                            fontSize={fontSize}
+                            activeColor={activeColor}
+                            highlightColor={highlightColor}
+                            textColor={textColor}
+                            subTextColor={subTextColor}
+                            audioRef={audioRef}
+                            align="center"
+                            showTranslation={false}
+                          />
+                        </Box>
+                        <Box minW={0}>
+                          <KaraokeLyricLine
+                            line={dualRightLine}
+                            isActive={isActive}
+                            isPlaying={isPlaying}
+                            fontSize={fontSize}
+                            activeColor={activeColor}
+                            highlightColor={highlightColor}
+                            textColor={textColor}
+                            subTextColor={subTextColor}
+                            audioRef={audioRef}
+                            align="center"
+                            showTranslation={false}
+                          />
+                        </Box>
+                      </>
+                    ) : (
+                      // 左右内容相同时跨两列居中，和双列布局共用同一宽度基准
+                      <Box gridColumn="1 / -1" w="100%" minW={0} textAlign="center">
+                        <KaraokeLyricLine
+                          line={line}
+                          nextLine={lines[idx + 1]}
+                          isActive={isActive}
+                          isPlaying={isPlaying}
+                          fontSize={fontSize}
+                          activeColor={activeColor}
+                          highlightColor={highlightColor}
+                          textColor={textColor}
+                          subTextColor={subTextColor}
+                          audioRef={audioRef}
+                          align="center"
+                          showTranslation={false}
+                        />
+                      </Box>
+                    )}
                   </Box>
                 ) : (
                   <KaraokeLyricLine
@@ -300,7 +328,7 @@ function KaraokeLyricsViewInner({
                     textColor={textColor}
                     subTextColor={subTextColor}
                     audioRef={audioRef}
-                    align={line.dual ? "center" : align}
+                    align={align}
                   />
                 )}
               </Box>

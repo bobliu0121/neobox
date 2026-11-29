@@ -52,6 +52,7 @@ import {
   LuSlidersHorizontal,
   LuGithub,
   LuGitFork,
+  LuGitBranch,
   LuMessageCircle,
 } from "react-icons/lu";
 import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from "react";
@@ -233,7 +234,7 @@ function GeneralSettings() {
   const [autoStart, setAutoStart] = useState(false);
   const [autoStartLoading, setAutoStartLoading] = useState(true);
   const [minimizedStart, setMinimizedStart] = useState(false);
-  const { autoUpdateEnabled, setAutoUpdateEnabled } = useUpdate();
+  const { autoUpdateEnabled, setAutoUpdateEnabled, updateSource, setUpdateSource } = useUpdate();
   const titleColor = useColorModeValue("gray.800", "#ffffff");
   const labelColor = useColorModeValue("gray.700", "#ffffff");
   const subLabelColor = useColorModeValue("gray.500", "#ffffff");
@@ -757,16 +758,45 @@ function GeneralSettings() {
           </HStack>
           {/* 商店版不提供应用内更新开关（版本由微软商店更新） */}
           {!IS_STORE_BUILD && (
-            <HStack justify="space-between" py={2}>
-              <Text fontSize="sm" color={labelColor} fontWeight="medium">
-                {t("settings.generalSettings.autoUpdate")}
-              </Text>
-              <ThemeSwitch
-                size="md"
-                isChecked={autoUpdateEnabled}
-                onChange={(e) => setAutoUpdateEnabled(e.target.checked)}
-              />
-            </HStack>
+            <>
+              <HStack justify="space-between" py={2}>
+                <Text fontSize="sm" color={labelColor} fontWeight="medium">
+                  {t("settings.generalSettings.autoUpdate")}
+                </Text>
+                <ThemeSwitch
+                  size="md"
+                  isChecked={autoUpdateEnabled}
+                  onChange={(e) => setAutoUpdateEnabled(e.target.checked)}
+                />
+              </HStack>
+              <HStack justify="space-between" py={2} spacing={6} align="start">
+                <Box flex={1} minW={0}>
+                  <Text fontSize="sm" color={labelColor} fontWeight="medium">
+                    {t("settings.generalSettings.updateSource")}
+                  </Text>
+                  <Text fontSize="xs" color={subLabelColor} mt={1}>
+                    {t("settings.generalSettings.updateSourceDesc")}
+                  </Text>
+                </Box>
+                <CustomSelect
+                  value={updateSource}
+                  onChange={(value) =>
+                    void setUpdateSource(value === "github" ? "github" : "gitee")
+                  }
+                  options={[
+                    {
+                      value: "gitee",
+                      label: t("settings.generalSettings.updateSourceGitee"),
+                    },
+                    {
+                      value: "github",
+                      label: t("settings.generalSettings.updateSourceGithub"),
+                    },
+                  ]}
+                  width="240px"
+                />
+              </HStack>
+            </>
           )}
         </LiquidGlassCard>
       </Box>
@@ -2628,6 +2658,7 @@ function AboutSettings() {
   const AUTHOR_NAME = "Bobliu";
   const AUTHOR_GITHUB = "https://github.com/bobliu0121";
   const REPO_URL = "https://github.com/bobliu0121/neobox";
+  const GITEE_REPO_URL = "https://gitee.com/bobliu0121/neobox";
   const FEEDBACK_URL = "https://github.com/bobliu0121/neobox/issues";
   const AUTHOR_QQ = "3954720009";
   // 原作者与原始仓库
@@ -2651,7 +2682,7 @@ function AboutSettings() {
       } catch (e) {
         // 拿不到就回退到包版本，至少不会显示空白
         console.error("读取应用版本失败:", e);
-        if (!cancelled) setCurrentVersion("1.4.0");
+        if (!cancelled) setCurrentVersion("1.4.2");
       }
     })();
     return () => {
@@ -2669,6 +2700,7 @@ function AboutSettings() {
     isDownloadComplete,
     handleCheckUpdate,
     openModal,
+    updateSource,
   } = useUpdate();
 
   useEffect(() => {
@@ -2679,13 +2711,13 @@ function AboutSettings() {
     const fetchCurrentRelease = async () => {
       try {
         setIsLoadingChangelog(true);
-        const release = await fetchReleaseByTag(`v${currentVersion}`);
+        const release = await fetchReleaseByTag(`v${currentVersion}`, updateSource);
         if (cancelled) return;
         if (release) {
           setCurrentRelease(release);
         } else {
           // 尝试不带 v 前缀
-          const releaseWithoutV = await fetchReleaseByTag(currentVersion);
+          const releaseWithoutV = await fetchReleaseByTag(currentVersion, updateSource);
           if (!cancelled) setCurrentRelease(releaseWithoutV);
         }
       } catch (error) {
@@ -2699,7 +2731,7 @@ function AboutSettings() {
     return () => {
       cancelled = true;
     };
-  }, [currentVersion]);
+  }, [currentVersion, updateSource]);
 
   const handleOpenLink = async (url: string) => {
     console.log("[AboutSettings] handleOpenLink:", url);
@@ -2775,6 +2807,13 @@ function AboutSettings() {
       subtitle: "bobliu0121/neobox",
       url: REPO_URL,
       icon: <LuGitFork size={20} />,
+    },
+    {
+      key: "giteeRepo",
+      title: t("settings.aboutSettings.giteeRepo"),
+      subtitle: "gitee.com/bobliu0121/neobox",
+      url: GITEE_REPO_URL,
+      icon: <LuGitBranch size={20} />,
     },
     {
       key: "qq",
@@ -3033,8 +3072,8 @@ function AboutSettings() {
         </LiquidGlassCard>
       </HStack>
 
-      {/* 第二行：作者 GitHub / 开源仓库 / 作者 QQ */}
-      <SimpleGrid columns={{ base: 1, md: 3 }} spacing={4} mb={4}>
+      {/* 第二行：作者 GitHub / 开源仓库 / Gitee 仓库 / 作者 QQ */}
+      <SimpleGrid columns={{ base: 1, md: 2, "2xl": 4 }} spacing={4} mb={4}>
         {aboutLinks.map((link) => (
           <LiquidGlassCard
             key={link.key}

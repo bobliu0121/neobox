@@ -94,6 +94,13 @@ $resourceCopies = @(
     @{ Source = "aq_registry"; Target = "aq_registry" },
     @{ Source = "aq_registry_restore"; Target = "aq_registry_restore" }
 )
+
+# 便携版必须自带 FFmpeg：录制功能依赖它，缺失时应用只能靠 PATH 里的版本。
+$ffmpeg = Join-Path $Root "src-tauri\resources\ffmpeg.exe"
+if (-not (Test-Path $ffmpeg)) {
+    throw "缺少 FFmpeg：$ffmpeg（便携版必须自带 ffmpeg.exe）"
+}
+Write-Host ("FFmpeg：{0} ({1:N1} MB)" -f $ffmpeg, ((Get-Item $ffmpeg).Length / 1MB)) -ForegroundColor DarkCyan
 foreach ($item in $resourceCopies) {
     $source = Join-Path $Root $item.Source
     if (-not (Test-Path $source)) {

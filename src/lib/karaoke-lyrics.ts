@@ -174,6 +174,22 @@ export function parseLrcEnhanced(lyric: string, translation?: string): KaraokeLi
   return finalizeLineDurations(lines);
 }
 
+/**
+ * 双声道行：返回需要显示在右侧的字幕文本。
+ *
+ * 左右两侧内容相同（忽略多余空白）时不拆分，返回 null，让调用方按单行居中渲染；
+ * 只有一侧有内容时同样返回 null，避免留下半边空列。
+ */
+export function getDualRightText(
+  line: Pick<KaraokeLine, "dual" | "text" | "translation">,
+): string | null {
+  if (!line.dual) return null;
+  const right = (line.translation ?? "").trim();
+  if (!right) return null;
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  return normalize(right) === normalize(line.text ?? "") ? null : right;
+}
+
 // ═══════════════════════════════════════════════
 // 辅助函数
 // ═══════════════════════════════════════════════
