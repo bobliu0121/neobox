@@ -15,7 +15,10 @@ use crate::matroska::{
 };
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 // ─────────────────────────── 常量 ───────────────────────────
 
@@ -254,6 +257,98 @@ pub struct SubtitleTrackInput {
     pub cues: Vec<Cue>,
 }
 
+/// 在线链接模式：容器内不存音频，只记录平台歌曲身份，播放时按平台再取流。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicLink {
+    /// netease / kugou / qqmusic / migu / qishui / spotify
+    pub provider: String,
+    /// 平台侧主 id（网易云 id、酷狗 hash、QQ mid、咪咕 contentId、汽水 id、Spotify id）
+    pub song_id: String,
+    #[serde(default)]
+    pub mid: Option<String>,
+    #[serde(default)]
+    pub media_mid: Option<String>,
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub album_audio_id: Option<String>,
+    #[serde(default)]
+    pub hq_hash: Option<String>,
+    #[serde(default)]
+    pub sq_hash: Option<String>,
+    #[serde(default)]
+    pub res_hash: Option<String>,
+    #[serde(default)]
+    pub content_id: Option<String>,
+    #[serde(default)]
+    pub qq_song_id: Option<i64>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylistEntry {
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// 内嵌的原始 `.nbmusic` 附件 UID
+    pub attachment_uid: String,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+/// 歌单容器：一个 `.nbmusic` 里嵌入多个原始 `.nbmusic`，打开时按顺序播放。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylist {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub entries: Vec<NbmusicPlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylistEntryInfo {
+    pub index: usize,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    /// 解包到临时目录后的独立 `.nbmusic` 路径
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylistInfo {
+    pub title: String,
+    pub entries: Vec<NbmusicPlaylistEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicCombineResult {
+    pub output_path: String,
+    pub song_count: usize,
+    pub duration_ms: u64,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NbmusicMuxOptions {
@@ -272,6 +367,12 @@ pub struct NbmusicMuxOptions {
     pub fonts: Vec<FontInput>,
     #[serde(default)]
     pub climaxes: Vec<ClimaxMarker>,
+    /// 在线链接模式：写入 NBMUSIC_LINK 标签，允许没有音频轨。
+    #[serde(default)]
+    pub link: Option<NbmusicLink>,
+    /// 显式时长（毫秒）；链接模式没有音频帧，靠它给播放器一个正确的总时长。
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,6 +431,8 @@ pub struct NbmusicProbe {
     pub has_cover: bool,
     pub fonts: Vec<FontAttachment>,
     pub climaxes: Vec<ClimaxMarker>,
+    /// 在线链接模式信息；为空表示普通（音频内嵌）工程
+    pub link: Option<NbmusicLink>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +498,8 @@ pub struct NbmusicProject {
     pub subtitle_tracks: Vec<NbmusicProjectSubtitle>,
     pub fonts: Vec<NbmusicProjectFont>,
     pub climaxes: Vec<ClimaxMarker>,
+    /// 在线链接模式信息；非空时工程没有音频轨，保存要原样带回
+    pub link: Option<NbmusicLink>,
 }
 
 // ─────────────────────────── 内部类型 ───────────────────────────
@@ -507,6 +612,10 @@ pub struct NbmusicDemux {
     pub cover: Option<(String, Vec<u8>)>,
     pub fonts: Vec<FoundFont>,
     pub climaxes: Vec<ClimaxMarker>,
+    /// 在线链接模式：只存平台身份，不含音频
+    pub link: Option<NbmusicLink>,
+    /// 歌单容器：内嵌多个 `.nbmusic`，按 entries 顺序播放
+    pub playlist: Option<NbmusicPlaylist>,
 }
 
 #[derive(Debug)]
@@ -526,7 +635,6 @@ struct ParsedTrack {
 
 #[derive(Debug)]
 struct RawBlock {
-    track: u64,
     ts: u64,
     data: Vec<u8>,
 }
@@ -776,7 +884,8 @@ fn channel_layout_for(channels: u64) -> &'static str {
 // ─────────────────────────── 封装 ───────────────────────────
 
 pub fn mux_nbmusic_file(options: &NbmusicMuxOptions) -> Result<NbmusicMuxResult, String> {
-    if options.audio_tracks.is_empty() {
+    // 在线链接模式允许没有音频轨（播放时按平台取流），其余情况必须至少一条
+    if options.audio_tracks.is_empty() && options.link.is_none() {
         return Err("至少需要一条音频轨".to_string());
     }
     if options.output_path.trim().is_empty() {
@@ -1034,6 +1143,14 @@ pub fn mux_nbmusic_file(options: &NbmusicMuxOptions) -> Result<NbmusicMuxResult,
             .map_err(|e| format!("序列化高潮标记失败: {e}"))?;
         global_tags.push(build_simple_tag("NBMUSIC_CLIMAX", &json));
     }
+    if let Some(link) = options.link.as_ref() {
+        if link.provider.trim().is_empty() || link.song_id.trim().is_empty() {
+            return Err("在线链接模式缺少平台或歌曲 id".to_string());
+        }
+        let json = serde_json::to_string(link)
+            .map_err(|e| format!("序列化在线链接失败: {e}"))?;
+        global_tags.push(build_simple_tag("NBMUSIC_LINK", &json));
+    }
 
     let mut tag_blocks: Vec<Vec<u8>> = vec![build_tag(None, global_tags)];
 
@@ -1184,9 +1301,11 @@ pub fn mux_nbmusic_file(options: &NbmusicMuxOptions) -> Result<NbmusicMuxResult,
         flush_cluster(base, &mut cluster_payload, &mut clusters, &mut cluster_count);
     }
 
+    // 链接模式没有音频帧，用显式时长兜底，保证容器 Info 里的 Duration 是整首歌的长度
+    let total_duration_ms = max_end_ms.max(options.duration_ms.unwrap_or(0));
     let mut info_fields = vec![
         uint_elem(ID_TIMECODE_SCALE, TIMECODE_SCALE_NS),
-        float_elem(ID_DURATION, max_end_ms as f64),
+        float_elem(ID_DURATION, total_duration_ms as f64),
         str_elem(ID_MUXING_APP, "NeoBox"),
         str_elem(ID_WRITING_APP, "NeoBox"),
     ];
@@ -1281,7 +1400,7 @@ pub fn mux_nbmusic_file(options: &NbmusicMuxOptions) -> Result<NbmusicMuxResult,
 
     Ok(NbmusicMuxResult {
         output_path: options.output_path.clone(),
-        duration_ms: max_end_ms,
+        duration_ms: total_duration_ms,
         audio_track_count: prepared_audio.len(),
         subtitle_track_count: prepared_subtitles.len(),
         has_cover,
@@ -1396,38 +1515,55 @@ fn parse_tag(body: &[u8]) -> Result<(Option<u64>, Vec<(String, String)>), String
     Ok((target_uid, tags))
 }
 
-fn parse_attachment(body: &[u8]) -> Result<AttachmentFile, String> {
+fn parse_attachment_parts<'a>(
+    body: &'a [u8],
+) -> Result<(u64, String, String, Option<&'a [u8]>), String> {
     let mut uid = 0u64;
     let mut name = String::new();
     let mut mime = String::new();
-    let mut data = Vec::new();
+    let mut data_slice: Option<&[u8]> = None;
     for (id, value) in parse_children(body)? {
         match id {
             0x46AE => uid = read_uint(value),
             0x466E => name = String::from_utf8_lossy(value).to_string(),
             0x4660 => mime = String::from_utf8_lossy(value).to_string(),
-            0x465C => data = value.to_vec(),
+            0x465C => data_slice = Some(value),
             _ => {}
         }
     }
+    Ok((uid, name, mime, data_slice))
+}
+
+fn parse_attachment(body: &[u8]) -> Result<AttachmentFile, String> {
+    let (uid, name, mime, data_slice) = parse_attachment_parts(body)?;
+    // 歌单容器会把整首 `.nbmusic` 作为附件嵌入，普通解析一律只保留封面/字体数据，
+    // 避免打开歌单时把内嵌的几百 MB 音频全部拷进内存。
+    let keep_data = mime.starts_with("image/") || mime.starts_with("font/");
     Ok(AttachmentFile {
         uid,
         name,
         mime,
-        data,
+        data: if keep_data {
+            data_slice.map(|value| value.to_vec()).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
     })
 }
 
-fn parse_cluster_blocks(body: &[u8], blocks: &mut Vec<RawBlock>) -> Result<(), String> {
+fn parse_cluster_blocks(
+    body: &[u8],
+    blocks: &mut HashMap<u64, Vec<RawBlock>>,
+    skip_tracks: &[u64],
+) -> Result<(), String> {
     let mut cluster_ts = 0u64;
     for (id, value) in parse_children(body)? {
         match id {
             0xE7 => cluster_ts = read_uint(value),
             0xA3 => {
                 if let Some((track, ts, flags, payload)) = parse_block_payload(value, cluster_ts) {
-                    if flags & 0x06 == 0 {
-                        blocks.push(RawBlock {
-                            track,
+                    if flags & 0x06 == 0 && !skip_tracks.contains(&track) {
+                        blocks.entry(track).or_default().push(RawBlock {
                             ts,
                             data: payload.to_vec(),
                         });
@@ -1435,20 +1571,18 @@ fn parse_cluster_blocks(body: &[u8], blocks: &mut Vec<RawBlock>) -> Result<(), S
                 }
             }
             0xA0 => {
-                let mut block_payload: Option<Vec<u8>> = None;
+                // BlockGroup 直接解析 A1 的切片，避免先 to_vec 再解析、跳过时白拷贝一份
                 for (group_id, group_value) in parse_children(value)? {
                     if group_id == 0xA1 {
-                        block_payload = Some(group_value.to_vec());
-                    }
-                }
-                if let Some(payload) = block_payload {
-                    if let Some((track, ts, flags, body)) = parse_block_payload(&payload, cluster_ts) {
-                        if flags & 0x06 == 0 {
-                            blocks.push(RawBlock {
-                                track,
-                                ts,
-                                data: body.to_vec(),
-                            });
+                        if let Some((track, ts, flags, payload)) =
+                            parse_block_payload(group_value, cluster_ts)
+                        {
+                            if flags & 0x06 == 0 && !skip_tracks.contains(&track) {
+                                blocks.entry(track).or_default().push(RawBlock {
+                                    ts,
+                                    data: payload.to_vec(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1459,7 +1593,31 @@ fn parse_cluster_blocks(body: &[u8], blocks: &mut Vec<RawBlock>) -> Result<(), S
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DemuxScope {
+    /// 只读标签与轨道信息，跳过所有 Cluster（打开/导入/枚举音轨用）
+    Metadata,
+    /// 只取字幕轨的 Cue，跳过音频数据拷贝（加载歌词用）
+    Subtitles,
+    /// 音频帧 + 字幕全部解析（播放提取/编辑工程用）
+    Full,
+}
+
 pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
+    demux_nbmusic_scoped(path, DemuxScope::Full)
+}
+
+/// 轻量解析：不读 Cluster 音频数据，供导入扫描、音轨枚举、链接信息等场景使用。
+pub fn demux_nbmusic_metadata(path: &str) -> Result<NbmusicDemux, String> {
+    demux_nbmusic_scoped(path, DemuxScope::Metadata)
+}
+
+/// 只解析字幕 Cue：跳过音频轨道的数据拷贝，供播放器加载 LRC 使用。
+pub fn demux_nbmusic_subtitles(path: &str) -> Result<NbmusicDemux, String> {
+    demux_nbmusic_scoped(path, DemuxScope::Subtitles)
+}
+
+fn demux_nbmusic_scoped(path: &str, scope: DemuxScope) -> Result<NbmusicDemux, String> {
     let data = std::fs::read(path).map_err(|e| format!("读取 .nbmusic 失败: {e}"))?;
     if data.len() < 4 || data[..4] != *ID_EBML {
         return Err("不是 EBML/Matroska 文件".to_string());
@@ -1468,7 +1626,7 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
     let mut duration_ms = 0u64;
     let mut info_title = String::new();
     let mut tracks: Vec<ParsedTrack> = Vec::new();
-    let mut blocks: Vec<RawBlock> = Vec::new();
+    let mut blocks: HashMap<u64, Vec<RawBlock>> = HashMap::new();
     let mut attachments: Vec<AttachmentFile> = Vec::new();
     let mut global_tags: Vec<(String, String)> = Vec::new();
     let mut track_tags: Vec<(u64, Vec<(String, String)>)> = Vec::new();
@@ -1477,8 +1635,10 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
         if id != 0x18538067 {
             continue;
         }
-        for (sub_id, sub_body) in parse_children(body)? {
-            match sub_id {
+        let children = parse_children(body)?;
+        let mut audio_numbers: Vec<u64> = Vec::new();
+        for (sub_id, sub_body) in &children {
+            match *sub_id {
                 0x1549A966 => {
                     for (info_id, info_value) in parse_children(sub_body)? {
                         match info_id {
@@ -1497,6 +1657,9 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
                     for (track_id, track_body) in parse_children(sub_body)? {
                         if track_id == 0xAE {
                             if let Some(track) = parse_track_entry(track_body) {
+                                if track.track_type == TRACK_TYPE_AUDIO {
+                                    audio_numbers.push(track.number);
+                                }
                                 tracks.push(track);
                             }
                         }
@@ -1521,10 +1684,20 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
                         }
                     }
                 }
-                0x1F43B675 => {
-                    parse_cluster_blocks(sub_body, &mut blocks)?;
-                }
                 _ => {}
+            }
+        }
+        if scope != DemuxScope::Metadata {
+            // 播放歌词只需要字幕块；跳过音频块，避免把整条音轨再拷贝一遍。
+            let skip_tracks: &[u64] = if scope == DemuxScope::Subtitles {
+                &audio_numbers
+            } else {
+                &[]
+            };
+            for (sub_id, sub_body) in &children {
+                if *sub_id == 0x1F43B675 {
+                    parse_cluster_blocks(sub_body, &mut blocks, skip_tracks)?;
+                }
             }
         }
     }
@@ -1556,15 +1729,29 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
 
+    // 在线链接模式标记：必须在音频轨校验之前读出来，链接模式本来就没有音频轨
+    let link = global_tags
+        .iter()
+        .find(|(name, _)| name == "NBMUSIC_LINK")
+        .and_then(|(_, value)| serde_json::from_str::<NbmusicLink>(value).ok())
+        .filter(|link| !link.provider.trim().is_empty() && !link.song_id.trim().is_empty());
+
+    // 歌单容器：内嵌多个 .nbmusic 附件，没有自己的音频轨
+    let playlist = global_tags
+        .iter()
+        .find(|(name, _)| name == "NBMUSIC_PLAYLIST")
+        .and_then(|(_, value)| serde_json::from_str::<NbmusicPlaylist>(value).ok())
+        .filter(|playlist| !playlist.entries.is_empty());
+
     let mut audio_tracks: Vec<DemuxAudioTrack> = Vec::new();
     for track in tracks.iter().filter(|track| track.track_type == TRACK_TYPE_AUDIO) {
         let mut frames: Vec<(u64, Vec<u8>)> = blocks
-            .iter()
-            .filter(|block| block.track == track.number)
-            .map(|block| (block.ts, block.data.clone()))
-            .collect();
+            .remove(&track.number)
+            .map(|list| list.into_iter().map(|block| (block.ts, block.data)).collect())
+            .unwrap_or_default();
         frames.sort_by_key(|(ts, _)| *ts);
-        if frames.is_empty() {
+        // 轻量解析时不带帧，但轨道仍要保留供音轨枚举/双声道判定使用。
+        if frames.is_empty() && scope == DemuxScope::Full {
             continue;
         }
         let tags = track_tags
@@ -1596,7 +1783,8 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
             frames,
         });
     }
-    if audio_tracks.is_empty() {
+    // 在线链接 / 歌单模式本来就没有音频轨；既无音频又无链接/歌单才判定为损坏文件
+    if audio_tracks.is_empty() && link.is_none() && playlist.is_none() {
         return Err(".nbmusic 中没有可用音频轨".to_string());
     }
 
@@ -1604,10 +1792,13 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
     for track in tracks.iter().filter(|track| track.track_type == TRACK_TYPE_SUBTITLE && track.codec_id.eq_ignore_ascii_case("S_TEXT/NBMUSIC")) {
         let meta: SubtitleCodecMeta = serde_json::from_slice(&track.codec_private).unwrap_or_default();
         let mut cues: Vec<Cue> = blocks
-            .iter()
-            .filter(|block| block.track == track.number)
-            .filter_map(|block| serde_json::from_slice::<Cue>(&block.data).ok())
-            .collect();
+            .remove(&track.number)
+            .map(|list| {
+                list.into_iter()
+                    .filter_map(|block| serde_json::from_slice::<Cue>(&block.data).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         cues.sort_by_key(|cue| cue.start_ms);
         let tags = track_tags
             .iter()
@@ -1727,13 +1918,15 @@ pub fn demux_nbmusic(path: &str) -> Result<NbmusicDemux, String> {
         cover,
         fonts,
         climaxes,
+        link,
+        playlist,
     })
 }
 
 // ─────────────────────────── 查询 / 播放提取 ───────────────────────────
 
 pub fn probe_nbmusic_file(path: &str) -> Result<NbmusicProbe, String> {
-    let demux = demux_nbmusic(path)?;
+    let demux = demux_nbmusic_subtitles(path)?;
     Ok(NbmusicProbe {
         spec: demux.spec,
         id: demux.id,
@@ -1776,12 +1969,114 @@ pub fn probe_nbmusic_file(path: &str) -> Result<NbmusicProbe, String> {
         has_cover: demux.cover.is_some(),
         fonts: demux.fonts.iter().map(|font| font.metadata.clone()).collect(),
         climaxes: demux.climaxes,
+        link: demux.link,
     })
 }
 
+/// 轻量解析结果：只保留播放列表/播放器需要的字段，供进程内缓存复用。
+#[derive(Clone)]
+struct NbmusicSummary {
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    is_dual: bool,
+    link: Option<NbmusicLink>,
+    playlist: Option<NbmusicPlaylist>,
+    audio_tracks: Vec<NbmusicAudioTrackOption>,
+}
+
+struct SummaryEntry {
+    mtime_ms: u128,
+    size: u64,
+    summary: NbmusicSummary,
+}
+
+/// 同一文件在导入扫描、播放取流、音轨枚举时会多次解析头部；
+/// 按 mtime + size 失效的小缓存避免反复读整份容器。
+static NBMUSIC_SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, SummaryEntry>>> = OnceLock::new();
+
+fn nbmusic_file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+fn nbmusic_summary(path: &str) -> Result<NbmusicSummary, String> {
+    let file_path = PathBuf::from(path);
+    let (mtime_ms, size) = nbmusic_file_stamp(&file_path)
+        .ok_or_else(|| format!("无法读取 .nbmusic 信息：{path}"))?;
+    let cache = NBMUSIC_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&file_path) {
+            if entry.mtime_ms == mtime_ms && entry.size == size {
+                return Ok(entry.summary.clone());
+            }
+        }
+    }
+
+    let demux = demux_nbmusic_metadata(path)?;
+    // 旧文件若没写 Info/Duration，退回完整解析一次拿帧时间戳（仅这种文件会走慢路径）
+    let mut duration_ms = demux.duration_ms;
+    if duration_ms == 0 && !demux.audio_tracks.is_empty() {
+        duration_ms = demux_nbmusic(path)
+            .map(|full| full.duration_ms)
+            .unwrap_or(0);
+    }
+    let summary = NbmusicSummary {
+        title: demux.title.clone(),
+        artist: demux.artist.clone(),
+        album: demux.album.clone(),
+        duration_ms,
+        is_dual: declares_dual_project(&demux),
+        link: demux.link.clone(),
+        playlist: demux.playlist.clone(),
+        audio_tracks: demux
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| NbmusicAudioTrackOption {
+                index,
+                uid: track.uid.clone(),
+                codec: track.codec_id.clone(),
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                language: track.language.clone(),
+                title: track.title.clone(),
+                default: track.default,
+                dual_role: track.dual_role.clone(),
+            })
+            .collect(),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(
+            file_path,
+            SummaryEntry {
+                mtime_ms,
+                size,
+                summary: summary.clone(),
+            },
+        );
+    }
+    Ok(summary)
+}
+
 pub fn read_basic_metadata(path: &str) -> Result<(String, String, String, u64), String> {
-    let demux = demux_nbmusic(path)?;
-    Ok((demux.title, demux.artist, demux.album, demux.duration_ms))
+    let summary = nbmusic_summary(path)?;
+    Ok((
+        summary.title,
+        summary.artist,
+        summary.album,
+        summary.duration_ms,
+    ))
 }
 
 /// 把 `.nbmusic` 解成可编辑工程：音频 / 封面 / 字体落到临时目录，
@@ -1789,6 +2084,25 @@ pub fn read_basic_metadata(path: &str) -> Result<(String, String, String, u64), 
 pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
     cleanup_stray_cover_files(path);
     let demux = demux_nbmusic(path)?;
+    // 歌单容器由多个内嵌文件组成，不能当成单个工程打开并覆盖保存
+    if demux.playlist.is_some() {
+        return Err("这是歌单文件，只用于播放，不能作为工程编辑".to_string());
+    }
+    let NbmusicDemux {
+        spec,
+        id,
+        title,
+        artist,
+        album,
+        duration_ms,
+        audio_tracks: demux_audio_tracks,
+        subtitle_tracks: demux_subtitle_tracks,
+        cover,
+        fonts: demux_fonts,
+        climaxes,
+        link,
+        playlist: _,
+    } = demux;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis())
@@ -1801,7 +2115,8 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("创建编辑临时目录失败: {e}"))?;
 
     let mut audio_tracks = Vec::new();
-    for (index, track) in demux.audio_tracks.iter().enumerate() {
+    // 直接把帧 move 进 DemuxAudio，避免编辑页打开时再整轨 clone 一遍（几十 MB 的额外拷贝）。
+    for (index, track) in demux_audio_tracks.into_iter().enumerate() {
         let ext = if track.codec_id.to_ascii_uppercase().starts_with("A_AAC") {
             "aac"
         } else if track.codec_id.to_ascii_uppercase().starts_with("A_MPEG") {
@@ -1816,31 +2131,31 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
         let output = work_dir.join(format!("audio-{}.{}", index + 1, ext));
         let audio = crate::matroska::DemuxAudio {
             codec_id: track.codec_id.clone(),
-            codec_private: track.codec_private.clone(),
+            codec_private: track.codec_private,
             sample_rate: track.sample_rate,
             channels: track.channels,
             bit_depth: track.bit_depth,
-            frames: track.frames.clone(),
-            duration_ms: demux.duration_ms,
+            frames: track.frames,
+            duration_ms,
             cover: None,
             subtitle: None,
         };
         crate::matroska::write_playable_audio(&audio, &output)?;
         audio_tracks.push(NbmusicProjectAudio {
             path: output.to_string_lossy().to_string(),
-            uid: track.uid.clone(),
-            codec: track.codec_id.clone(),
+            uid: track.uid,
+            codec: track.codec_id,
             sample_rate: track.sample_rate,
             channels: track.channels,
-            language: track.language.clone(),
-            title: track.title.clone(),
+            language: track.language,
+            title: track.title,
             default: track.default,
-            dual_role: track.dual_role.clone(),
-            channel_programs: track.channel_programs.clone(),
+            dual_role: track.dual_role,
+            channel_programs: track.channel_programs,
         });
     }
 
-    let cover_path = demux.cover.as_ref().and_then(|(mime, data)| {
+    let cover_path = cover.as_ref().and_then(|(mime, data)| {
         let ext = match mime.as_str() {
             "image/png" => "png",
             "image/jpeg" => "jpg",
@@ -1854,7 +2169,7 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
     });
 
     let mut fonts = Vec::new();
-    for (index, font) in demux.fonts.iter().enumerate() {
+    for (index, font) in demux_fonts.iter().enumerate() {
         let ext = font.metadata.mime.rsplit('/').next().unwrap_or("bin");
         let output = work_dir.join(format!("font-{}.{}", index + 1, ext));
         std::fs::write(&output, &font.data)
@@ -1873,16 +2188,15 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
 
     Ok(NbmusicProject {
         source_path: path.to_string(),
-        spec: demux.spec,
-        id: demux.id,
-        title: demux.title,
-        artist: demux.artist,
-        album: demux.album,
-        duration_ms: demux.duration_ms,
+        spec,
+        id,
+        title,
+        artist,
+        album,
+        duration_ms,
         cover_path,
         audio_tracks,
-        subtitle_tracks: demux
-            .subtitle_tracks
+        subtitle_tracks: demux_subtitle_tracks
             .into_iter()
             .map(|track| NbmusicProjectSubtitle {
                 uid: track.uid,
@@ -1900,13 +2214,39 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
             })
             .collect(),
         fonts,
-        climaxes: demux.climaxes,
+        climaxes,
+        link,
     })
 }
 
-/// 双声道音频对：优先读取 mux 时写入的 left/right 角色，缺失时回退到轨道顺序。
+/// 是否显式声明了双声道工程：音频轨带 left/right 角色，或字幕轨带 dualSide。
+/// 多音轨不等于双声道——原唱/伴奏/多语言这类工程必须按普通多音轨处理，
+/// 否则会被错误地混成左右声道并合并两条字幕。
+fn declares_dual_project(demux: &NbmusicDemux) -> bool {
+    demux.audio_tracks.iter().any(|track| {
+        matches!(track.dual_role.as_deref(), Some("left") | Some("right"))
+    }) || demux
+        .subtitle_tracks
+        .iter()
+        .any(|track| track.dual_side.is_some())
+}
+
+/// 外部判断：给播放缓存选择混音缓存还是单轨缓存
+pub fn is_dual_project(path: &str) -> bool {
+    nbmusic_summary(path)
+        .map(|summary| summary.is_dual)
+        .unwrap_or(false)
+}
+
+/// 是否为歌单容器（内嵌多个 `.nbmusic`，打开后按歌单播放）
+pub fn is_playlist_container(path: &str) -> bool {
+    nbmusic_summary(path)
+        .map(|summary| summary.playlist.is_some())
+        .unwrap_or(false)
+}
+
 fn dual_audio_tracks(demux: &NbmusicDemux) -> Option<(&DemuxAudioTrack, &DemuxAudioTrack)> {
-    if demux.audio_tracks.len() < 2 {
+    if demux.audio_tracks.len() < 2 || !declares_dual_project(demux) {
         return None;
     }
     let left = demux
@@ -1928,7 +2268,11 @@ fn dual_audio_tracks(demux: &NbmusicDemux) -> Option<(&DemuxAudioTrack, &DemuxAu
 }
 
 /// 双声道字幕对：优先读取 dualSide，缺失时回退到字幕轨顺序。
+/// 非双声道工程返回空，避免把普通多轨的两条字幕当成左右声道合并。
 fn dual_subtitle_tracks(demux: &NbmusicDemux) -> Vec<&DemuxSubtitleTrack> {
+    if !declares_dual_project(demux) {
+        return Vec::new();
+    }
     let candidates: Vec<&DemuxSubtitleTrack> = demux
         .subtitle_tracks
         .iter()
@@ -1965,21 +2309,42 @@ fn dual_subtitle_tracks(demux: &NbmusicDemux) -> Vec<&DemuxSubtitleTrack> {
 fn pick_subtitle<'a>(
     demux: &'a NbmusicDemux,
     audio: &DemuxAudioTrack,
-) -> Option<&'a DemuxSubtitleTrack> {    demux
+) -> Option<&'a DemuxSubtitleTrack> {
+    let candidates: Vec<&DemuxSubtitleTrack> = demux
         .subtitle_tracks
         .iter()
         .filter(|track| !track.cues.is_empty())
+        .collect();
+    // 普通多音轨工程：字幕轨常通过 audioBindings 绑定到具体音轨，先按绑定取，
+    // 否则切到伴奏/另一语言轨时会显示默认轨的字幕。
+    candidates
+        .iter()
+        .copied()
         .find(|track| {
-            track.roles.iter().any(|role| role == "original")
-                && (track.language == audio.language || audio.language == "und")
+            track
+                .audio_bindings
+                .iter()
+                .any(|binding| binding.track_uid == audio.uid)
+                && track.roles.iter().any(|role| role == "original")
+        })
+        .or_else(|| {
+            candidates.iter().copied().find(|track| {
+                track.roles.iter().any(|role| role == "original")
+                    && (track.language == audio.language || audio.language == "und")
+            })
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|track| track.roles.iter().any(|role| role == "original"))
         })
         .or_else(|| {
             demux
                 .subtitle_tracks
                 .iter()
-                .find(|track| !track.cues.is_empty() && track.roles.iter().any(|role| role == "original"))
+                .find(|track| !track.cues.is_empty())
         })
-        .or_else(|| demux.subtitle_tracks.iter().find(|track| !track.cues.is_empty()))
 }
 
 /// `.nbmusic` 封面缓存目录：放在系统临时目录（%TEMP%），
@@ -2172,26 +2537,16 @@ pub struct NbmusicAudioTrackOption {
 }
 
 pub fn list_audio_tracks(path: &str) -> Result<Vec<NbmusicAudioTrackOption>, String> {
-    let demux = demux_nbmusic(path)?;
-    if demux.audio_tracks.is_empty() {
+    let summary = nbmusic_summary(path)?;
+    // 歌单容器没有自己的音轨，由播放器展开为多首歌曲
+    if summary.playlist.is_some() {
+        return Ok(Vec::new());
+    }
+    // 在线链接模式没有音频轨是正常状态，返回空列表让播放器隐藏音轨选择
+    if summary.audio_tracks.is_empty() && summary.link.is_none() {
         return Err(".nbmusic 没有可用音频轨".to_string());
     }
-    Ok(demux
-        .audio_tracks
-        .iter()
-        .enumerate()
-        .map(|(index, track)| NbmusicAudioTrackOption {
-            index,
-            uid: track.uid.clone(),
-            codec: track.codec_id.clone(),
-            sample_rate: track.sample_rate,
-            channels: track.channels,
-            language: track.language.clone(),
-            title: track.title.clone(),
-            default: track.default,
-            dual_role: track.dual_role.clone(),
-        })
-        .collect())
+    Ok(summary.audio_tracks)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2633,7 +2988,7 @@ fn dual_subtitle_lrc(demux: &NbmusicDemux) -> String {
 }
 
 pub fn subtitle_lrc_from_path(path: &str) -> Result<String, String> {
-    let demux = demux_nbmusic(path)?;
+    let demux = demux_nbmusic_subtitles(path)?;
     if dual_audio_tracks(&demux).is_some() {
         let lrc = dual_subtitle_lrc(&demux);
         if !lrc.is_empty() {
@@ -2659,18 +3014,624 @@ pub fn extract_cover_to_cache(
     _cache_dir: &Path,
     cache_key: &str,
 ) -> Option<String> {
-    let demux = demux_nbmusic(path).ok()?;
+    let demux = demux_nbmusic_metadata(path).ok()?;
     // 封面统一写系统临时目录，忽略调用方传入的持久缓存目录
     write_cover_cache(&cover_cache_dir(), cache_key, &demux.cover)
 }
 
+// ─────────────────────────── 歌单容器：组合 / 展开 ───────────────────────────
+
+/// 歌单解包目录（按源文件 mtime + size 分桶，文件改动后自动换目录）。
+fn playlist_cache_location(path: &Path) -> Option<(PathBuf, String)> {
+    let (mtime_ms, size) = nbmusic_file_stamp(path)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    mtime_ms.hash(&mut hasher);
+    size.hash(&mut hasher);
+    let tag = format!("{:016x}", hasher.finish());
+    Some((
+        std::env::temp_dir()
+            .join("neobox-nbmusic-playlist")
+            .join(&tag),
+        tag,
+    ))
+}
+
+/// 一次读完整份歌单容器，只取出需要的内嵌 `.nbmusic` 附件。
+/// 避免逐首展开时把整个容器重复读 N 遍。
+fn read_embedded_attachments(
+    path: &str,
+    wanted: &[u64],
+) -> Result<HashMap<u64, Vec<u8>>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("读取歌单容器失败: {e}"))?;
+    let mut out: HashMap<u64, Vec<u8>> = HashMap::new();
+    for (id, body) in parse_children(&data)? {
+        if id != 0x18538067 {
+            continue;
+        }
+        for (sub_id, sub_body) in parse_children(body)? {
+            if sub_id != 0x1941A469 {
+                continue;
+            }
+            for (att_id, att_body) in parse_children(sub_body)? {
+                if att_id != 0x61A7 {
+                    continue;
+                }
+                let (uid, _name, _mime, bytes) = parse_attachment_parts(att_body)?;
+                if wanted.contains(&uid) {
+                    if let Some(bytes) = bytes {
+                        out.insert(uid, bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 展开歌单容器：把每个内嵌 `.nbmusic` 解到 `%TEMP%`（按源文件版本复用），
+/// 返回可直接交给现有播放流程的独立文件列表。
+pub fn read_nbmusic_playlist(path: &str) -> Result<Option<NbmusicPlaylistInfo>, String> {
+    let summary = nbmusic_summary(path)?;
+    let Some(playlist) = summary.playlist else {
+        return Ok(None);
+    };
+    let source = Path::new(path);
+    let (dir, tag) = playlist_cache_location(source)
+        .ok_or_else(|| format!("无法读取歌单文件信息：{path}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建歌单缓存目录失败: {e}"))?;
+
+    // 先算好哪些条目需要解包，再一次性读取容器，避免重复读整份文件
+    let mut missing: Vec<u64> = Vec::new();
+    for (index, entry) in playlist.entries.iter().enumerate() {
+        let output = dir.join(format!("song-{}.nbmusic", index + 1));
+        let valid = std::fs::metadata(&output)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false);
+        if !valid {
+            let uid = entry
+                .attachment_uid
+                .parse::<u64>()
+                .map_err(|_| format!("歌单条目附件 UID 非法：{}", entry.attachment_uid))?;
+            missing.push(uid);
+        }
+    }
+    let mut packed = if missing.is_empty() {
+        HashMap::new()
+    } else {
+        read_embedded_attachments(path, &missing)?
+    };
+
+    let mut entries = Vec::with_capacity(playlist.entries.len());
+    for (index, entry) in playlist.entries.iter().enumerate() {
+        let output = dir.join(format!("song-{}.nbmusic", index + 1));
+        let valid = std::fs::metadata(&output)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false);
+        if !valid {
+            let uid = entry
+                .attachment_uid
+                .parse::<u64>()
+                .map_err(|_| format!("歌单条目附件 UID 非法：{}", entry.attachment_uid))?;
+            let bytes = packed
+                .remove(&uid)
+                .ok_or_else(|| format!("歌单容器里找不到附件 {uid}"))?;
+            let temp = output.with_extension("part");
+            std::fs::write(&temp, &bytes)
+                .map_err(|e| format!("写入歌单缓存失败: {e}"))?;
+            if output.exists() {
+                let _ = std::fs::remove_file(&output);
+            }
+            std::fs::rename(&temp, &output)
+                .map_err(|e| format!("保存歌单缓存失败: {e}"))?;
+        }
+        let output_text = output.to_string_lossy().to_string();
+        let cover_path = extract_cover_to_cache(
+            &output_text,
+            &dir,
+            &format!("{tag}-{}", index + 1),
+        );
+        let title = if entry.title.trim().is_empty() {
+            format!("第 {} 首", index + 1)
+        } else {
+            entry.title.clone()
+        };
+        entries.push(NbmusicPlaylistEntryInfo {
+            index,
+            title,
+            artist: entry.artist.clone(),
+            album: entry.album.clone(),
+            duration_ms: entry.duration_ms,
+            path: output_text,
+            cover_path,
+        });
+    }
+
+    Ok(Some(NbmusicPlaylistInfo {
+        title: if playlist.title.trim().is_empty() {
+            summary.title
+        } else {
+            playlist.title
+        },
+        entries,
+    }))
+}
+
+/// 把多个 `.nbmusic` 组合成一个歌单容器：每个原始文件作为附件原样嵌入，
+/// 不重新编码音频，打开时再按顺序解包播放。
+pub fn combine_nbmusic_files_impl(
+    paths: &[String],
+    output: &str,
+    title: Option<&str>,
+) -> Result<NbmusicCombineResult, String> {
+    if paths.len() < 2 {
+        return Err("至少选择两个 .nbmusic 文件".to_string());
+    }
+    if output.trim().is_empty() {
+        return Err("输出路径不能为空".to_string());
+    }
+    let output_path = PathBuf::from(output);
+    let output_canon = std::fs::canonicalize(&output_path).ok();
+
+    let mut entries: Vec<NbmusicPlaylistEntry> = Vec::new();
+    let mut attachments: Vec<Vec<u8>> = Vec::new();
+    let mut total_duration = 0u64;
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        if !canonical.is_file() {
+            return Err(format!("文件不存在：{path}"));
+        }
+        if let Some(out) = output_canon.as_ref() {
+            if canonical == *out {
+                return Err("输出文件不能和输入文件相同".to_string());
+            }
+        }
+        if seen.contains(&canonical) {
+            return Err(format!("重复选择了同一个文件：{path}"));
+        }
+        seen.push(canonical);
+
+        let summary = nbmusic_summary(path)?;
+        if summary.playlist.is_some() {
+            return Err(format!("{path} 本身是歌单容器，请先选择其中的歌曲再组合"));
+        }
+        if summary.audio_tracks.is_empty() && summary.link.is_none() {
+            return Err(format!("{path} 没有可播放的音频"));
+        }
+        let data = std::fs::read(path).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+        let uid = 1000 + index as u64;
+        let file_name = format!("song-{}.nbmusic", index + 1);
+        attachments.push(build_attachment(
+            uid,
+            &file_name,
+            "application/x-nbmusic",
+            &data,
+            "PlaylistItem",
+        ));
+        let fallback_title = Path::new(path)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        entries.push(NbmusicPlaylistEntry {
+            title: if summary.title.trim().is_empty() {
+                fallback_title
+            } else {
+                summary.title
+            },
+            artist: summary.artist,
+            album: summary.album,
+            duration_ms: summary.duration_ms,
+            attachment_uid: uid.to_string(),
+            file_name,
+        });
+        total_duration = total_duration.saturating_add(summary.duration_ms);
+    }
+
+    let playlist_title = title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            output_path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("nbmusic 歌单")
+                .to_string()
+        });
+    let playlist = NbmusicPlaylist {
+        title: playlist_title.clone(),
+        entries,
+    };
+    let project_id = uuid::Uuid::new_v4().to_string();
+    let global_tags: Vec<Vec<u8>> = vec![
+        build_simple_tag("NBMUSIC_SPEC", "1.0"),
+        build_simple_tag("NBMUSIC_ID", &project_id),
+        build_simple_tag("TITLE", &playlist_title),
+        build_simple_tag(
+            "NBMUSIC_PLAYLIST",
+            &serde_json::to_string(&playlist)
+                .map_err(|e| format!("序列化歌单失败: {e}"))?,
+        ),
+    ];
+    let tags = elem(ID_TAGS, &concat(&[build_tag(None, global_tags)]));
+    let attachments_block = elem(ID_ATTACHMENTS, &concat(&attachments));
+    let info = elem(
+        ID_INFO,
+        &concat(&[
+            uint_elem(ID_TIMECODE_SCALE, TIMECODE_SCALE_NS),
+            float_elem(ID_DURATION, total_duration as f64),
+            str_elem(ID_MUXING_APP, "NeoBox"),
+            str_elem(ID_WRITING_APP, "NeoBox"),
+            str_elem(ID_TITLE, &playlist_title),
+        ]),
+    );
+    let ebml = elem(
+        ID_EBML,
+        &concat(&[
+            uint_elem(ID_EBML_VERSION, 1),
+            uint_elem(ID_EBML_READ_VERSION, 1),
+            uint_elem(ID_EBML_MAX_ID_LENGTH, 4),
+            uint_elem(ID_EBML_MAX_SIZE_LENGTH, 8),
+            str_elem(ID_DOC_TYPE, "matroska"),
+            uint_elem(ID_DOC_TYPE_VERSION, 4),
+            uint_elem(ID_DOC_TYPE_READ_VERSION, 2),
+        ]),
+    );
+    let segment_body = concat(&[info, tags, attachments_block]);
+    let segment = elem(ID_SEGMENT, &segment_body);
+    let mut file = Vec::with_capacity(ebml.len() + segment.len());
+    file.extend_from_slice(&ebml);
+    file.extend_from_slice(&segment);
+
+    let temp_path = output_path.with_extension(format!("nbmusic.{}.part", std::process::id()));
+    std::fs::write(&temp_path, &file).map_err(|e| format!("写入歌单失败: {e}"))?;
+    if output_path.exists() {
+        if let Err(error) = std::fs::remove_file(&output_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("覆盖原歌单失败: {error}"));
+        }
+    }
+    if let Err(error) = std::fs::rename(&temp_path, &output_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("保存歌单失败: {error}"));
+    }
+
+    let size = file.len() as u64;
+    log::info!(
+        "[NBMusic] 组合歌单 {}：{} 首，{} 字节",
+        output,
+        playlist.entries.len(),
+        size
+    );
+    Ok(NbmusicCombineResult {
+        output_path: output.to_string(),
+        song_count: playlist.entries.len(),
+        duration_ms: total_duration,
+        size,
+    })
+}
+
+// ─────────────────────────── 平台歌曲保存 ───────────────────────────
+
+/// 把音乐平台的歌曲保存为 `.nbmusic`。
+///
+/// 前端负责按平台取播放地址、取歌词并解析成 Cue（含 LRC/YRC 逐行时间），
+/// 后端只做「下载音频与封面 → 写临时文件 → 封装容器」，避免在 Rust 侧重复实现歌词解析。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformNbmusicRequest {
+    pub output_path: String,
+    /// 播放地址：可能是本地音频代理的 http 链接，也可能是平台直链或 `file://`（汽水解密落盘）
+    #[serde(default)]
+    pub audio_url: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub cues: Vec<Cue>,
+    /// 平台返回的时长（毫秒），用于收尾字幕不越过歌曲结尾
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// true = 在线链接模式：只记录平台身份，不下载音频
+    #[serde(default)]
+    pub link_only: Option<bool>,
+    #[serde(default)]
+    pub link: Option<NbmusicLink>,
+}
+
+/// 临时工作目录：命令结束（含出错）时删除，不污染用户目录
+struct TempWorkDir(PathBuf);
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 读取远端/本地 URL 的字节与 Content-Type；`file://` 直接读盘（汽水解密结果）
+fn fetch_bytes(url: &str) -> Result<(Vec<u8>, String), String> {
+    if let Some(path) = url.strip_prefix("file://") {
+        let path = if path.starts_with('/')
+            && path.len() > 2
+            && path.as_bytes().get(2) == Some(&b':')
+        {
+            &path[1..]
+        } else {
+            path
+        };
+        let data = std::fs::read(path).map_err(|e| format!("读取本地音频失败: {e}"))?;
+        return Ok((data, String::new()));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("下载失败: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("下载失败：HTTP {}", response.status()));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("读取下载内容失败: {e}"))?
+        .to_vec();
+    Ok((bytes, content_type))
+}
+
+/// 推断音频临时文件扩展名：优先 Content-Type，其次 URL 路径
+fn audio_extension(url: &str, content_type: &str) -> String {
+    let ctype = content_type.to_ascii_lowercase();
+    let from_type = if ctype.contains("mpeg") || ctype.contains("mp3") {
+        Some("mp3")
+    } else if ctype.contains("flac") {
+        Some("flac")
+    } else if ctype.contains("wav") {
+        Some("wav")
+    } else if ctype.contains("mp4") || ctype.contains("m4a") || ctype.contains("aac") {
+        Some("m4a")
+    } else {
+        None
+    };
+    if let Some(ext) = from_type {
+        return ext.to_string();
+    }
+    let path = url.split('?').next().unwrap_or(url);
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" => ext,
+        _ => "m4a".to_string(),
+    }
+}
+
+fn truncate_cue_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn save_platform_nbmusic_blocking(request: PlatformNbmusicRequest) -> Result<NbmusicMuxResult, String> {
+    let link_only = request.link_only.unwrap_or(false);
+    let mut output = request.output_path.trim().to_string();
+    if output.is_empty() {
+        return Err("未选择保存路径".to_string());
+    }
+    if !output.to_ascii_lowercase().ends_with(".nbmusic") {
+        output.push_str(".nbmusic");
+    }
+    if request.title.trim().is_empty() {
+        return Err("歌曲标题为空".to_string());
+    }
+
+    let audio_url = request.audio_url.trim();
+    if link_only {
+        match request.link.as_ref() {
+            Some(link)
+                if !link.provider.trim().is_empty() && !link.song_id.trim().is_empty() => {}
+            _ => return Err("在线链接模式缺少平台歌曲信息".to_string()),
+        }
+    } else if audio_url.is_empty() {
+        return Err("播放地址为空，无法保存".to_string());
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let work = std::env::temp_dir().join(format!(
+        "neobox-nbmusic-save-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let _guard = TempWorkDir(work.clone());
+
+    // 完整模式才下载音频；链接模式容器里只有元数据、封面与歌词
+    let mut audio_tracks: Vec<NbmusicAudioInput> = Vec::new();
+    if !link_only {
+        let (audio_bytes, content_type) = fetch_bytes(audio_url)?;
+        if audio_bytes.is_empty() {
+            return Err("下载到的音频为空".to_string());
+        }
+        let audio_path = work.join(format!("audio.{}", audio_extension(audio_url, &content_type)));
+        std::fs::write(&audio_path, &audio_bytes).map_err(|e| format!("写入临时音频失败: {e}"))?;
+        drop(audio_bytes);
+        audio_tracks.push(NbmusicAudioInput {
+            path: audio_path.to_string_lossy().to_string(),
+            uid: None,
+            language: Some("und".to_string()),
+            title: Some(request.title.clone()),
+            default: Some(true),
+            dual_role: None,
+            channel_programs: Vec::new(),
+        });
+    }
+
+    // 链接模式只存链接：不下载封面、不写歌词字幕，容器里除元数据和链接外不携带任何载荷
+    let mut cover_path: Option<String> = None;
+    if !link_only {
+        if let Some(url) = request
+            .cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if let Ok((bytes, ctype)) = fetch_bytes(url) {
+                if !bytes.is_empty() {
+                    let ext = if ctype.to_ascii_lowercase().contains("png") {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    let path = work.join(format!("cover.{ext}"));
+                    if std::fs::write(&path, &bytes).is_ok() {
+                        cover_path = Some(path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let total_ms = request
+        .duration_ms
+        .or_else(|| request.link.as_ref().and_then(|link| link.duration_ms))
+        .unwrap_or(0);
+    let cues: Vec<Cue> = if link_only {
+        Vec::new()
+    } else {
+        request
+            .cues
+            .into_iter()
+            .filter_map(|mut cue| {
+                if cue.text.trim().is_empty() {
+                    return None;
+                }
+                let mut end = cue.end_ms;
+                if end <= cue.start_ms {
+                    end = cue.start_ms + 3000;
+                }
+                if total_ms > 0 && end > total_ms {
+                    end = total_ms;
+                }
+                if end <= cue.start_ms {
+                    end = cue.start_ms + 1000;
+                }
+                cue.end_ms = end;
+                cue.text = truncate_cue_text(&cue.text, MAX_CUE_TEXT_BYTES);
+                Some(cue)
+            })
+            .collect()
+    };
+
+    let subtitle_tracks = if cues.is_empty() {
+        Vec::new()
+    } else {
+        vec![SubtitleTrackInput {
+            uid: None,
+            language: "und".to_string(),
+            roles: vec!["original".to_string()],
+            audio_bindings: Vec::new(),
+            pronunciation_scheme: None,
+            source_subtitle_uid: None,
+            title: Some("歌词".to_string()),
+            default: Some(true),
+            forced: Some(false),
+            offset_ms: None,
+            dual_side: None,
+            cues,
+        }]
+    };
+
+    let link = if link_only { request.link.clone() } else { None };
+    let options = NbmusicMuxOptions {
+        output_path: output,
+        id: None,
+        audio_tracks,
+        title: Some(request.title.clone()),
+        artist: request.artist,
+        album: request.album,
+        cover_path,
+        subtitle_tracks,
+        fonts: Vec::new(),
+        climaxes: Vec::new(),
+        link,
+        duration_ms: if total_ms > 0 { Some(total_ms) } else { None },
+    };
+
+    mux_nbmusic_file(&options)
+}
+
 // ─────────────────────────── Tauri 命令 ───────────────────────────
+
+#[tauri::command]
+pub async fn save_platform_nbmusic(
+    request: PlatformNbmusicRequest,
+) -> Result<NbmusicMuxResult, String> {
+    tauri::async_runtime::spawn_blocking(move || save_platform_nbmusic_blocking(request))
+        .await
+        .map_err(|error| format!("NBMusic 保存任务异常: {error}"))?
+}
 
 #[tauri::command]
 pub async fn mux_nbmusic(options: NbmusicMuxOptions) -> Result<NbmusicMuxResult, String> {
     tauri::async_runtime::spawn_blocking(move || mux_nbmusic_file(&options))
         .await
         .map_err(|error| format!("NBMusic 合成任务异常: {error}"))?
+}
+
+#[tauri::command]
+pub async fn nbmusic_link_info(path: String) -> Result<Option<NbmusicLink>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(nbmusic_summary(&path)?.link))
+        .await
+        .map_err(|error| format!("NBMusic 链接读取任务异常: {error}"))?
+}
+
+#[tauri::command]
+pub async fn nbmusic_playlist_info(
+    path: String,
+) -> Result<Option<NbmusicPlaylistInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_nbmusic_playlist(&path))
+        .await
+        .map_err(|error| format!("NBMusic 歌单读取任务异常: {error}"))?
+}
+
+#[tauri::command]
+pub async fn combine_nbmusic_files(
+    paths: Vec<String>,
+    output: String,
+    title: Option<String>,
+) -> Result<NbmusicCombineResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        combine_nbmusic_files_impl(&paths, &output, title.as_deref())
+    })
+    .await
+    .map_err(|error| format!("NBMusic 组合任务异常: {error}"))?
 }
 
 #[tauri::command]

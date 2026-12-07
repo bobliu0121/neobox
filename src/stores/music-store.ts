@@ -13,6 +13,8 @@ import type {
   SongUrlResult,
   KaraokeLine,
   MusicProvider,
+  NbmusicLinkInfo,
+  NbmusicPlaylistInfo,
   CommentPage,
   Album,
   Mv,
@@ -406,6 +408,12 @@ interface MusicState {
   toggleLike: (songId: string) => Promise<void>;
   loadLyrics: (songId: string) => Promise<void>;
   loadLyricsForSong: (song: Song) => Promise<void>;
+  /** 保存模式选择弹窗当前针对的歌曲 */
+  nbmusicSaveTarget: Song | null;
+  requestSaveNbmusic: (song: Song) => void;
+  closeNbmusicSaveDialog: () => void;
+  /** 把在线平台歌曲保存为本地 `.nbmusic`；mode=link 时只记录平台链接，不下载音频 */
+  savePlatformNbmusic: (song: Song, mode?: "audio" | "link") => Promise<void>;
   loadRecommendations: () => Promise<void>;
   loadOfficialCharts: () => Promise<void>;
   togglePlaylistSubscribe: (playlistId: string, currentSubscribed: boolean) => Promise<void>;
@@ -580,6 +588,8 @@ interface LocalSongInfoPayload {
   has_lyric: boolean;
   /// 实际播放路径（MKA 为解封装后的缓存文件；其它格式与 path 相同）
   play_path: string;
+  /// 是否为 .nbmusic 歌单容器
+  is_playlist: boolean;
 }
 
 /// 把后端返回的本地歌曲元信息合并进 localSongs 并持久化（供单文件/文件夹导入复用）。
@@ -618,6 +628,8 @@ async function mergeLocalSongInfos(
     _localCoverPath: info.cover_path || undefined,
     // 是否存在同目录歌词文件，播放器据此决定是否显示歌词面板
     _localHasLyric: info.has_lyric,
+    // `.nbmusic` 歌单容器：播放时展开为多首歌曲
+    _nbmusicPlaylist: info.is_playlist,
   }));
 
   set((state) => {
@@ -865,6 +877,112 @@ export function coverProxyUrl(url: string, proxyPort: number): string {
   if (url.startsWith("http://asset.localhost/") || url.startsWith("https://asset.localhost/")) return url;
   if (!proxyPort) return url;
   return `http://127.0.0.1:${proxyPort}/cover?url=${encodeURIComponent(url)}`;
+}
+
+/** 按平台取歌曲播放地址（保存 `.nbmusic` 用；与 playSong 的取值参数保持一致） */
+async function requestSongUrl(song: Song, quality: string): Promise<SongUrlResult> {
+  if (song.provider === "kugou") {
+    return invoke<SongUrlResult>("kugou_song_url", {
+      hash: song.hash || song.id,
+      albumId: song.album_id,
+      albumAudioId: song.album_audio_id,
+      quality,
+      hqHash: song.hq_hash,
+      sqHash: song.sq_hash,
+      resHash: song.res_hash,
+    });
+  }
+  if (song.provider === "qqmusic") {
+    return invoke<SongUrlResult>("qq_song_url", {
+      mid: song.mid || song.id,
+      mediaMid: song.media_mid,
+      quality,
+    });
+  }
+  if (song.provider === "migu") {
+    return invoke<SongUrlResult>("migu_song_url", {
+      contentId: song.content_id || song.id,
+      copyrightId: song.id,
+      quality,
+    });
+  }
+  if (song.provider === "qishui") {
+    return invoke<SongUrlResult>("qishui_song_url", { id: song.id, quality });
+  }
+  if (song.provider === "spotify") {
+    return invoke<SongUrlResult>("spotify_song_url", { id: song.id });
+  }
+  return invoke<SongUrlResult>("music_song_url", { id: song.id, quality });
+}
+
+/** 按平台取歌词（保存 `.nbmusic` 用；Spotify 试听无歌词接口） */
+async function requestSongLyrics(song: Song): Promise<Lyrics> {
+  if (song.provider === "kugou") {
+    return invoke<Lyrics>("kugou_lyric", {
+      hash: song.hash || song.id,
+      albumAudioId: song.album_audio_id,
+      duration: Math.floor(song.duration / 1000),
+    });
+  }
+  if (song.provider === "qqmusic") {
+    return invoke<Lyrics>("qq_lyric", { mid: song.mid || song.id, id: song.id });
+  }
+  if (song.provider === "migu") {
+    return invoke<Lyrics>("migu_lyric", {
+      contentId: song.content_id || song.id,
+      copyrightId: song.id,
+    });
+  }
+  if (song.provider === "qishui") {
+    return invoke<Lyrics>("qishui_lyric", { id: song.id });
+  }
+  if (song.provider === "spotify") {
+    return { lyric: "" };
+  }
+  return invoke<Lyrics>("music_lyric", { id: song.id });
+}
+
+/** 文件名里不能出现的字符统一替换，避免保存对话框路径非法 */
+function sanitizeFileStem(name: string): string {
+  return (name || "").replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, " ").trim();
+}
+
+/** 用 `.nbmusic` 里的平台身份还原出一首“平台歌曲”，复用既有的取流/取词命令 */
+function songFromNbmusicLink(base: Song, link: NbmusicLinkInfo): Song {
+  return {
+    ...base,
+    provider: link.provider,
+    id: link.songId,
+    mid: link.mid,
+    media_mid: link.mediaMid,
+    hash: link.hash,
+    album_id: link.albumId,
+    album_audio_id: link.albumAudioId,
+    hq_hash: link.hqHash,
+    sq_hash: link.sqHash,
+    res_hash: link.resHash,
+    content_id: link.contentId,
+  };
+}
+
+/** 从平台歌曲收集写进 NBMUSIC_LINK 的身份字段（字段名按 Rust camelCase） */
+function nbmusicLinkFromSong(song: Song, coverUrl?: string): NbmusicLinkInfo {
+  return {
+    provider: song.provider,
+    songId: song.id,
+    mid: song.mid,
+    mediaMid: song.media_mid,
+    hash: song.hash,
+    albumId: song.album_id,
+    albumAudioId: song.album_audio_id,
+    hqHash: song.hq_hash,
+    sqHash: song.sq_hash,
+    resHash: song.res_hash,
+    contentId: song.content_id,
+    qqSongId: song.qq_song_id,
+    durationMs: song.duration > 0 ? Math.round(song.duration) : undefined,
+    coverUrl,
+  };
 }
 
 /// 后端 verify_local_covers 返回的单条封面修复结果
@@ -1150,6 +1268,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   vinylCustomColor: "#E8B04B",
   expandedStyle: "modern",
   musicToast: null,
+  nbmusicSaveTarget: null,
   adUnlockSong: null,
   adUnlockCountdown: 0,
   dynamicEnabled: false,
@@ -2134,6 +2253,44 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       if (idx >= 0) set({ currentIndex: idx });
     }
 
+    // `.nbmusic` 歌单容器：先展开为多首歌曲，再按歌单顺序播放
+    if (song.provider === "local" && song._nbmusicPlaylist) {
+      const containerPath = song._localPath || song.hash || "";
+      if (/\.nbmusic$/i.test(containerPath)) {
+        try {
+          const playlist = await invoke<NbmusicPlaylistInfo | null>("nbmusic_playlist_info", {
+            path: containerPath,
+          });
+          if (mySeq !== playSongSeq) return;
+          const entries = playlist?.entries ?? [];
+          if (entries.length > 0) {
+            const songs: Song[] = entries.map((entry) => ({
+              provider: "local",
+              id: `${song.id}#nbpl${entry.index}`,
+              name: entry.title || `第 ${entry.index + 1} 首`,
+              artist: entry.artist || song.artist,
+              artists: entry.artist ? [{ name: entry.artist }] : [],
+              album: entry.album || song.album,
+              cover: entry.coverPath ? convertFileSrc(entry.coverPath) : "",
+              duration: entry.durationMs,
+              fee: 0,
+              playable: true,
+              language: 0,
+              hash: entry.path,
+              _localPath: entry.path,
+              _localCoverPath: entry.coverPath,
+              _localFolderId: song._localFolderId,
+              _localHasLyric: true,
+            }));
+            await get().playSong(songs[0], songs);
+            return;
+          }
+        } catch (err) {
+          console.warn("[Music] 展开 .nbmusic 歌单失败:", err);
+        }
+      }
+    }
+
     // 参考 Mineradio: 在 URL 获取之前就 dispatch 歌词加载（与 URL 获取并行）
     // 不立即清空 currentLyrics，保留旧歌词避免闪烁，新歌词加载完成后自动替换
     // 用户手动点击时重置跳过计数
@@ -2179,19 +2336,93 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           return;
         }
         if (mySeq !== playSongSeq) return;
+        // 在线链接模式的 .nbmusic：容器里没有音频，按记录的平台身份实时取流
+        if (/\.nbmusic$/i.test(localPath)) {
+          let link: NbmusicLinkInfo | null = null;
+          try {
+            link = await invoke<NbmusicLinkInfo | null>("nbmusic_link_info", { path: localPath });
+          } catch (e) {
+            console.warn("[Music] 读取 .nbmusic 在线链接失败:", e);
+          }
+          if (link) {
+            if (mySeq !== playSongSeq) return;
+            try {
+              const linkSong = songFromNbmusicLink(song, link);
+              const result = await requestSongUrl(linkSong, get().playbackQuality);
+              if (mySeq !== playSongSeq) return;
+              if (!result.playable || !result.url) {
+                set({
+                  isPlaying: false,
+                  musicToast: {
+                    type: "warning",
+                    message: result.message || "在线链接已失效（可能需要会员或已下架）",
+                  },
+                });
+                return;
+              }
+              // 代理会给平台直链补 Referer/Cookie；汽水的 file:// 由同一函数转成 asset 协议
+              audio.src = await getProxyAudioUrl(result.url, state.proxyPort);
+              audio.volume = get().volume;
+              await audio.play();
+              if (mySeq !== playSongSeq) return;
+              set({
+                isPlaying: true,
+                currentQuality: result.quality || "在线链接",
+                currentBitrate: result.br || 0,
+              });
+              pushSmtc(true);
+              recordPlayHistory(song, !!opts?.fromHistory);
+            } catch (err) {
+              if (mySeq !== playSongSeq) return;
+              console.error("Play link-mode nbmusic failed:", err);
+              set({
+                isPlaying: false,
+                musicToast: { type: "warning", message: "在线链接播放失败，请检查网络或歌曲是否下架" },
+              });
+            }
+            return;
+          }
+        }
+        // 歌单展开出来的 `.nbmusic` 还没有播放缓存：首次播放时解封装默认音轨
+        let playablePath = localPath;
+        if (/\.nbmusic$/i.test(localPath) && !song._localPlayPath) {
+          try {
+            const prepared = await invoke<NbmusicTrackPlaybackPayload>(
+              "nbmusic_select_audio_track",
+              { path: localPath, trackIndex: null }
+            );
+            if (mySeq !== playSongSeq) return;
+            if (prepared.playPath) {
+              playablePath = prepared.playPath;
+              const updated: Song = {
+                ...song,
+                _localPlayPath: prepared.playPath,
+                duration: prepared.durationMs || song.duration,
+                _localHasLyric: true,
+              };
+              song = updated;
+              set((st) => ({
+                currentSong: st.currentSong?.id === song.id ? updated : st.currentSong,
+                playQueue: st.playQueue.map((item) => (item.id === song.id ? updated : item)),
+              }));
+            }
+          } catch (err) {
+            console.warn("[Music] 解封装 .nbmusic 默认音轨失败:", err);
+          }
+        }
         // mka 容器格式在 WebView2 中 MIME 类型识别不一致，用 blob URL 强制正确类型
-        const isMka = /\.mka$/i.test(localPath);
+        const isMka = /\.mka$/i.test(playablePath);
         let audioUrl: string;
         if (isMka) {
           try {
-            const resp = await fetch(convertFileSrc(localPath));
+            const resp = await fetch(convertFileSrc(playablePath));
             const blob = await resp.blob();
             audioUrl = URL.createObjectURL(blob);
           } catch {
-            audioUrl = convertFileSrc(localPath);
+            audioUrl = convertFileSrc(playablePath);
           }
         } else {
-          audioUrl = convertFileSrc(localPath);
+          audioUrl = convertFileSrc(playablePath);
         }
         audio.src = audioUrl;
         // 使用 await 后的最新音量：冷启动时音量可能在本次 playSong 等待期间才从磁盘恢复
@@ -3923,6 +4154,120 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       }
     } finally {
       set({ loadingLyrics: false });
+    }
+  },
+
+  requestSaveNbmusic: (song) => {
+    if (song.provider === "local" || !song.provider) {
+      set({ musicToast: { type: "warning", message: "本地歌曲已是本地文件，无需保存为 .nbmusic" } });
+      return;
+    }
+    set({ nbmusicSaveTarget: song });
+  },
+
+  closeNbmusicSaveDialog: () => {
+    set({ nbmusicSaveTarget: null });
+  },
+
+  savePlatformNbmusic: async (song, mode = "audio") => {
+    const state = get();
+    set({ nbmusicSaveTarget: null });
+    if (song.provider === "local" || !song.provider) {
+      set({ musicToast: { type: "warning", message: "本地歌曲已是本地文件，无需保存为 .nbmusic" } });
+      return;
+    }
+    const linkOnly = mode === "link";
+
+    // 先让用户选好落点，取消就不再发起网络请求
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const stem = sanitizeFileStem(`${song.name}${song.artist ? ` - ${song.artist}` : ""}`) || "未命名";
+    let target: string | null = null;
+    try {
+      target = await save({
+        defaultPath: `${stem}.nbmusic`,
+        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
+      });
+    } catch (e) {
+      console.error("[Music] open save dialog failed:", e);
+      set({ musicToast: { type: "error", message: "无法打开保存对话框" } });
+      return;
+    }
+    if (!target) return;
+
+    set({ musicToast: { type: "success", message: linkOnly ? "正在保存在线链接 .nbmusic…" : "正在保存为 .nbmusic…" } });
+
+    try {
+      // 只有完整模式需要音频；链接模式先确认平台能取到流，避免存下一个打不开的链接
+      let audioUrl = "";
+      const urlResult = await requestSongUrl(song, state.playbackQuality);
+      if (linkOnly) {
+        if (!urlResult.playable || !urlResult.url) {
+          set({
+            musicToast: {
+              type: "warning",
+              message: urlResult.message || "该歌曲当前无法在平台取流，无法建立在线链接",
+            },
+          });
+          return;
+        }
+      } else {
+        if (!urlResult.playable || !urlResult.url) {
+          set({
+            musicToast: {
+              type: "warning",
+              message: urlResult.message || "无法获取播放地址（可能需要会员或已下架）",
+            },
+          });
+          return;
+        }
+        // 平台直链需要本地代理补 Referer/Cookie；汽水已是解密后的 file://，交给后端直接读盘
+        audioUrl = urlResult.url.startsWith("file://")
+          ? urlResult.url
+          : await getProxyAudioUrl(urlResult.url, state.proxyPort);
+      }
+
+      // 歌词转成 Cue：优先 YRC 逐字（buildKaraokeLines 内部处理）；链接模式不写字幕
+      let cues: Array<{ startMs: number; endMs: number; text: string }> = [];
+      if (!linkOnly) {
+        try {
+          const lyrics = await requestSongLyrics(song);
+          cues = buildKaraokeLines(lyrics)
+            .filter((line) => line.text.trim().length > 0)
+            .map((line) => {
+              const start = Math.max(0, Math.round(line.time * 1000));
+              const end = Math.max(start + 500, Math.round((line.time + (line.duration || 3)) * 1000));
+              return { startMs: start, endMs: end, text: line.text.trim() };
+            });
+        } catch (e) {
+          console.warn("[Music] savePlatformNbmusic: lyric fetch failed, saving without lyrics", e);
+        }
+      }
+
+      // 链接模式只保留链接与基础元数据：不下载封面、不打包歌词
+      const coverUrl = !linkOnly && song.cover ? coverProxyUrl(song.cover, state.proxyPort) : undefined;
+      const result = await invoke<{ outputPath: string; size: number }>("save_platform_nbmusic", {
+        request: {
+          outputPath: target,
+          audioUrl,
+          title: song.name,
+          artist: song.artist || undefined,
+          album: song.album || undefined,
+          coverUrl,
+          cues,
+          durationMs: song.duration > 0 ? Math.round(song.duration) : undefined,
+          linkOnly,
+          link: linkOnly ? nbmusicLinkFromSong(song, song.cover || undefined) : undefined,
+        },
+      });
+      set({
+        musicToast: {
+          type: "success",
+          message: `${linkOnly ? "已保存在线链接" : "已保存"}为 .nbmusic：${result.outputPath}`,
+        },
+      });
+    } catch (e) {
+      console.error("[Music] savePlatformNbmusic failed:", e);
+      set({ musicToast: { type: "error", message: `保存失败：${String(e)}` } });
     }
   },
 

@@ -37,6 +37,8 @@ pub struct LocalSongInfo {
     pub has_lyric: bool,
     /// 实际用于播放的文件路径（MKA 会解封装为缓存音频；其它格式与 path 相同）
     pub play_path: String,
+    /// `.nbmusic` 歌单容器：打开时展开为多首歌曲顺序播放
+    pub is_playlist: bool,
 }
 
 /// 封面缓存目录：应用缓存目录下的 covers 子目录
@@ -610,6 +612,7 @@ fn build_local_song_info(
     // 解封装出音轨写入缓存，播放时使用缓存文件。
     let mut play_path = raw_path.to_string();
     let mut has_lyric = find_local_lyric_path(path).is_some();
+    let mut is_playlist = false;
     if extension == "mka" || extension == "nbmusic" {
         // lofty 对 Matroska 的 pictures() 不可靠：读不到内嵌 cover 时会错误地
         // 走文件夹兜底，把同目录下的图片当成封面。对于这类容器一律清空 lofty 结果，
@@ -618,6 +621,7 @@ fn build_local_song_info(
         cover_source.clear();
 
         if extension == "nbmusic" {
+            is_playlist = crate::nbmusic::is_playlist_container(raw_path);
             if let Ok((nb_title, nb_artist, nb_album, nb_duration)) =
                 crate::nbmusic::read_basic_metadata(raw_path)
             {
@@ -636,7 +640,9 @@ fn build_local_song_info(
             }
         }
 
-        if let Some(play_dir) = play_cache_dir {
+        // 歌单容器本身没有音频，播放时展开为多首歌曲；导入阶段不做解封装/缓存
+        let effective_play_dir = if is_playlist { None } else { play_cache_dir };
+        if let Some(play_dir) = effective_play_dir {
             let cache_key = playback_cache_key(path, &id);
             // .nbmusic 的双声道字幕带专用标记，使用 v3 缓存避免复用旧版无标记 LRC。
             let lyric_cache_name = if extension == "nbmusic" {
@@ -648,7 +654,14 @@ fn build_local_song_info(
             // （{key}.mp3 等）不能再直接复用，否则会继续只播一条音轨、只显示一条字幕。
             let mut cached = None;
             if extension == "nbmusic" {
-                for ext in ["stereo.m4a", "stereo.wav"] {
+                // 只有显式声明双声道的工程才用混音缓存；普通多音轨用单轨缓存，
+                // 否则会把原唱/伴奏这类工程错当成左右声道混音。
+                let exts: &[&str] = if crate::nbmusic::is_dual_project(raw_path) {
+                    &["stereo.m4a", "stereo.wav"]
+                } else {
+                    &["m4a", "aac", "mp3", "flac", "wav"]
+                };
+                for ext in exts {
                     let candidate = play_dir.join(format!("{cache_key}.{ext}"));
                     if candidate.is_file() {
                         cached = Some(candidate.to_string_lossy().to_string());
@@ -689,21 +702,31 @@ fn build_local_song_info(
                         }
                     }
                     if !cover_found {
-                        match extract_container_audio(&extension, raw_path, play_dir, &cache_key) {
-                            Ok((_, container_cover, container_duration)) => {
-                                if duration_ms == 0 && container_duration > 0 {
-                                    duration_ms = container_duration;
-                                }
-                                if let Some(container_cover) = container_cover {
-                                    cover_path = container_cover;
-                                    cover_source = "embedded".to_string();
-                                }
+                        if extension == "nbmusic" {
+                            // 封面缓存被清理时只读标签/附件取封面，避免为了封面再整份解封装 + 重写音频
+                            if let Some(cover) =
+                                crate::nbmusic::extract_cover_to_cache(raw_path, play_dir, &cache_key)
+                            {
+                                cover_path = cover;
+                                cover_source = "embedded".to_string();
                             }
-                            Err(error) => {
-                                log::warn!(
-                                    "[Music] 重新提取容器封面失败 {}: {error}",
-                                    path.display()
-                                );
+                        } else {
+                            match extract_container_audio(&extension, raw_path, play_dir, &cache_key) {
+                                Ok((_, container_cover, container_duration)) => {
+                                    if duration_ms == 0 && container_duration > 0 {
+                                        duration_ms = container_duration;
+                                    }
+                                    if let Some(container_cover) = container_cover {
+                                        cover_path = container_cover;
+                                        cover_source = "embedded".to_string();
+                                    }
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "[Music] 重新提取容器封面失败 {}: {error}",
+                                        path.display()
+                                    );
+                                }
                             }
                         }
                     }
@@ -724,6 +747,16 @@ fn build_local_song_info(
                     }
                     Err(error) => {
                         log::warn!("[Music] 解析容器失败 {}: {error}", path.display());
+                        // 在线链接模式的 `.nbmusic` 没有音频轨，音频提取必然失败；
+                        // 封面与歌词仍在容器里，单独兜底提取，避免本地列表丢封面。
+                        if extension == "nbmusic" {
+                            if let Some(cover) =
+                                crate::nbmusic::extract_cover_to_cache(raw_path, play_dir, &cache_key)
+                            {
+                                cover_path = cover;
+                                cover_source = "embedded".to_string();
+                            }
+                        }
                     }
                 },
             }
@@ -745,6 +778,7 @@ fn build_local_song_info(
         // 是否存在歌词：同目录 .lrc/.txt，或 MKA 内嵌字幕
         has_lyric,
         play_path,
+        is_playlist,
     })
 }
 

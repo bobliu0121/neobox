@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 import { useLocation } from "react-router-dom";
 import { useAppStartup } from "@/contexts/app-startup-context";
@@ -2154,7 +2154,10 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                           </Box>
                         )}
                         {nbmusicTracks.map((track) => {
-                          const active = nbmusicTrackIndex === track.index;
+                          // 普通多音轨没有“混音”项：null 实际播放默认轨，高亮该轨
+                          const active = nbmusicHasDual
+                            ? nbmusicTrackIndex === track.index
+                            : nbmusicActiveTrack?.index === track.index;
                           const detail = [
                             track.language && track.language !== "und" ? track.language : "",
                             track.channels === 1 ? "单声道" : track.channels === 2 ? "立体声" : `${track.channels} 声道`,
@@ -2480,6 +2483,43 @@ const PlayerProgress = memo(function PlayerProgress({
 // 关键：用 local state 监听 timeupdate，播放期间不更新 store
 // 这样搜索框等组件完全不受播放影响
 // ═══════════════════════════════════════════════
+// ═══════════════════════════════════════════════
+// 保存为 .nbmusic 的模式选择：完整内嵌 vs 仅在线链接
+// ═══════════════════════════════════════════════
+const NbmusicSaveModeModal = memo(function NbmusicSaveModeModal() {
+  const target = useMusicStore((s) => s.nbmusicSaveTarget);
+  const close = useMusicStore((s) => s.closeNbmusicSaveDialog);
+  const save = useMusicStore((s) => s.savePlatformNbmusic);
+  const titleColor = useColorModeValue("gray.800", "white");
+  const hintColor = useColorModeValue("gray.500", "gray.400");
+  return (
+    <Modal isOpen={!!target} onClose={close} isCentered size="md">
+      <ModalOverlay />
+      <ModalContent>
+        <ModalHeader fontSize="md">保存为 .nbmusic</ModalHeader>
+        <ModalCloseButton />
+        <ModalBody pb={6}>
+          <Text fontSize="sm" color={titleColor} mb={4} noOfLines={2}>
+            {target ? `${target.name}${target.artist ? ` - ${target.artist}` : ""}` : ""}
+          </Text>
+          <Button w="100%" mb={1} colorScheme="blue" onClick={() => target && void save(target, "audio")}>
+            完整保存（内嵌音频）
+          </Button>
+          <Text fontSize="xs" color={hintColor} mb={4}>
+            音频、封面、歌词全部封装进文件，离线可播，体积较大。
+          </Text>
+          <Button w="100%" mb={1} variant="outline" onClick={() => target && void save(target, "link")}>
+            仅保存在线链接
+          </Button>
+          <Text fontSize="xs" color={hintColor}>
+            只记录平台、歌曲身份与时长，不含封面和歌词，文件极小；播放时需要联网，平台下架或会员失效会打不开。
+          </Text>
+        </ModalBody>
+      </ModalContent>
+    </Modal>
+  );
+});
+
 const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () => void; hidden?: boolean }) {
   const currentSong = useMusicStore((s) => s.currentSong);
   const isPlaying = useMusicStore((s) => s.isPlaying);
@@ -2520,15 +2560,18 @@ const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () 
 
   if (!currentSong) {
     return (
-      <LiquidGlassCard
-        p={3}
-        flexShrink={0}
-        sx={{ marginTop: "auto", position: "relative" }}
-      >
-        <HStack spacing={4} align="center" justify="center" h="56px">
-          <Text color={subTextColor} fontSize="sm">未播放音乐</Text>
-        </HStack>
-      </LiquidGlassCard>
+      <>
+        <LiquidGlassCard
+          p={3}
+          flexShrink={0}
+          sx={{ marginTop: "auto", position: "relative" }}
+        >
+          <HStack spacing={4} align="center" justify="center" h="56px">
+            <Text color={subTextColor} fontSize="sm">未播放音乐</Text>
+          </HStack>
+        </LiquidGlassCard>
+        <NbmusicSaveModeModal />
+      </>
     );
   }
 
@@ -2621,6 +2664,18 @@ const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () 
                 onClick={() => useMusicStore.getState().toggleLike(currentSong.id)}
               />
             </Tooltip>
+            {currentSong.provider !== "local" && (
+              <Tooltip label="保存为 .nbmusic">
+                <IconButton
+                  aria-label="保存为 .nbmusic"
+                  icon={<FileMusic size={16} />}
+                  size="sm"
+                  variant="ghost"
+                  sx={{ color: textColor, _hover: { bg: hoverBg, color: activeColor } }}
+                  onClick={() => useMusicStore.getState().requestSaveNbmusic(currentSong)}
+                />
+              </Tooltip>
+            )}
           </HStack>
 
           {/* 右侧：音质 + 音量 + 播放队列 */}
@@ -2778,6 +2833,7 @@ const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () 
       </VStack>
     </LiquidGlassCard>
     <DesktopLyricsSettingsModal isOpen={dlSettingsOpen} onClose={() => setDlSettingsOpen(false)} />
+    <NbmusicSaveModeModal />
     </>
     );
   });
@@ -2847,8 +2903,14 @@ interface SongRowProps {
   onAddToQueue: (song: Song) => void;
   onTogglePlay: () => void;
   onToggleLike: (songId: string) => void;
+  onSaveAsNbmusic: (song: Song) => void;
   onArtistClick?: (artist: Artist) => void;
 }
+
+// 保存为 .nbmusic：模块级常量，避免每次渲染换新引用破坏 SongRow 的 memo
+const saveSongAsNbmusic = (song: Song) => {
+  useMusicStore.getState().requestSaveNbmusic(song);
+};
 
 const SongRow = memo(function SongRow({
   song,
@@ -2868,6 +2930,7 @@ const SongRow = memo(function SongRow({
   onAddToQueue,
   onTogglePlay,
   onToggleLike,
+  onSaveAsNbmusic,
   onArtistClick,
 }: SongRowProps) {
   // 语言标签底色。必须在组件顶层取：useColorModeValue 内部是 useContext，
@@ -2963,6 +3026,20 @@ const SongRow = memo(function SongRow({
           onAddToQueue(song);
         }}
       />
+      {song.provider !== "local" && (
+        <IconButton
+          aria-label="保存为 .nbmusic"
+          title="保存为 .nbmusic"
+          icon={<FileMusic size={14} />}
+          size="xs"
+          variant="ghost"
+          sx={{ color: subTextColor, _hover: { bg: hoverBg, color: activeColor } }}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSaveAsNbmusic(song);
+          }}
+        />
+      )}
       <IconButton
         aria-label={isLiked ? "取消红心" : "红心"}
         title={isLiked ? "取消红心" : "红心"}
@@ -4178,6 +4255,7 @@ const SearchBox = memo(function SearchBox({
         onAddToQueue={onAddToQueue}
         onTogglePlay={onTogglePlay}
         onToggleLike={onToggleLike}
+        onSaveAsNbmusic={saveSongAsNbmusic}
         onArtistClick={onArtistClick}
       />
     );
@@ -4851,6 +4929,48 @@ setPlaylistKeyword("");
     }
   }, [storeActions, toast]);
 
+  // ── 多个 .nbmusic 组合成一个歌单容器 ──
+  const handleCombineNbmusic = useCallback(async () => {
+    try {
+      const selected = await open({
+        multiple: true,
+        title: "选择要组合的 .nbmusic（按选择顺序播放）",
+        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
+      });
+      if (!selected) return;
+      const paths = (Array.isArray(selected) ? selected : [selected]).filter(
+        (p): p is string => typeof p === "string"
+      );
+      if (paths.length < 2) {
+        toast({ title: "至少选择两个文件", description: "组合歌单需要两个或以上的 .nbmusic", status: "warning", duration: 2500, isClosable: true });
+        return;
+      }
+      const output = await save({
+        title: "保存组合后的歌单",
+        defaultPath: "未命名歌单.nbmusic",
+        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
+      });
+      if (!output) return;
+      const result = await invoke<{ outputPath: string; songCount: number; size: number }>(
+        "combine_nbmusic_files",
+        { paths, output, title: null }
+      );
+      await storeActions.importLocalSongs([result.outputPath]);
+      setLocalFolderId(null);
+      setLeftPanelView("local");
+      toast({
+        title: "歌单已创建",
+        description: `已组合 ${result.songCount} 首歌曲：${result.outputPath}`,
+        status: "success",
+        duration: 4000,
+        isClosable: true,
+      });
+    } catch (e) {
+      console.error("Combine nbmusic error:", e);
+      toast({ title: "组合失败", description: String(e) || "无法创建歌单", status: "error", duration: 3000, isClosable: true });
+    }
+  }, [storeActions, toast]);
+
   // ── 导入本地歌曲文件夹（recursive=false 仅当前文件夹，true 含子文件夹） ──
   const handleImportLocalFolder = useCallback(async (recursive: boolean) => {
     try {
@@ -5136,6 +5256,7 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
       onAddToQueue={onAddToQueue}
       onTogglePlay={onTogglePlay}
       onToggleLike={onToggleLike}
+      onSaveAsNbmusic={saveSongAsNbmusic}
       onArtistClick={handleArtistClick}
     />
   ), [currentSong, isPlaying, likedSongIds, loginInfo, proxyPort, activeColor, hoverBg, itemHoverBg, itemActiveBg, textColor, subTextColor, liquidGlassEnabled, onPlay, onAddToQueue, onTogglePlay, onToggleLike, handleArtistClick]);
@@ -6645,6 +6766,17 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                     variant="ghost"
                     isDisabled={importingLocal}
                     onClick={() => handleImportLocalFolder(true)}
+                    sx={{ color: activeColor, _hover: { bg: hoverBg } }}
+                  />
+                </Tooltip>
+                <Tooltip label="组合多个 .nbmusic 为歌单">
+                  <IconButton
+                    aria-label="组合多个 .nbmusic 为歌单"
+                    icon={<ListPlus size={15} />}
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={importingLocal}
+                    onClick={handleCombineNbmusic}
                     sx={{ color: activeColor, _hover: { bg: hoverBg } }}
                   />
                 </Tooltip>

@@ -26,7 +26,7 @@ import {
 } from "@/lib/update-checker";
 import { IS_STORE_BUILD } from "@/lib/build-flags";
 
-const CURRENT_VERSION = "v1.4.2";
+const CURRENT_VERSION = "v1.4.3";
 const AUTO_UPDATE_KEY = "neobox_auto_update";
 const UPDATE_SOURCE_KEY = "neobox_update_source";
 const DEFAULT_UPDATE_SOURCE: UpdateSource = "gitee";

@@ -33,6 +33,8 @@ export interface Song {
   _localFolderId?: string;
   /** 是否存在同目录的歌词文件（.lrc/.txt），决定播放器是否显示歌词面板 */
   _localHasLyric?: boolean;
+  /** `.nbmusic` 歌单容器：打开时展开为多首歌曲顺序播放 */
+  _nbmusicPlaylist?: boolean;
 }
 
 /** 本地导入的文件夹（「本地导入的歌单」下的子文件夹） */
@@ -102,6 +104,42 @@ export interface Lyrics {
   translation?: string;
   roma?: string;
   yrc?: string; // YRC 逐字歌词
+}
+
+/** `.nbmusic` 在线链接模式：只记录平台歌曲身份，播放时按平台重新取流 */
+export interface NbmusicLinkInfo {
+  provider: string;
+  songId: string;
+  mid?: string;
+  mediaMid?: string;
+  hash?: string;
+  albumId?: string;
+  albumAudioId?: string;
+  hqHash?: string;
+  sqHash?: string;
+  resHash?: string;
+  contentId?: string;
+  qqSongId?: number;
+  quality?: string;
+  durationMs?: number;
+  coverUrl?: string;
+}
+
+/** `.nbmusic` 歌单容器展开后的单首歌曲 */
+export interface NbmusicPlaylistEntryInfo {
+  index: number;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  /** 解包到临时目录后的独立 `.nbmusic` 路径 */
+  path: string;
+  coverPath?: string;
+}
+
+export interface NbmusicPlaylistInfo {
+  title: string;
+  entries: NbmusicPlaylistEntryInfo[];
 }
 
 /** 逐词数据 */

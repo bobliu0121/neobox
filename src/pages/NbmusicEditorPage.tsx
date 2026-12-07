@@ -38,6 +38,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import type { NbmusicLinkInfo } from "@/types/music";
 import {
   ArrowLeft,
   AudioLines,
@@ -174,6 +175,8 @@ type Project = {
   subtitleTracks: SubtitleTrack[];
   fonts: FontTrack[];
   climaxes: ClimaxMarker[];
+  /** 在线链接模式：保存时原样带回，避免编辑后丢失平台身份 */
+  link?: NbmusicLinkInfo | null;
 };
 
 type MuxResult = {
@@ -971,6 +974,8 @@ export default function NbmusicEditorPage() {
             subset: font.subset || undefined,
           })),
           climaxes: project.climaxes,
+          link: project.link ?? undefined,
+          durationMs: project.durationMs > 0 ? project.durationMs : undefined,
         },
       });
       setResult(response);
