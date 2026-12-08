@@ -55,6 +55,11 @@ pub(crate) fn log_song_url(
             log::warn!("[MusicURL] provider={provider} elapsed={elapsed}ms error={e}");
         }
     }
+    // 明显偏慢时提到 info 级别留痕：用户报「点播放要等好几秒」时，
+    // 不必再重编译打点，直接 grep 日志就能判断是取址慢还是代理/解码慢。
+    if elapsed >= 1500 {
+        log::info!("[MusicURL] provider={provider} elapsed={elapsed}ms 取址偏慢");
+    }
 }
 
 // ============================================================

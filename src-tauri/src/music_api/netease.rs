@@ -380,6 +380,11 @@ pub async fn song_url(id: &str, preferred_quality: &str, cookie: &str) -> Result
 
     // 所有音质档位并发请求。futures_util::future::join_all 保持结果**输出顺序**
     // 与入参顺序一致，因此下面按 candidates 顺序扫描就等于「从高到低」择优。
+    //
+    // 每个档位单独加超时：join_all 会等最慢的一个，某个档位（常见于未登录时的
+    // hires/lossless）卡住不放时，整次取址就会被拖到 HTTP 客户端 15s 超时，
+    // 用户看到的就是「点了播放几秒甚至十几秒才出声」。
+    const LEVEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
     let futs = candidates.iter().map(|q| {
         let level = q.level.clone();
         let id = id.to_string();
@@ -392,7 +397,14 @@ pub async fn song_url(id: &str, preferred_quality: &str, cookie: &str) -> Result
             payload.insert("encodeType".into(), json!("flac"));
             payload.insert("csrf_token".into(), json!(""));
 
-            let result = post_weapi(client, "/api/song/enhance/player/url/v1", payload, &cookie).await;
+            let request = post_weapi(client, "/api/song/enhance/player/url/v1", payload, &cookie);
+            let result = match tokio::time::timeout(LEVEL_TIMEOUT, request).await {
+                Ok(result) => result,
+                Err(_) => {
+                    log::warn!("[NetEase] song_url level={level} 超时 {}s", LEVEL_TIMEOUT.as_secs());
+                    Err("request_timeout".to_string())
+                }
+            };
             (level, result)
         }
     });

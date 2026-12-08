@@ -456,6 +456,8 @@ function serializeLocalSong(song: Song): Record<string, unknown> {
     _localFolderId: song._localFolderId,
     _localCoverPath: song._localCoverPath,
     _localHasLyric: song._localHasLyric,
+    _nbmusicPlaylist: song._nbmusicPlaylist,
+    _nbmusicLink: song._nbmusicLink,
   };
 }
 
@@ -590,6 +592,8 @@ interface LocalSongInfoPayload {
   play_path: string;
   /// 是否为 .nbmusic 歌单容器
   is_playlist: boolean;
+  /// 链接模式 .nbmusic 的平台身份（无音频轨，播放时按它实时取流/取词）
+  link?: NbmusicLinkInfo | null;
 }
 
 /// 把后端返回的本地歌曲元信息合并进 localSongs 并持久化（供单文件/文件夹导入复用）。
@@ -602,6 +606,9 @@ async function mergeLocalSongInfos(
 ): Promise<{ count: number; noCoverCount: number }> {
   if (infos.length === 0) return { count: 0, noCoverCount: 0 };
 
+  // 封面代理端口（链接模式兜底直连平台封面时用）；拿不到就原样返回 URL
+  const proxyPort = (get() as unknown as { proxyPort?: number }).proxyPort ?? 0;
+
   const newSongs: Song[] = infos.map((info) => ({
     provider: "local",
     id: info.id,
@@ -610,8 +617,13 @@ async function mergeLocalSongInfos(
     artist: info.artist || "本地音乐",
     artists: info.artist ? [{ name: info.artist }] : [],
     album: info.album,
-    // 封面：后端返回缓存文件路径，转换为 asset 协议 URL 供 <img> 加载
-    cover: info.cover_path ? convertFileSrc(info.cover_path) : "",
+    // 封面：后端缓存文件优先（链接模式的平台封面由后端下载落盘）；
+    // 缓存缺失时退回封面代理直连平台 URL，避免列表里出现空白方块
+    cover: info.cover_path
+      ? convertFileSrc(info.cover_path)
+      : info.link?.coverUrl
+      ? coverProxyUrl(info.link.coverUrl, proxyPort)
+      : "",
     duration: info.duration_ms,
     fee: 0,
     playable: true,
@@ -630,6 +642,8 @@ async function mergeLocalSongInfos(
     _localHasLyric: info.has_lyric,
     // `.nbmusic` 歌单容器：播放时展开为多首歌曲
     _nbmusicPlaylist: info.is_playlist,
+    // 链接模式平台身份：随歌曲一起持久化，播放/取词时不再读一遍 .nbmusic 文件
+    _nbmusicLink: info.link ?? undefined,
   }));
 
   set((state) => {
@@ -879,8 +893,35 @@ export function coverProxyUrl(url: string, proxyPort: number): string {
   return `http://127.0.0.1:${proxyPort}/cover?url=${encodeURIComponent(url)}`;
 }
 
+/**
+ * 播放地址短时缓存：重复点同一首（链接模式 `.nbmusic` 每次都要走平台接口）
+ * 时直接复用取址结果，避免二次等待。
+ * TTL 取 90s —— 远小于平台直链有效期（网易云约 20 分钟），既不会拿到过期地址，
+ * 又足以覆盖「暂停后重播 / 上下一首来回切」这段高频操作。
+ */
+const SONG_URL_CACHE_TTL = 90_000;
+const songUrlCache = new Map<string, { result: SongUrlResult; at: number }>();
+
 /** 按平台取歌曲播放地址（保存 `.nbmusic` 用；与 playSong 的取值参数保持一致） */
 async function requestSongUrl(song: Song, quality: string): Promise<SongUrlResult> {
+  const key = `${song.provider}:${song.id}:${quality}:${song.hash ?? ""}`;
+  const hit = songUrlCache.get(key);
+  if (hit && Date.now() - hit.at < SONG_URL_CACHE_TTL) {
+    return hit.result;
+  }
+  const result = await requestSongUrlFromPlatform(song, quality);
+  if (result?.playable && result.url) {
+    songUrlCache.set(key, { result, at: Date.now() });
+    if (songUrlCache.size > 200) {
+      // 上限保护：超限时按时间清掉最旧的一半，避免长期挂机无限增长
+      const entries = [...songUrlCache.entries()].sort((a, b) => a[1].at - b[1].at);
+      for (const [oldKey] of entries.slice(0, 100)) songUrlCache.delete(oldKey);
+    }
+  }
+  return result;
+}
+
+async function requestSongUrlFromPlatform(song: Song, quality: string): Promise<SongUrlResult> {
   if (song.provider === "kugou") {
     return invoke<SongUrlResult>("kugou_song_url", {
       hash: song.hash || song.id,
@@ -2338,11 +2379,15 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         if (mySeq !== playSongSeq) return;
         // 在线链接模式的 .nbmusic：容器里没有音频，按记录的平台身份实时取流
         if (/\.nbmusic$/i.test(localPath)) {
-          let link: NbmusicLinkInfo | null = null;
-          try {
-            link = await invoke<NbmusicLinkInfo | null>("nbmusic_link_info", { path: localPath });
-          } catch (e) {
-            console.warn("[Music] 读取 .nbmusic 在线链接失败:", e);
+          // 平台身份在导入时已解析并持久化到歌曲上：优先直接用，
+          // 省掉一次 IPC + 文件解析（点击到出声的关键路径上能省则省）
+          let link: NbmusicLinkInfo | null = song._nbmusicLink ?? null;
+          if (!link) {
+            try {
+              link = await invoke<NbmusicLinkInfo | null>("nbmusic_link_info", { path: localPath });
+            } catch (e) {
+              console.warn("[Music] 读取 .nbmusic 在线链接失败:", e);
+            }
           }
           if (link) {
             if (mySeq !== playSongSeq) return;
@@ -4077,6 +4122,26 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             pushSmtc(true);
             if (get().desktopLyricsVisible) {
               get().emitDesktopLyricsData();
+            }
+          }
+        }
+        if (!hasLyric) {
+          // 链接模式 `.nbmusic`：容器没有字幕轨，歌词只能按保存时的平台身份现取。
+          // 以前这里只读同目录/缓存 LRC，链接模式必然空歌词。
+          if (song._nbmusicLink) {
+            try {
+              const platformSong = songFromNbmusicLink(song, song._nbmusicLink);
+              const lyrics = await requestSongLyrics(platformSong);
+              if (lyrics?.lyric && lyrics.lyric.trim()) {
+                hasLyric = true;
+                set({ currentLyrics: lyrics, currentLyricsSongId: song.id });
+                pushSmtc(true);
+                if (get().desktopLyricsVisible) {
+                  get().emitDesktopLyricsData();
+                }
+              }
+            } catch (e) {
+              console.warn("[Music] 链接模式歌词加载失败:", e);
             }
           }
         }

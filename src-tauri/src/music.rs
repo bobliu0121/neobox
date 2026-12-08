@@ -39,6 +39,8 @@ pub struct LocalSongInfo {
     pub play_path: String,
     /// `.nbmusic` 歌单容器：打开时展开为多首歌曲顺序播放
     pub is_playlist: bool,
+    /// 链接模式 `.nbmusic` 的平台身份（播放时按它实时取流/取词，前端也不再重复读文件）
+    pub link: Option<crate::nbmusic::NbmusicLink>,
 }
 
 /// 封面缓存目录：应用缓存目录下的 covers 子目录
@@ -221,6 +223,86 @@ fn save_cover_file(cache_dir: &Path, id: &str, data: &[u8], mime: &str) -> Strin
     file_path.to_string_lossy().to_string()
 }
 
+/// 链接模式 `.nbmusic` 的封面缓存。
+///
+/// 这类容器里没有 Attachments，封面只能按 NBMUSIC_LINK 里的平台封面地址下载。
+/// 下载一次后按普通封面缓存落盘（文件名仍用歌曲 id 的稳定哈希），
+/// 这样列表/悬浮歌词/桌面歌词都直接读本地文件：既不用每次打开都走网络，
+/// 也避免 WebView 直连 CDN 被防盗链挡掉（这就是「封面加载不出来」的直接原因）。
+fn link_cover_to_cache(raw_path: &str, id: &str, cache_dir: &Path) -> Option<String> {
+    // 已缓存过就直接复用，不再发请求
+    let name = format!("{:016x}", stable_hash(id));
+    for ext in ["jpg", "png", "webp", "gif", "bmp", "avif"] {
+        let candidate = cache_dir.join(format!("{name}.{ext}"));
+        if std::fs::metadata(&candidate)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+        {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+
+    let link = crate::nbmusic::read_link(raw_path)?;
+    let mut target = link.cover_url?.trim().to_string();
+    if target.is_empty() {
+        return None;
+    }
+    // 网易云封面原图常有数 MB：带尺寸参数让 CDN 直接返回缩图（与 SMTC 一致）
+    if target.contains("music.126.net/") && !target.contains('?') {
+        target.push_str("?param=600y600");
+    }
+    let referer = if target.contains("kugou.com") {
+        "https://www.kugou.com/"
+    } else if target.contains("migu.cn") {
+        "https://music.migu.cn/"
+    } else if target.contains("qq.com") || target.contains("qpic.cn") || target.contains("gtimg.cn") {
+        "https://y.qq.com/"
+    } else {
+        "https://music.163.com/"
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(&target)
+        .header("User-Agent", "Mozilla/5.0")
+        .header("Referer", referer)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        log::warn!("[Music] 链接封面下载失败 status={} url={target}", resp.status());
+        return None;
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .split(';')
+        .next()
+        .unwrap_or("image/jpeg")
+        .trim()
+        .to_string();
+    // 平台返回错误页/JSON 时不要写进封面缓存
+    if mime.starts_with("text/") || mime.contains("json") || mime.contains("xml") {
+        log::warn!("[Music] 链接封面返回非图片 {mime}，忽略: {target}");
+        return None;
+    }
+    let data = resp.bytes().ok()?.to_vec();
+    if data.is_empty() {
+        return None;
+    }
+    let (data, mime) = downscale_cover(&data, &mime);
+    let path = save_cover_file(cache_dir, id, &data, &mime);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 /// 常见的同目录专辑封面文件名（小写）
 const FOLDER_COVER_NAMES: [&str; 8] = [
     "cover.jpg", "folder.jpg", "album.jpg", "front.jpg",
@@ -273,6 +355,11 @@ fn extract_song_cover(
                 id,
             ) {
                 return (cover, "embedded".to_string());
+            }
+            // 链接模式没有内嵌封面：按 NBMUSIC_LINK 的平台封面地址重新下载，
+            // 让「封面缓存被清理后的自愈」也能把封面找回来。
+            if let Some(cover) = link_cover_to_cache(&path.to_string_lossy(), id, cache_dir) {
+                return (cover, "link".to_string());
             }
         }
         return (cover_path, cover_source);
@@ -613,6 +700,8 @@ fn build_local_song_info(
     let mut play_path = raw_path.to_string();
     let mut has_lyric = find_local_lyric_path(path).is_some();
     let mut is_playlist = false;
+    // 链接模式 `.nbmusic` 的平台身份（容器里没有音频/封面/字幕，全靠它补齐）
+    let mut link: Option<crate::nbmusic::NbmusicLink> = None;
     if extension == "mka" || extension == "nbmusic" {
         // lofty 对 Matroska 的 pictures() 不可靠：读不到内嵌 cover 时会错误地
         // 走文件夹兜底，把同目录下的图片当成封面。对于这类容器一律清空 lofty 结果，
@@ -622,8 +711,9 @@ fn build_local_song_info(
 
         if extension == "nbmusic" {
             is_playlist = crate::nbmusic::is_playlist_container(raw_path);
-            if let Ok((nb_title, nb_artist, nb_album, nb_duration)) =
-                crate::nbmusic::read_basic_metadata(raw_path)
+            // 一次解析同时取基础元信息与在线链接（链接模式：容器没有音频，时长只在 link 里）
+            if let Ok((nb_title, nb_artist, nb_album, nb_duration, nb_link)) =
+                crate::nbmusic::read_basic_metadata_with_link(raw_path)
             {
                 if title.trim().is_empty() {
                     title = nb_title;
@@ -637,6 +727,7 @@ fn build_local_song_info(
                 if duration_ms == 0 {
                     duration_ms = nb_duration;
                 }
+                link = nb_link;
             }
         }
 
@@ -763,6 +854,23 @@ fn build_local_song_info(
         }
     }
 
+    // 链接模式 `.nbmusic`：容器里没有音频轨（也不需要），但时长与封面必须从
+    // NBMUSIC_LINK 补齐——否则列表里既没有封面，时长也是 0，播放条一开就跳。
+    // 封面只在这里下载一次并落缓存，后续打开列表/歌词页都读本地文件。
+    if let Some(nb_link) = link.as_ref() {
+        if duration_ms == 0 {
+            duration_ms = nb_link.duration_ms.unwrap_or(0);
+        }
+        if cover_path.trim().is_empty() {
+            if let Some(cache_dir) = cache_dir {
+                if let Some(cover) = link_cover_to_cache(raw_path, &id, cache_dir) {
+                    cover_path = cover;
+                    cover_source = "link".to_string();
+                }
+            }
+        }
+    }
+
     Some(LocalSongInfo {
         id,
         name,
@@ -779,6 +887,7 @@ fn build_local_song_info(
         has_lyric,
         play_path,
         is_playlist,
+        link,
     })
 }
 

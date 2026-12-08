@@ -2380,6 +2380,29 @@ pub fn read_basic_metadata(path: &str) -> Result<(String, String, String, u64), 
     ))
 }
 
+/// 一次轻量解析同时取出「基础元信息 + 在线链接」。
+///
+/// 导入 `.nbmusic` 时只需要读一遍标签：链接模式的容器本身没有音频/封面/字幕，
+/// 元信息与封面都只能靠 NBMUSIC_LINK 里的平台身份补齐，若分两次解析等于把
+/// 同一段文件读两遍。
+pub fn read_basic_metadata_with_link(
+    path: &str,
+) -> Result<(String, String, String, u64, Option<NbmusicLink>), String> {
+    let summary = nbmusic_summary(path)?;
+    Ok((
+        summary.title,
+        summary.artist,
+        summary.album,
+        summary.duration_ms,
+        summary.link,
+    ))
+}
+
+/// 只取在线链接身份（不含其它标签），供封面兜底等只看链接的调用点使用。
+pub fn read_link(path: &str) -> Option<NbmusicLink> {
+    nbmusic_summary(path).ok().and_then(|summary| summary.link)
+}
+
 /// 编辑工程里音频轨对应的文件扩展名。
 fn project_audio_ext(codec_id: &str) -> Option<&'static str> {
     let codec = codec_id.to_ascii_uppercase();
@@ -4071,9 +4094,18 @@ pub async fn mux_nbmusic(options: NbmusicMuxOptions) -> Result<NbmusicMuxResult,
 
 #[tauri::command]
 pub async fn nbmusic_link_info(path: String) -> Result<Option<NbmusicLink>, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(nbmusic_summary(&path)?.link))
-        .await
-        .map_err(|error| format!("NBMusic 链接读取任务异常: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let link = nbmusic_summary(&path)?.link;
+        // 链接读取本应是毫秒级（只读标签）；偏慢说明走到了整份解析，留一条痕迹便于定位
+        let elapsed = started.elapsed().as_millis();
+        if elapsed >= 300 {
+            log::info!("[NBMusic] 读取在线链接 {elapsed}ms {path}");
+        }
+        Ok(link)
+    })
+    .await
+    .map_err(|error| format!("NBMusic 链接读取任务异常: {error}"))?
 }
 
 #[tauri::command]
