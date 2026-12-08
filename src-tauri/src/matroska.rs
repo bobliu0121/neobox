@@ -30,6 +30,7 @@
 //! 支持无 lacing 的 SimpleBlock 与 BlockGroup；带 lacing 的音频块会明确报错，
 //! 而不是静默产出损坏音频。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1811,9 +1812,36 @@ pub fn subtitle_lrc_from_path(path: &str) -> Result<String, String> {
 /// 把解出的音频写成 WebView / 音乐模块可播放的文件。
 /// 返回值是实际写出的扩展名对应的路径。
 pub fn write_playable_audio(demux: &DemuxAudio, output: &Path) -> Result<(), String> {
-    let codec = demux.codec_id.to_ascii_uppercase();
+    write_playable_audio_parts(
+        &demux.codec_id,
+        &demux.codec_private,
+        demux.sample_rate,
+        demux.channels,
+        demux.bit_depth,
+        &demux.frames,
+        output,
+    )
+}
+
+/// 与 `write_playable_audio` 等价，但直接借用帧切片，调用方不必先把整条音轨克隆一份。
+///
+/// 输出改为流式写盘（BufWriter）：以前会先把整首音频拼进一个 Vec 再 `fs::write`，
+/// 一首 100 MB 的歌解封装时峰值内存会多出 100 MB，大文件打开明显变慢。
+pub fn write_playable_audio_parts(
+    codec_id: &str,
+    codec_private: &[u8],
+    sample_rate: f64,
+    channels: u64,
+    bit_depth: u64,
+    frames: &[(u64, Vec<u8>)],
+    output: &Path,
+) -> Result<(), String> {
+    let codec = codec_id.to_ascii_uppercase();
+    let file = std::fs::File::create(output).map_err(|e| format!("写入音频失败: {e}"))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+
     if codec.starts_with("A_AAC") {
-        let asc = &demux.codec_private;
+        let asc = codec_private;
         if asc.len() < 2 {
             return Err("MKA 的 AAC 轨道缺少 AudioSpecificConfig".to_string());
         }
@@ -1825,91 +1853,96 @@ pub fn write_playable_audio(demux: &DemuxAudio, output: &Path) -> Result<(), Str
         if freq_index >= SAMPLE_RATES.len() {
             return Err("AAC 采样率索引非法".to_string());
         }
-        let channels = ((asc[1] >> 3) & 0x0F) as usize;
-        let mut out = Vec::with_capacity(
-            demux.frames.iter().map(|(_, data)| data.len() + 7).sum(),
-        );
-        for (_, frame) in &demux.frames {
+        let channel_count = ((asc[1] >> 3) & 0x0F) as usize;
+        let profile = (audio_object_type - 1) & 0x03;
+        let chan_cfg = if channel_count == 0 { 2 } else { channel_count };
+        for (_, frame) in frames {
             let frame_length = frame.len() + 7;
             if frame_length > 0x1FFF {
                 return Err("AAC 帧过大".to_string());
             }
-            let profile = (audio_object_type - 1) & 0x03;
-            let chan_cfg = if channels == 0 { 2 } else { channels };
-            out.push(0xFF);
-            out.push(0xF1);
-            out.push((profile << 6) | ((freq_index as u8 & 0x0F) << 2) | ((chan_cfg as u8 >> 2) & 0x01));
-            out.push(((chan_cfg as u8 & 0x03) << 6) | ((frame_length >> 11) as u8 & 0x03));
-            out.push(((frame_length >> 3) & 0xFF) as u8);
-            out.push((((frame_length & 0x07) as u8) << 5) | 0x1F);
-            out.push(0xFC);
-            out.extend_from_slice(frame);
+            let header = [
+                0xFF,
+                0xF1,
+                (profile << 6) | ((freq_index as u8 & 0x0F) << 2) | ((chan_cfg as u8 >> 2) & 0x01),
+                ((chan_cfg as u8 & 0x03) << 6) | ((frame_length >> 11) as u8 & 0x03),
+                ((frame_length >> 3) & 0xFF) as u8,
+                (((frame_length & 0x07) as u8) << 5) | 0x1F,
+                0xFC,
+            ];
+            out.write_all(&header)
+                .and_then(|_| out.write_all(frame))
+                .map_err(|e| format!("写入 AAC 失败: {e}"))?;
         }
-        std::fs::write(output, out).map_err(|e| format!("写入 AAC 失败: {e}"))?;
+        out.flush().map_err(|e| format!("写入 AAC 失败: {e}"))?;
         return Ok(());
     }
 
     if codec.starts_with("A_MPEG") {
-        let mut out = Vec::new();
-        for (_, frame) in &demux.frames {
-            out.extend_from_slice(frame);
+        for (_, frame) in frames {
+            out.write_all(frame)
+                .map_err(|e| format!("写入 MP3 失败: {e}"))?;
         }
-        std::fs::write(output, out).map_err(|e| format!("写入 MP3 失败: {e}"))?;
+        out.flush().map_err(|e| format!("写入 MP3 失败: {e}"))?;
         return Ok(());
     }
 
     if codec.starts_with("A_FLAC") {
-        if demux.codec_private.len() < 34 {
+        if codec_private.len() < 34 {
             return Err("MKA 的 FLAC 轨道缺少 STREAMINFO".to_string());
         }
-        let mut out = Vec::with_capacity(demux.frames.iter().map(|(_, d)| d.len()).sum::<usize>() + 42);
-        out.extend_from_slice(b"fLaC");
-        out.push(0x80); // last metadata block + STREAMINFO
-        out.extend_from_slice(&[0x00, 0x00, 0x22]);
-        out.extend_from_slice(&demux.codec_private[..34]);
-        for (_, frame) in &demux.frames {
-            out.extend_from_slice(frame);
+        out.write_all(b"fLaC")
+            .and_then(|_| out.write_all(&[0x80, 0x00, 0x00, 0x22]))
+            .and_then(|_| out.write_all(&codec_private[..34]))
+            .map_err(|e| format!("写入 FLAC 失败: {e}"))?;
+        for (_, frame) in frames {
+            out.write_all(frame)
+                .map_err(|e| format!("写入 FLAC 失败: {e}"))?;
         }
-        std::fs::write(output, out).map_err(|e| format!("写入 FLAC 失败: {e}"))?;
+        out.flush().map_err(|e| format!("写入 FLAC 失败: {e}"))?;
         return Ok(());
     }
 
     if codec.starts_with("A_PCM") {
-        let channels = demux.channels.max(1) as u16;
-        let bits = if demux.bit_depth > 0 {
-            demux.bit_depth.min(32) as u16
+        let channel_count = channels.max(1) as u16;
+        let bits = if bit_depth > 0 {
+            bit_depth.min(32) as u16
         } else {
             16
         };
-        let sample_rate = demux.sample_rate.round() as u32;
-        let block_align = channels * bits / 8;
-        let byte_rate = sample_rate * block_align as u32;
-        let mut pcm = Vec::new();
-        for (_, frame) in &demux.frames {
-            pcm.extend_from_slice(frame);
+        let rate = sample_rate.round() as u32;
+        let block_align = channel_count * bits / 8;
+        let byte_rate = rate * block_align as u32;
+        let data_len = frames
+            .iter()
+            .map(|(_, frame)| frame.len())
+            .sum::<usize>() as u32;
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(36 + data_len).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&channel_count.to_le_bytes());
+        header.extend_from_slice(&rate.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&bits.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        out.write_all(&header)
+            .map_err(|e| format!("写入 WAV 失败: {e}"))?;
+        for (_, frame) in frames {
+            out.write_all(frame)
+                .map_err(|e| format!("写入 WAV 失败: {e}"))?;
         }
-        let data_len = pcm.len() as u32;
-        let mut out = Vec::with_capacity(44 + pcm.len());
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data_len).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&channels.to_le_bytes());
-        out.extend_from_slice(&sample_rate.to_le_bytes());
-        out.extend_from_slice(&byte_rate.to_le_bytes());
-        out.extend_from_slice(&block_align.to_le_bytes());
-        out.extend_from_slice(&bits.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&pcm);
-        std::fs::write(output, out).map_err(|e| format!("写入 WAV 失败: {e}"))?;
+        out.flush().map_err(|e| format!("写入 WAV 失败: {e}"))?;
         return Ok(());
     }
 
     Err(format!(
         "暂不支持从 MKA 中提取 {} 音频（仅支持 AAC / MP3 / FLAC / PCM）",
-        demux.codec_id
+        codec_id
     ))
 }
 
