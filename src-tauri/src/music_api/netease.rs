@@ -921,19 +921,50 @@ pub async fn playlist_subscribe(id: &str, subscribe: bool, cookie: &str) -> Resu
     }
 }
 
+/// 把网易云「署名行 JSON 文档」（`{"t":0,"c":[{"tx":"作词: "},{"tx":"某某"}]}`）
+/// 转成标准 LRC 行；`t` 为毫秒，负数表示无效行。
+fn lyric_doc_line_to_lrc(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let ms = value.get("t").and_then(|t| t.as_i64()).unwrap_or(-1);
+    if ms < 0 {
+        return None;
+    }
+    let text = value
+        .get("c")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("tx").and_then(|t| t.as_str()))
+        .collect::<String>();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let minutes = ms / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let centis = (ms % 1_000) / 10;
+    Some(format!("[{minutes:02}:{seconds:02}.{centis:02}]{text}"))
+}
+
 /// 获取歌词
+///
+/// 用经典接口 `/api/song/lyric` 并显式要全版本（-1）：
+/// 实测 `/api/song/lyric/v1` 现在会把「作词/作曲/编曲」等署名行返回成**逐行 JSON 文档**
+/// （`{"t":0,"c":[{"tx":"作词: "},…]}`），和普通 LRC 行混在同一个 `lrc.lyric` 字符串里。
+/// 前端 LRC 解析器只认 `[mm:ss.xx]`，这些行会被整段丢掉，保存 .nbmusic 时
+/// 如果一首歌只有这种署名行，就会变成「有歌词却存不出字幕」。
+/// 经典接口配 -1 返回的是干净 LRC 文本，同时还能拿到 yrc 逐字与 tlyric 翻译。
 pub async fn lyric(id: &str, cookie: &str) -> Result<Lyrics, String> {
     let client = build_client();
-    let result = post_api(&client, "/api/song/lyric/v1", &[
+    let result = post_api(&client, "/api/song/lyric", &[
         ("id", id),
         ("cp", "false"),
-        ("lv", "0"),
-        ("kv", "0"),
-        ("tv", "0"),
-        ("rv", "0"),
-        ("yv", "0"),
-        ("ytv", "0"),
-        ("yrv", "0"),
+        ("lv", "-1"),
+        ("kv", "-1"),
+        ("tv", "-1"),
+        ("rv", "-1"),
+        ("yv", "-1"),
+        ("ytv", "-1"),
+        ("yrv", "-1"),
         ("csrf_token", ""),
     ], cookie).await?;
 
@@ -943,6 +974,22 @@ pub async fn lyric(id: &str, cookie: &str) -> Result<Lyrics, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    // 兜底清洗：服务端偶尔会把署名行返回成 `{"t":0,"c":[{"tx":"作词: "},…]}` 这种
+    // 逐行 JSON 文档（和普通 LRC 行混在同一条字符串里）。转成标准 LRC 行，
+    // 既保留署名信息，也保证前端 LRC 解析器能认出来。
+    let lyric = lyric
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') {
+                lyric_doc_line_to_lrc(trimmed).unwrap_or_default()
+            } else {
+                line.to_string()
+            }
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let translation = result
         .get("tlyric")

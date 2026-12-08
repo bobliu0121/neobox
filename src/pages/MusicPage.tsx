@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useAppStartup } from "@/contexts/app-startup-context";
 import { useAdaptiveTextColor } from "@/hooks/use-adaptive-text-color";
 import {
@@ -2543,6 +2543,9 @@ const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () 
   const queuePanelOpen = useMusicStore((s) => s.queuePanelOpen);
   const likedSongIds = useMusicStore((s) => s.likedSongIds);
   const [dlSettingsOpen, setDlSettingsOpen] = useState(false);
+  // 本地 .nbmusic 直接跳到内置编辑器（带 path 参数，省一次手动选文件）
+  const navigate = useNavigate();
+  const isNbmusicLocal = !!currentSong && currentSong.provider === "local" && /\.nbmusic$/i.test(currentSong._localPath || "");
 
   const { getActiveColor, getHoverColor, getContrastTextColor, getBorderColor } = useThemeColor();
 
@@ -2664,6 +2667,20 @@ const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () 
                 onClick={() => useMusicStore.getState().toggleLike(currentSong.id)}
               />
             </Tooltip>
+            {isNbmusicLocal && (
+              <Tooltip label="在编辑器中修改">
+                <IconButton
+                  aria-label="在编辑器中修改"
+                  icon={<FileMusic size={16} />}
+                  size="sm"
+                  variant="ghost"
+                  sx={{ color: textColor, _hover: { bg: hoverBg, color: activeColor } }}
+                  onClick={() =>
+                    navigate(`/nbmusic-editor?path=${encodeURIComponent(currentSong._localPath || "")}`)
+                  }
+                />
+              </Tooltip>
+            )}
             {currentSong.provider !== "local" && (
               <Tooltip label="保存为 .nbmusic">
                 <IconButton

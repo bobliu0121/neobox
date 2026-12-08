@@ -4036,6 +4036,15 @@ fn save_platform_nbmusic_blocking(request: PlatformNbmusicRequest) -> Result<Nbm
             .collect()
     };
 
+    // 留痕：字幕条数直接决定「保存后有没有歌词」，出问题时不必再重编译打点
+    if link_only {
+        log::info!("[NBMusic] 链接模式保存（不写字幕）：{}", request.title);
+    } else if cues.is_empty() {
+        log::warn!("[NBMusic] 平台未返回可用歌词，保存为无字幕文件：{}", request.title);
+    } else {
+        log::info!("[NBMusic] 保存字幕 {} 条：{}", cues.len(), request.title);
+    }
+
     let subtitle_tracks = if cues.is_empty() {
         Vec::new()
     } else {

@@ -4296,13 +4296,37 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       if (!linkOnly) {
         try {
           const lyrics = await requestSongLyrics(song);
-          cues = buildKaraokeLines(lyrics)
-            .filter((line) => line.text.trim().length > 0)
-            .map((line) => {
-              const start = Math.max(0, Math.round(line.time * 1000));
-              const end = Math.max(start + 500, Math.round((line.time + (line.duration || 3)) * 1000));
-              return { startMs: start, endMs: end, text: line.text.trim() };
-            });
+          const lines = buildKaraokeLines(lyrics).filter((line) => line.text.trim().length > 0);
+          const totalMs = song.duration > 0 ? Math.round(song.duration) : 0;
+          cues = lines.map((line, index) => {
+            const start = Math.max(0, Math.round(line.time * 1000));
+            // 末句结束时间取「下一句起点」，比固定 3 秒更贴歌词；末句用自身时长或 4 秒兜底
+            const next = lines[index + 1];
+            const nextStart = next ? Math.max(0, Math.round(next.time * 1000)) : 0;
+            const fallbackEnd = start + Math.round((line.duration || (index === lines.length - 1 ? 4 : 3)) * 1000);
+            let end = nextStart > start ? nextStart : fallbackEnd;
+            if (totalMs > start) end = Math.min(end, totalMs);
+            return { startMs: start, endMs: Math.max(start + 500, end), text: line.text.trim() };
+          });
+          // 兜底：平台只给了纯文本歌词（没有 [mm:ss] 时间轴），按整首歌均分生成字幕，
+          // 否则「有歌词但存出来没有字幕」，用户会以为保存功能坏了。
+          if (!cues.length) {
+            const plainText = (lyrics.lyric || "").replace(/\r/g, "").trim();
+            const hasStamp = /\[\d{1,2}:\d{1,2}/.test(plainText);
+            const plainLines = plainText
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((line) => line && !/^[[{].*[\]}]$/.test(line));
+            if (!hasStamp && plainLines.length > 0) {
+              const total = song.duration > 0 ? Math.round(song.duration) : plainLines.length * 3000;
+              const step = Math.max(1500, Math.floor(total / plainLines.length));
+              cues = plainLines.map((text, index) => {
+                const start = index * step;
+                return { startMs: start, endMs: Math.max(start + 500, start + step), text };
+              });
+              console.info("[Music] 歌词无时间轴，已按均分生成字幕", cues.length);
+            }
+          }
         } catch (e) {
           console.warn("[Music] savePlatformNbmusic: lyric fetch failed, saving without lyrics", e);
         }
@@ -4324,10 +4348,16 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           link: linkOnly ? nbmusicLinkFromSong(song, song.cover || undefined) : undefined,
         },
       });
+      // 字幕是「保存成功但没歌词」的主要坑：明确告诉用户这次到底带没带字幕
+      const subtitleNote = linkOnly
+        ? ""
+        : cues.length > 0
+        ? `（含字幕 ${cues.length} 行）`
+        : "（平台未返回歌词，本次未含字幕）";
       set({
         musicToast: {
-          type: "success",
-          message: `${linkOnly ? "已保存在线链接" : "已保存"}为 .nbmusic：${result.outputPath}`,
+          type: !linkOnly && cues.length === 0 ? "warning" : "success",
+          message: `${linkOnly ? "已保存在线链接" : "已保存"}为 .nbmusic${subtitleNote}：${result.outputPath}`,
         },
       });
     } catch (e) {

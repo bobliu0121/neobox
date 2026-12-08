@@ -35,7 +35,7 @@ import {
   useColorModeValue,
   useToast,
 } from "@chakra-ui/react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { NbmusicLinkInfo } from "@/types/music";
@@ -537,6 +537,7 @@ export default function NbmusicEditorPage() {
   const subTextColor = useColorModeValue("gray.500", "#ffffff");
   const fieldBg = useColorModeValue("whiteAlpha.700", "whiteAlpha.100");
 
+  const [searchParams, setSearchParams] = useSearchParams();
   const [project, setProject] = useState<Project>(emptyProject);
   const [outputPath, setOutputPath] = useState("");
   const [activeTab, setActiveTab] = useState(0);
@@ -571,7 +572,9 @@ export default function NbmusicEditorPage() {
         setResult(null);
         toast({
           title: "已载入 .nbmusic",
-          description: `${loaded.audioTracks.length} 条音频 · ${loaded.subtitleTracks.length} 条字幕轨`,
+          description: `${loaded.audioTracks.length} 条音频 · ${loaded.subtitleTracks.length} 条字幕轨${
+            loaded.link ? " · 在线链接工程" : ""
+          }`,
           status: "success",
           duration: 3000,
         });
@@ -584,6 +587,18 @@ export default function NbmusicEditorPage() {
     },
     [toast],
   );
+
+  // 从音乐页/播放栏跳转过来时带 ?path=xxx，进来直接载入，省一次手动选择
+  const autoLoadPath = searchParams.get("path");
+  useEffect(() => {
+    if (!autoLoadPath) return;
+    void loadProject(autoLoadPath);
+    // 载入后清掉参数，避免刷新页面重复载入
+    const next = new URLSearchParams(searchParams);
+    next.delete("path");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLoadPath]);
 
   const handleOpen = useCallback(async () => {
     try {
@@ -603,7 +618,8 @@ export default function NbmusicEditorPage() {
   }, [loadProject, toast]);
 
   const handleNew = useCallback(() => {
-    if (project.audioTracks.length > 0 && !window.confirm("新建工程会清空当前编辑内容，继续？")) {
+    // 链接工程同样算「有内容」，新建前也要确认
+    if ((project.audioTracks.length > 0 || project.link) && !window.confirm("新建工程会清空当前编辑内容，继续？")) {
       return;
     }
     setProject(emptyProject());
@@ -613,7 +629,7 @@ export default function NbmusicEditorPage() {
     setActiveTab(0);
     setActiveSubtitle(0);
     setActiveCue(0);
-  }, [project.audioTracks.length]);
+  }, [project.audioTracks.length, project.link]);
 
   const addAudioPaths = useCallback(
     async (paths: string[]) => {
@@ -873,7 +889,8 @@ export default function NbmusicEditorPage() {
   }, [toast]);
 
   const handlePickOutput = useCallback(async () => {
-    if (!project.audioTracks.length) {
+    // 在线链接工程本来就没有音频轨，允许直接选输出路径
+    if (!project.audioTracks.length && !project.link) {
       toast({ title: "请先添加音频", status: "warning", duration: 3000 });
       return;
     }
@@ -890,9 +907,20 @@ export default function NbmusicEditorPage() {
   }, [outputPath, project, toast]);
 
   const handleMux = useCallback(async () => {
-    if (!project.audioTracks.length) {
+    // 在线链接模式允许没有音频轨：容器里只放元数据、封面、字幕与平台身份，
+    // 播放时再按 link 取流。以前这里一律要求音频，导致「仅存链接」的 .nbmusic
+    // 打不开也改不了。
+    if (!project.audioTracks.length && !project.link) {
       toast({ title: "至少需要一条音频轨", status: "warning", duration: 3000 });
       return;
+    }
+    if (!project.audioTracks.length && project.link) {
+      toast({
+        title: "在线链接工程",
+        description: "没有音频轨，保存时会保留平台身份，只写入元数据与字幕",
+        status: "info",
+        duration: 2500,
+      });
     }
     for (const track of project.subtitleTracks) {
       for (const cue of track.cues) {
@@ -1151,6 +1179,11 @@ export default function NbmusicEditorPage() {
             </VStack>
             <HStack spacing={3} flexWrap="wrap">
               <Text fontSize="xs" opacity={0.72}>{audioSummary}</Text>
+              {project.link && (
+                <Badge variant="subtle" colorScheme="orange" fontSize="2xs" maxW="240px" overflow="hidden" textOverflow="ellipsis">
+                  {project.link.provider} · 在线链接
+                </Badge>
+              )}
               {project.durationMs > 0 && (
                 <Badge variant="subtle" colorScheme="purple" fontSize="2xs">
                   <Clock3 size={11} style={{ display: "inline", marginRight: 4 }} />
@@ -1208,6 +1241,12 @@ export default function NbmusicEditorPage() {
                         <Badge colorScheme="teal" fontSize="2xs">NBMUSIC_SPEC {project.spec || "1.0"}</Badge>
                         <Badge fontSize="2xs">{t("nbmusicEditor.idPreserve")}</Badge>
                       </HStack>
+                      {project.link && (
+                        <Text fontSize="2xs" opacity={0.66} lineHeight="tall">
+                          在线链接工程（{project.link.provider} · {project.link.songId}）：保存时原样写回平台身份，
+                          不内嵌音频；可以在这里改标题/封面、补字幕。
+                        </Text>
+                      )}
                     </VStack>
                   </GridItem>
                   <GridItem>
@@ -1260,7 +1299,13 @@ export default function NbmusicEditorPage() {
                   </Button>
                 </HStack>
                 {project.audioTracks.length === 0 ? (
-                  <EmptyHint text={t("nbmusicEditor.noAudio")} />
+                  <EmptyHint
+                    text={
+                      project.link
+                        ? "在线链接工程不含音频轨，播放时按平台取流；可直接保存或在「字幕」里补充歌词。"
+                        : t("nbmusicEditor.noAudio")
+                    }
+                  />
                 ) : (
                   <VStack align="stretch" spacing={3}>
                     {project.audioTracks.map((track, index) => (

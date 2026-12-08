@@ -294,6 +294,39 @@ export function calculateScrollOffset(progress: number, limit: number): number {
 // ═══════════════════════════════════════════════
 
 /**
+ * 解析「署名行 JSON 文档」歌词：
+ * 网易云的歌词接口有时会把 `{"t":0,"c":[{"tx":"作词: "},{"tx":"某某"}]}`
+ * 这种逐行 JSON 与普通 LRC 混在同一条字符串里返回；若一首歌只返回了 JSON 行，
+ * 纯 LRC 解析器会一行都取不到，保存 .nbmusic 时就变成「有歌词却没有字幕」。
+ * 这里把 JSON 行单独还原成歌词行（t 为毫秒）。
+ */
+export function parseLyricDocLines(text: string): KaraokeLine[] {
+  if (!text || !text.trim()) return [];
+  const lines: KaraokeLine[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith("{") || !line.endsWith("}")) continue;
+    try {
+      const doc = JSON.parse(line) as { t?: number; c?: Array<{ tx?: string }> };
+      const ms = typeof doc.t === "number" ? doc.t : -1;
+      if (!(ms >= 0) || !Array.isArray(doc.c)) continue;
+      const content = doc.c.map((item) => item.tx ?? "").join("").trim();
+      if (!content) continue;
+      lines.push({
+        time: ms / 1000,
+        duration: 0,
+        text: content,
+        charCount: [...content].length,
+        hasKaraoke: false,
+      });
+    } catch {
+      // 不是合法 JSON：交给 LRC 分支处理，这里忽略
+    }
+  }
+  return lines;
+}
+
+/**
  * 从 Lyrics 数据构建卡拉OK歌词行
  * 优先使用 YRC 逐字歌词，降级为 LRC 逐行歌词
  */
@@ -341,7 +374,11 @@ export function buildKaraokeLines(lyrics: Lyrics | null | undefined): KaraokeLin
 
   // 降级为 LRC 逐行歌词
   if (lyrics.lyric) {
-    return parseLrcEnhanced(lyrics.lyric, lyrics.translation);
+    const lrcLines = parseLrcEnhanced(lyrics.lyric, lyrics.translation);
+    if (lrcLines.length > 0) return lrcLines;
+    // LRC 解析不出行时，再试「署名行 JSON 文档」格式（见 parseLyricDocLines）
+    const docLines = parseLyricDocLines(lyrics.lyric);
+    if (docLines.length > 0) return docLines;
   }
 
   return [];

@@ -825,7 +825,10 @@ fn build_local_song_info(
                 None => match extract_container_audio(&extension, raw_path, play_dir, &cache_key) {
                     Ok((cached_path, container_cover, container_duration)) => {
                         play_path = cached_path;
-                        if play_dir.join(format!("{cache_key}.lyrics-v2.lrc")).is_file() {
+                        // 缓存名按格式区分（`.nbmusic` 是 lyrics-v3，双声道字幕带专用标记），
+                        // 这里以前写死 v2，导致新保存的 `.nbmusic` 首次导入被判成「没有歌词」，
+                        // 歌词面板要等播放时自愈一轮才出现。
+                        if play_dir.join(format!("{cache_key}.{lyric_cache_name}")).is_file() {
                             has_lyric = true;
                         }
                         if duration_ms == 0 && container_duration > 0 {
