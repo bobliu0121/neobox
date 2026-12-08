@@ -2452,6 +2452,12 @@ pub fn load_nbmusic_project_file(path: &str) -> Result<NbmusicProject, String> {
         link,
         playlist: _,
     } = demux;
+    // 轻量解析没有帧时间戳；Info 里没写时长时用摘要缓存兜底
+    let duration_ms = if duration_ms > 0 {
+        duration_ms
+    } else {
+        nbmusic_summary(path).map(|summary| summary.duration_ms).unwrap_or(0)
+    };
 
     let mut audio_tracks = Vec::new();
     for (index, track) in demux_audio_tracks.into_iter().enumerate() {
@@ -2820,6 +2826,15 @@ fn cached_cover(cache_dir: &Path, cache_key: &str) -> Option<String> {
     None
 }
 
+/// 轻量解析没有帧时间戳，Info 里缺时长时退回摘要缓存（旧文件才会走这一支）。
+fn duration_of(path: &str, demux: &NbmusicDemux) -> u64 {
+    if demux.duration_ms > 0 {
+        demux.duration_ms
+    } else {
+        nbmusic_summary(path).map(|summary| summary.duration_ms).unwrap_or(0)
+    }
+}
+
 /// 把 .nbmusic 的主音频解到缓存目录，返回可播放文件路径、封面缓存、时长。
 /// 与 matroska::extract_playable_audio 保持相同的调用签名，便于音乐模块复用。
 pub fn extract_playable_audio(
@@ -2872,7 +2887,7 @@ pub fn extract_playable_audio(
         return Ok((
             playable.to_string_lossy().to_string(),
             cover_path,
-            demux.duration_ms,
+            duration_of(path, &demux),
         ));
     }
 
@@ -3051,7 +3066,7 @@ pub fn prepare_track_playback(
         };
         return Ok(NbmusicTrackPlayback {
             play_path: playable.to_string_lossy().to_string(),
-            duration_ms: demux.duration_ms,
+            duration_ms: duration_of(path, &demux),
             lyrics,
             track_index,
         });
