@@ -2776,5 +2776,12 @@
     "resolutionDesc": "虚拟摄像头的采集分辨率由录制页摄像头卡片中选择的分辨率决定，可选以下三档：",
     "resolutionNote": "720p 接近常见摄像头的默认采集规格；2592x1944 用于模拟 5MP 摄像头。",
     "resolutionTip": "要复现「高分辨率采集导致卡顿」，请切到 2592x1944 后录制。若此时虚拟摄像头也卡顿，说明瓶颈在合成或编码管线，而非摄像头本身。"
-  }
-}
+  },
+  "nbmusicCombine": {
+    "title": "NBMusic 歌单",
+    "open": "打开歌单",
+    "new": "新建歌单",
+    "write": "写入歌单",
+    "target": "歌单文件（.nbmusic）",
+    "playlistTitle": "歌单标题"
+  }}

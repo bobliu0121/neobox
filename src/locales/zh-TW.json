@@ -2906,5 +2906,12 @@
     "resolutionDesc": "虛擬攝影機的擷取解析度由錄製頁攝影機卡片中選擇的解析度決定，可選以下三檔：",
     "resolutionNote": "720p 接近常見攝影機的預設擷取規格；2592x1944 用於模擬 5MP 攝影機。",
     "resolutionTip": "要重現「高解析度擷取導致卡頓」，請切到 2592x1944 後錄製。若此時虛擬攝影機也卡頓，說明瓶頸在合成或編碼管線，而非攝影機本身。"
-  }
-}
+  },
+  "nbmusicCombine": {
+    "title": "NBMusic 歌單",
+    "open": "開啟歌單",
+    "new": "新建歌單",
+    "write": "寫入歌單",
+    "target": "歌單檔案（.nbmusic）",
+    "playlistTitle": "歌單標題"
+  }}

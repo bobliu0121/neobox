@@ -2966,5 +2966,12 @@
     "resolutionDesc": "The capture resolution of the virtual camera is determined by the resolution selected on the camera card of the recording page. Three options are available:",
     "resolutionNote": "720p matches the usual default capture mode of real cameras; 2592x1944 simulates a 5MP camera.",
     "resolutionTip": "To reproduce stutter caused by high-resolution capture, switch to 2592x1944 and record. If the virtual camera stutters too, the bottleneck is the compositing or encoding pipeline rather than the camera itself."
-  }
-}
+  },
+  "nbmusicCombine": {
+    "title": "NBMusic Playlist",
+    "open": "Open playlist",
+    "new": "New playlist",
+    "write": "Write playlist",
+    "target": "Playlist file (.nbmusic)",
+    "playlistTitle": "Playlist title"
+  }}
