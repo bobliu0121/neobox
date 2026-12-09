@@ -202,6 +202,14 @@ export const searchIndex: SearchItem[] = [
     keywords: ["nbmusic", "neobox", "合成", "编辑", "字幕", "多声道", "封面", "字体", "高潮"],
   },
   {
+    id: "nbmusic-combine",
+    nameKey: "sidebar.nbmusicCombine",
+    path: "/nbmusic-combine",
+    icon: Music,
+    category: "builtin-tool",
+    keywords: ["nbmusic", "歌单", "组合", "合成", "播放列表", "playlist", "追加"],
+  },
+  {
     id: "memory-limit",
     nameKey: "optimization.memoryLimit.title",
     path: "/optimize/memory-limit",

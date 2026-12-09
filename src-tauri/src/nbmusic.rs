@@ -350,6 +350,29 @@ pub struct NbmusicCombineResult {
     pub size: u64,
 }
 
+/// 歌单条目（内置工具列表用，只含展示字段，不含附件）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylistSummaryEntry {
+    pub index: usize,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+}
+
+/// 歌单容器概览（内置工具载入时用，不解包音频）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicPlaylistSummary {
+    pub path: String,
+    pub title: String,
+    pub song_count: usize,
+    pub duration_ms: u64,
+    pub size: u64,
+    pub entries: Vec<NbmusicPlaylistSummaryEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NbmusicMuxOptions {
@@ -3665,6 +3688,50 @@ fn read_embedded_attachments(
     Ok(out)
 }
 
+/// 歌单容器概览：只读标签里的条目清单，不解包音频（内置工具刷新列表用）。
+pub fn read_playlist_summary(path: &str) -> Result<Option<NbmusicPlaylistSummary>, String> {
+    if !Path::new(path).is_file() {
+        return Ok(None);
+    }
+    let summary = nbmusic_summary(path)?;
+    let Some(playlist) = summary.playlist else {
+        return Ok(None);
+    };
+    let entries: Vec<NbmusicPlaylistSummaryEntry> = playlist
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| NbmusicPlaylistSummaryEntry {
+            index,
+            title: if entry.title.trim().is_empty() {
+                format!("第 {} 首", index + 1)
+            } else {
+                entry.title.clone()
+            },
+            artist: entry.artist.clone(),
+            album: entry.album.clone(),
+            duration_ms: entry.duration_ms,
+        })
+        .collect();
+    let total = if summary.duration_ms > 0 {
+        summary.duration_ms
+    } else {
+        entries.iter().map(|entry| entry.duration_ms).sum()
+    };
+    Ok(Some(NbmusicPlaylistSummary {
+        path: path.to_string(),
+        title: if playlist.title.trim().is_empty() {
+            summary.title
+        } else {
+            playlist.title
+        },
+        song_count: entries.len(),
+        duration_ms: total,
+        size: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+        entries,
+    }))
+}
+
 /// 展开歌单容器：把每个内嵌 `.nbmusic` 解到 `%TEMP%`（按源文件版本复用），
 /// 返回可直接交给现有播放流程的独立文件列表。
 pub fn read_nbmusic_playlist(path: &str) -> Result<Option<NbmusicPlaylistInfo>, String> {
@@ -3836,15 +3903,43 @@ pub fn combine_nbmusic_files_impl(
                 .unwrap_or("nbmusic 歌单")
                 .to_string()
         });
+    let entries_count = entries.len();
+    let result = write_playlist_container(
+        &output_path,
+        &playlist_title,
+        entries,
+        attachments,
+        total_duration,
+    )?;
+    log::info!(
+        "[NBMusic] 组合歌单 {}：{} 首，{} 字节",
+        output,
+        entries_count,
+        result.size
+    );
+    Ok(result)
+}
+
+/// 把歌单条目与内嵌附件写成容器文件（组合与增量追加共用）。
+fn write_playlist_container(
+    output_path: &Path,
+    playlist_title: &str,
+    entries: Vec<NbmusicPlaylistEntry>,
+    attachments: Vec<Vec<u8>>,
+    total_duration: u64,
+) -> Result<NbmusicCombineResult, String> {
+    if entries.len() != attachments.len() {
+        return Err("歌单条目与附件数量不一致".to_string());
+    }
     let playlist = NbmusicPlaylist {
-        title: playlist_title.clone(),
+        title: playlist_title.to_string(),
         entries,
     };
     let project_id = uuid::Uuid::new_v4().to_string();
     let global_tags: Vec<Vec<u8>> = vec![
         build_simple_tag("NBMUSIC_SPEC", "1.0"),
         build_simple_tag("NBMUSIC_ID", &project_id),
-        build_simple_tag("TITLE", &playlist_title),
+        build_simple_tag("TITLE", playlist_title),
         build_simple_tag(
             "NBMUSIC_PLAYLIST",
             &serde_json::to_string(&playlist)
@@ -3860,7 +3955,7 @@ pub fn combine_nbmusic_files_impl(
             float_elem(ID_DURATION, total_duration as f64),
             str_elem(ID_MUXING_APP, "NeoBox"),
             str_elem(ID_WRITING_APP, "NeoBox"),
-            str_elem(ID_TITLE, &playlist_title),
+            str_elem(ID_TITLE, playlist_title),
         ]),
     );
     let ebml = elem(
@@ -3884,29 +3979,183 @@ pub fn combine_nbmusic_files_impl(
     let temp_path = output_path.with_extension(format!("nbmusic.{}.part", std::process::id()));
     std::fs::write(&temp_path, &file).map_err(|e| format!("写入歌单失败: {e}"))?;
     if output_path.exists() {
-        if let Err(error) = std::fs::remove_file(&output_path) {
+        if let Err(error) = std::fs::remove_file(output_path) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(format!("覆盖原歌单失败: {error}"));
         }
     }
-    if let Err(error) = std::fs::rename(&temp_path, &output_path) {
+    if let Err(error) = std::fs::rename(&temp_path, output_path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("保存歌单失败: {error}"));
     }
 
-    let size = file.len() as u64;
-    log::info!(
-        "[NBMusic] 组合歌单 {}：{} 首，{} 字节",
-        output,
-        playlist.entries.len(),
-        size
-    );
     Ok(NbmusicCombineResult {
-        output_path: output.to_string(),
+        output_path: output_path.to_string_lossy().to_string(),
         song_count: playlist.entries.len(),
         duration_ms: total_duration,
-        size,
+        size: file.len() as u64,
     })
+}
+
+/// 增量写入歌单容器：支持「先建一个只含一两首的歌单，之后再陆续追加」。
+///
+/// - 目标文件不存在 / 为空：直接按 `paths` 新建，允许只放 1 首；
+/// - 目标文件已是歌单：先把已有条目与内嵌附件原样读回，再加上新文件重写；
+/// - `remove_indexes` 可同时删掉若干条目（内置工具里的「移除」按钮）。
+pub fn append_nbmusic_playlist_impl(
+    playlist_path: &str,
+    paths: &[String],
+    title: Option<&str>,
+    remove_indexes: &[usize],
+) -> Result<NbmusicCombineResult, String> {
+    if playlist_path.trim().is_empty() {
+        return Err("歌单文件路径不能为空".to_string());
+    }
+    let output_path = PathBuf::from(playlist_path);
+    let output_canon = std::fs::canonicalize(&output_path).ok();
+
+    let mut entries: Vec<NbmusicPlaylistEntry> = Vec::new();
+    let mut attachment_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut total_duration = 0u64;
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut existing_title = String::new();
+    let mut next_uid: u64 = 1000;
+
+    let existed = std::fs::metadata(&output_path)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false);
+    if existed {
+        let summary = nbmusic_summary(playlist_path)?;
+        let Some(playlist) = summary.playlist else {
+            return Err("目标文件不是歌单容器，请换一个文件名或先备份原文件".to_string());
+        };
+        existing_title = if playlist.title.trim().is_empty() {
+            summary.title
+        } else {
+            playlist.title
+        };
+        let wanted: Vec<u64> = playlist
+            .entries
+            .iter()
+            .filter_map(|entry| entry.attachment_uid.parse::<u64>().ok())
+            .collect();
+        let mut packed = if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            read_embedded_attachments(playlist_path, &wanted)?
+        };
+        for (index, entry) in playlist.entries.iter().enumerate() {
+            if remove_indexes.contains(&index) {
+                continue;
+            }
+            let uid = entry
+                .attachment_uid
+                .parse::<u64>()
+                .map_err(|_| format!("歌单条目附件 UID 非法：{}", entry.attachment_uid))?;
+            let Some(bytes) = packed.remove(&uid) else {
+                return Err(format!("歌单容器里找不到第 {} 首的附件", index + 1));
+            };
+            next_uid = next_uid.max(uid + 1);
+            total_duration = total_duration.saturating_add(entry.duration_ms);
+            entries.push(entry.clone());
+            attachment_bytes.push(build_attachment(
+                uid,
+                &entry.file_name,
+                "application/x-nbmusic",
+                &bytes,
+                "PlaylistItem",
+            ));
+        }
+    }
+
+    let mut added = 0usize;
+    for path in paths {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        if !canonical.is_file() {
+            return Err(format!("文件不存在：{path}"));
+        }
+        if let Some(out) = output_canon.as_ref() {
+            if canonical == *out {
+                return Err("歌单文件本身不能作为条目加入".to_string());
+            }
+        }
+        if seen.contains(&canonical) {
+            return Err(format!("重复选择了同一个文件：{path}"));
+        }
+        seen.push(canonical);
+
+        let summary = nbmusic_summary(path)?;
+        if summary.playlist.is_some() {
+            return Err(format!("{path} 本身是歌单容器，请展开后再添加"));
+        }
+        if summary.audio_tracks.is_empty() && summary.link.is_none() {
+            return Err(format!("{path} 没有可播放的音频"));
+        }
+        let data = std::fs::read(path).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+        let uid = next_uid;
+        next_uid += 1;
+        let file_name = format!("song-{}.nbmusic", entries.len() + 1);
+        attachment_bytes.push(build_attachment(
+            uid,
+            &file_name,
+            "application/x-nbmusic",
+            &data,
+            "PlaylistItem",
+        ));
+        let fallback_title = Path::new(path)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        entries.push(NbmusicPlaylistEntry {
+            title: if summary.title.trim().is_empty() {
+                fallback_title
+            } else {
+                summary.title
+            },
+            artist: summary.artist,
+            album: summary.album,
+            duration_ms: summary.duration_ms,
+            attachment_uid: uid.to_string(),
+            file_name,
+        });
+        total_duration = total_duration.saturating_add(summary.duration_ms);
+        added += 1;
+    }
+
+    if entries.is_empty() {
+        return Err("歌单里至少要有一首歌".to_string());
+    }
+
+    let playlist_title = title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!existing_title.trim().is_empty()).then(|| existing_title.clone()))
+        .unwrap_or_else(|| {
+            output_path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("nbmusic 歌单")
+                .to_string()
+        });
+    let count = entries.len();
+    let result = write_playlist_container(
+        &output_path,
+        &playlist_title,
+        entries,
+        attachment_bytes,
+        total_duration,
+    )?;
+    log::info!(
+        "[NBMusic] 歌单写入 {}：共 {} 首（本次新增 {}，移除 {}），{} 字节",
+        playlist_path,
+        count,
+        added,
+        remove_indexes.len(),
+        result.size
+    );
+    Ok(result)
 }
 
 // ─────────────────────────── 平台歌曲保存 ───────────────────────────
@@ -4246,6 +4495,30 @@ pub async fn combine_nbmusic_files(
     })
     .await
     .map_err(|error| format!("NBMusic 组合任务异常: {error}"))?
+}
+
+/// 内置工具用：增量写入歌单（可新建、可追加、可删除条目）。
+#[tauri::command]
+pub async fn append_nbmusic_playlist(
+    playlist_path: String,
+    paths: Vec<String>,
+    title: Option<String>,
+    remove_indexes: Option<Vec<usize>>,
+) -> Result<NbmusicCombineResult, String> {
+    let remove = remove_indexes.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        append_nbmusic_playlist_impl(&playlist_path, &paths, title.as_deref(), &remove)
+    })
+    .await
+    .map_err(|error| format!("NBMusic 歌单写入任务异常: {error}"))?
+}
+
+/// 内置工具用：只读歌单条目列表（不解包音频，毫秒级）。
+#[tauri::command]
+pub async fn nbmusic_playlist_summary(path: String) -> Result<Option<NbmusicPlaylistSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_playlist_summary(&path))
+        .await
+        .map_err(|error| format!("NBMusic 歌单读取任务异常: {error}"))?
 }
 
 #[tauri::command]

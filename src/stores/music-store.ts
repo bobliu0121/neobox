@@ -2322,7 +2322,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               _localCoverPath: entry.coverPath,
               _localFolderId: song._localFolderId,
               _localHasLyric: true,
+              _nbmusicFromPlaylist: true,
             }));
+            // 歌单容器：播放模式默认列表循环（单曲循环会让整张歌单只播第一首），
+            // 纯播放器页据此保留「播放队列 / 播放模式」等按钮
+            set({ playMode: "list", singleLoopOnly: false });
             await get().playSong(songs[0], songs);
             return;
           }

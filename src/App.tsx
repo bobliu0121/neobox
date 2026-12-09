@@ -54,6 +54,7 @@ import {
   VideoConverterPage,
   MkaMuxerPage,
   NbmusicEditorPage,
+  NbmusicCombinePage,
   CorruptFilePage,
   BilibiliDownloadPage,
   MusicPage,
@@ -608,6 +609,12 @@ function App({ musicOnly = false }: { musicOnly?: boolean }) {
                     path="/nbmusic-editor"
                     element={
                       <NbmusicEditorPage />
+                    }
+                  />
+                  <Route
+                    path="/nbmusic-combine"
+                    element={
+                      <NbmusicCombinePage />
                     }
                   />
                   <Route

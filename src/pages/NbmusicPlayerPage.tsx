@@ -11,6 +11,8 @@ import { ExpandedPlayer } from "./MusicPage";
  */
 export default function NbmusicPlayerPage() {
   const currentSong = useMusicStore((s) => s.currentSong);
+  // 歌单容器（或其展开出来的单曲）：默认列表循环，并保留播放队列等按钮
+  const isPlaylist = !!currentSong?._nbmusicPlaylist || !!currentSong?._nbmusicFromPlaylist;
 
   // 纯播放器不挂载 MusicPage，但 openAudioFile / playSong 依赖 store 里的 audioRef。
   // 这里必须自己创建并注册音频元素，否则启动时会一直等不到 audioRef，卡在加载页。
@@ -31,11 +33,28 @@ export default function NbmusicPlayerPage() {
     state.setAudioRef(audio);
     void (async () => {
       await useMusicStore.getState().init();
-      // nbmusic 纯播放器固定单曲循环：设置初始化可能读回上次的列表/随机模式，
-      // 必须在 init 完成后再锁定一次，并通知桌面歌词隐藏模式切换按钮。
-      useMusicStore.setState({ playMode: "one", singleLoopOnly: true });
+      // 单个 nbmusic 保持单曲循环；歌单容器用列表循环，否则只放第一首
+      if (useMusicStore.getState().currentSong?._nbmusicFromPlaylist || useMusicStore.getState().currentSong?._nbmusicPlaylist) {
+        useMusicStore.setState({ playMode: "list", singleLoopOnly: false });
+      } else {
+        useMusicStore.setState({ playMode: "one", singleLoopOnly: true });
+      }
     })();
   }, []);
+
+  // 后续切歌（歌单展开、下一首）时重新对齐模式；歌单里绝不能锁成单曲循环
+  useEffect(() => {
+    if (!currentSong) return;
+    if (isPlaylist) {
+      useMusicStore.setState({ singleLoopOnly: false });
+      if (useMusicStore.getState().playMode !== "list") {
+        useMusicStore.setState({ playMode: "list" });
+      }
+    } else {
+      useMusicStore.setState({ playMode: "one", singleLoopOnly: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaylist, currentSong?.id]);
 
   // 纯播放器不自动开启桌面歌词：默认关闭，完全由播放器按钮手动开关。
 

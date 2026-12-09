@@ -952,6 +952,10 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const coverFilmEffect = useMusicStore((s) => s.coverFilmEffect);
   const desktopLyricsVisible = useMusicStore((s) => s.desktopLyricsVisible);
   const queuePanelOpen = useMusicStore((s) => s.queuePanelOpen);
+  // 歌单容器（或其展开的单曲）：纯播放器模式下也要保留播放队列/播放模式按钮
+  const playlistControls = useMusicStore(
+    (s) => !!s.currentSong?._nbmusicPlaylist || !!s.currentSong?._nbmusicFromPlaylist,
+  );
   const [isClosing, setIsClosing] = useState(false);
   // 关闭动画定时器，防止组件卸载后定时器仍触发
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1944,7 +1948,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
             )}
           </Box>
           <HStack spacing={4} justify="center">
-          {!playerOnly && (
+          {(!playerOnly || playlistControls) && (
           <Tooltip label={playMode === "one" ? "单曲循环" : playMode === "shuffle" ? "随机播放" : playMode === "heartbeat" ? "心动模式" : "列表循环"}>
             <IconButton
               aria-label="Play mode"
@@ -2243,7 +2247,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                 }}
               />
             </Tooltip>
-            {!playerOnly && (
+            {(!playerOnly || playlistControls) && (
             <Tooltip label="播放队列" isDisabled={queuePanelOpen}>
               <IconButton
                 aria-label="Queue"
@@ -2269,6 +2273,19 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           currentSong={currentSong}
         />
       </VStack>
+      {/* 纯播放器页（双击 .nbmusic）没有 MusicPage 外层，队列抽屉必须在这里自备，
+          否则歌单容器里点「播放队列」按钮什么都不会弹出来 */}
+      {playerOnly && (
+        <PlayQueueDrawer
+          activeColor={activeColor}
+          hoverBg={effectiveHoverBg}
+          itemActiveBg={`${activeColor}22`}
+          textColor={effectiveTextColor}
+          subTextColor={effectiveSubTextColor}
+          dropdownBg={menuBg}
+          borderColor={menuBorder}
+        />
+      )}
     </Box>
   );
 
@@ -4461,6 +4478,7 @@ const SearchBox = memo(function SearchBox({
 // Main MusicPage
 // ═══════════════════════════════════════════════
 export default function MusicPage() {
+  const navigate = useNavigate();
   // ── 使用独立选择器，每个字段用 Object.is 比较 ──
   // 比 useShallow 更可靠：播放时 timeupdate 只改 currentTime，
   // 这些选择器都不会触发重渲染
@@ -4946,47 +4964,11 @@ setPlaylistKeyword("");
     }
   }, [storeActions, toast]);
 
-  // ── 多个 .nbmusic 组合成一个歌单容器 ──
-  const handleCombineNbmusic = useCallback(async () => {
-    try {
-      const selected = await open({
-        multiple: true,
-        title: "选择要组合的 .nbmusic（按选择顺序播放）",
-        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
-      });
-      if (!selected) return;
-      const paths = (Array.isArray(selected) ? selected : [selected]).filter(
-        (p): p is string => typeof p === "string"
-      );
-      if (paths.length < 2) {
-        toast({ title: "至少选择两个文件", description: "组合歌单需要两个或以上的 .nbmusic", status: "warning", duration: 2500, isClosable: true });
-        return;
-      }
-      const output = await save({
-        title: "保存组合后的歌单",
-        defaultPath: "未命名歌单.nbmusic",
-        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
-      });
-      if (!output) return;
-      const result = await invoke<{ outputPath: string; songCount: number; size: number }>(
-        "combine_nbmusic_files",
-        { paths, output, title: null }
-      );
-      await storeActions.importLocalSongs([result.outputPath]);
-      setLocalFolderId(null);
-      setLeftPanelView("local");
-      toast({
-        title: "歌单已创建",
-        description: `已组合 ${result.songCount} 首歌曲：${result.outputPath}`,
-        status: "success",
-        duration: 4000,
-        isClosable: true,
-      });
-    } catch (e) {
-      console.error("Combine nbmusic error:", e);
-      toast({ title: "组合失败", description: String(e) || "无法创建歌单", status: "error", duration: 3000, isClosable: true });
-    }
-  }, [storeActions, toast]);
+  // ── 多个 .nbmusic 组合成歌单：逻辑已迁到内置工具「NBMusic 歌单」，
+  // 这里只负责跳转，工具页支持分批追加与移除条目 ──
+  const handleCombineNbmusic = useCallback(() => {
+    navigate("/nbmusic-combine");
+  }, [navigate]);
 
   // ── 导入本地歌曲文件夹（recursive=false 仅当前文件夹，true 含子文件夹） ──
   const handleImportLocalFolder = useCallback(async (recursive: boolean) => {

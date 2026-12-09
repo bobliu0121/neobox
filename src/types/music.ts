@@ -35,6 +35,8 @@ export interface Song {
   _localHasLyric?: boolean;
   /** `.nbmusic` 歌单容器：打开时展开为多首歌曲顺序播放 */
   _nbmusicPlaylist?: boolean;
+  /** 由歌单容器展开出来的单曲：播放器保持列表循环、显示队列相关按钮 */
+  _nbmusicFromPlaylist?: boolean;
   /** 链接模式 `.nbmusic` 的平台身份（容器内无音频，播放时按它实时取流/取词） */
   _nbmusicLink?: NbmusicLinkInfo;
 }

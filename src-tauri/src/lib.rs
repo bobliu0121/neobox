@@ -704,6 +704,8 @@ pub fn run() {
         nbmusic::nbmusic_link_info,
         nbmusic::nbmusic_playlist_info,
         nbmusic::combine_nbmusic_files,
+        nbmusic::append_nbmusic_playlist,
+        nbmusic::nbmusic_playlist_summary,
         nbmusic::probe_nbmusic,
         nbmusic::load_nbmusic_project,
         nbmusic::parse_nbmusic_subtitle,
