@@ -42,13 +42,14 @@ export default function NbmusicPlayerPage() {
     })();
   }, []);
 
-  // 后续切歌（歌单展开、下一首）时重新对齐模式；歌单里绝不能锁成单曲循环
+  // 后续切歌（歌单展开、下一首）时的兜底：
+  // 歌单里绝不能锁成单曲循环，但也不能每次切歌都把用户选的「随机 / 顺序」改回列表循环 ——
+  // 默认的列表循环只在上面 init 那一次给，之后完全交给用户。
   useEffect(() => {
     if (!currentSong) return;
     if (isPlaylist) {
-      useMusicStore.setState({ singleLoopOnly: false });
-      if (useMusicStore.getState().playMode !== "list") {
-        useMusicStore.setState({ playMode: "list" });
+      if (useMusicStore.getState().singleLoopOnly) {
+        useMusicStore.setState({ singleLoopOnly: false });
       }
     } else {
       useMusicStore.setState({ playMode: "one", singleLoopOnly: true });
