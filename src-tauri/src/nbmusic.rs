@@ -2825,8 +2825,9 @@ fn write_cover_cache(
 }
 
 /// 探测已经写好的可播放缓存（按扩展名优先级），命中即直接复用，不再解封装。
+/// 顺序有讲究：`m4a` 最稳，`aac` 是裸 ADTS，部分 WebView 内核不支持，放最后兜底。
 fn cached_playable(cache_dir: &Path, stem: &str) -> Option<PathBuf> {
-    for ext in ["m4a", "aac", "mp3", "flac", "wav"] {
+    for ext in ["m4a", "mp3", "flac", "wav", "aac"] {
         let candidate = cache_dir.join(format!("{stem}.{ext}"));
         if std::fs::metadata(&candidate)
             .map(|meta| meta.len() > 0)
@@ -2867,6 +2868,7 @@ pub fn extract_playable_audio(
 ) -> Result<(String, Option<String>, u64), String> {
     cleanup_stray_cover_files(path);
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("创建播放缓存目录失败: {e}"))?;
+    let started = std::time::Instant::now();
 
     // 快速路径：上次已经解封装过（导入 / 播放过）就直接复用缓存文件。
     // 这时只做一次「读字幕与附件、跳过音频帧」的流式解析，不再整份读入 + 重写音频。
@@ -2877,6 +2879,17 @@ pub fn extract_playable_audio(
         cached_playable(cache_dir, cache_key)
     };
     if let Some(playable) = cached {
+        // M4A 缓存已就绪时，顺手删掉上一轮遗留的同名 WAV（当时可能正被播放器占用没删掉）
+        if playable
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("m4a"))
+            .unwrap_or(false)
+        {
+            let stale_wav = playable.with_extension("wav");
+            if stale_wav.is_file() {
+                let _ = std::fs::remove_file(&stale_wav);
+            }
+        }
         let demux = demux_nbmusic_subtitles(path)?;
         let lrc_path = cache_dir.join(format!("{cache_key}.lyrics-v3.lrc"));
         if !lrc_path.is_file() {
@@ -2907,13 +2920,17 @@ pub fn extract_playable_audio(
                 let _ = std::fs::write(font_path, &font.data);
             }
         }
+        log::info!(
+            "[NBMusic] 播放缓存命中 {}ms：{}",
+            started.elapsed().as_millis(),
+            playable.display()
+        );
         return Ok((
             playable.to_string_lossy().to_string(),
             cover_path,
             duration_of(path, &demux),
         ));
     }
-
     let demux = demux_nbmusic(path)?;
 
     let audio = demux
@@ -2958,6 +2975,12 @@ pub fn extract_playable_audio(
         let _ = std::fs::write(font_path, &font.data);
     }
 
+    log::info!(
+        "[NBMusic] 冷启动准备播放文件 {}ms（{}）：{}",
+        started.elapsed().as_millis(),
+        if dual_pair.is_some() { "双轨混音" } else { "单轨" },
+        playable.display()
+    );
     Ok((playable.to_string_lossy().to_string(), cover_path, demux.duration_ms))
 }
 
@@ -3111,6 +3134,7 @@ pub fn prepare_track_playback(
                 demux.duration_ms,
                 cache_dir,
                 &format!("{cache_key}.t{index}"),
+                true,
             )?;
             Ok(NbmusicTrackPlayback {
                 play_path: playable.to_string_lossy().to_string(),
@@ -3133,7 +3157,7 @@ pub fn prepare_track_playback(
                     .or_else(|| demux.audio_tracks.first())
                     .ok_or_else(|| ".nbmusic 没有可用音频轨".to_string())?;
                 (
-                    write_track_playable(track, demux.duration_ms, cache_dir, cache_key)?,
+                    write_track_playable(track, demux.duration_ms, cache_dir, cache_key, true)?,
                     single_track_lrc(&demux, track),
                 )
             };
@@ -3162,13 +3186,23 @@ fn audio_codec_extension(codec_id: &str) -> Result<(&'static str, bool), String>
     }
 }
 
-/// 解封装单条音频轨到缓存，AAC 额外封装成 M4A（浏览器不能直接播 ADTS）。
+/// 解封装单条音频轨到缓存，AAC 额外解码成 WAV（浏览器不能直接播 ADTS）。
+///
+/// 关键改动：以前这里用 Media Foundation 把 AAC **重新编码** 成 M4A，
+/// 一首 65 秒的歌就要 7 秒以上，双击 `.nbmusic` 冷启动时表现为「卡在加载界面」。
+/// 现在只解码成 PCM WAV（约 1 秒，浏览器原生可播），M4A 压缩交给后台线程，
+/// 下次打开自然命中体积更小的 m4a 缓存。
 fn write_track_playable(
     track: &DemuxAudioTrack,
     _duration_ms: u64,
     cache_dir: &Path,
     stem: &str,
+    compress_in_background: bool,
 ) -> Result<PathBuf, String> {
+    // 已经写过就直接复用，避免切音轨时重复解封装
+    if let Some(cached) = cached_playable(cache_dir, stem) {
+        return Ok(cached);
+    }
     let (ext, needs_remux) = audio_codec_extension(&track.codec_id)?;
     let temp_audio = cache_dir.join(format!("{stem}.{ext}"));
     // 直接借用帧切片写盘：不再把整条音轨 clone 进 DemuxAudio，省一次几十 MB 的内存拷贝。
@@ -3184,20 +3218,82 @@ fn write_track_playable(
     if !needs_remux {
         return Ok(temp_audio);
     }
-    let m4a = cache_dir.join(format!("{stem}.m4a"));
-    match crate::file_convert::convert_audio_impl(
+    let wav = cache_dir.join(format!("{stem}.wav"));
+    match crate::file_convert::decode_audio_to_wav(
         &temp_audio.to_string_lossy(),
-        &m4a.to_string_lossy(),
+        &wav.to_string_lossy(),
     ) {
         Ok(()) => {
             let _ = std::fs::remove_file(&temp_audio);
-            Ok(m4a)
+            if compress_in_background {
+                // 后台压成 M4A：不阻塞播放，下次打开改用更小的缓存
+                spawn_cache_compress(wav.clone(), cache_dir.join(format!("{stem}.m4a")));
+            }
+            Ok(wav)
         }
         Err(error) => {
-            log::warn!("[NBMusic] AAC 封装 M4A 失败，回退直接播放 ADTS：{error}");
-            Ok(temp_audio)
+            // 解码失败时退回原来的转码路径，保证至少能播
+            log::warn!("[NBMusic] AAC 解码 WAV 失败，回退转码 M4A：{error}");
+            let m4a = cache_dir.join(format!("{stem}.m4a"));
+            match crate::file_convert::convert_audio_impl(
+                &temp_audio.to_string_lossy(),
+                &m4a.to_string_lossy(),
+            ) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&temp_audio);
+                    Ok(m4a)
+                }
+                Err(error) => {
+                    log::warn!("[NBMusic] AAC 封装 M4A 失败，回退直接播放 ADTS：{error}");
+                    Ok(temp_audio)
+                }
+            }
         }
     }
+}
+
+/// 后台把 WAV 播放缓存压成 M4A。
+///
+/// - 同一路径只排一次任务，避免批量导入时几十个线程一起抢 CPU；
+/// - 先写 `.part.m4a` 再改名，进程中途退出不会留下能被误当成有效缓存的半截文件；
+/// - WAV 可能正被播放器占用，删不掉就留着，下次启动的缓存清理会处理。
+fn spawn_cache_compress(wav: PathBuf, m4a: PathBuf) {
+    static IN_FLIGHT: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if m4a.is_file() {
+        return;
+    }
+    {
+        let Ok(mut set) = in_flight.lock() else { return };
+        if !set.insert(m4a.clone()) {
+            return;
+        }
+    }
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let partial = m4a.with_extension("part.m4a");
+        let ok = crate::file_convert::convert_audio_impl(
+            &wav.to_string_lossy(),
+            &partial.to_string_lossy(),
+        )
+        .is_ok()
+            && std::fs::rename(&partial, &m4a).is_ok();
+        if ok {
+            let _ = std::fs::remove_file(&wav);
+            log::info!(
+                "[NBMusic] 后台压缩缓存完成 {}ms：{}",
+                started.elapsed().as_millis(),
+                m4a.display()
+            );
+        } else {
+            let _ = std::fs::remove_file(&partial);
+            log::warn!("[NBMusic] 后台压缩缓存失败：{}", wav.display());
+        }
+        if let Ok(mut set) = in_flight.lock() {
+            set.remove(&m4a);
+        }
+    });
 }
 
 fn extract_single_track_playable(
@@ -3206,7 +3302,7 @@ fn extract_single_track_playable(
     cache_dir: &Path,
     cache_key: &str,
 ) -> Result<PathBuf, String> {
-    write_track_playable(audio, demux.duration_ms, cache_dir, cache_key)
+    write_track_playable(audio, demux.duration_ms, cache_dir, cache_key, true)
 }
 
 fn build_dual_stereo_playable(
@@ -3218,18 +3314,34 @@ fn build_dual_stereo_playable(
     if m4a.is_file() && std::fs::metadata(&m4a).map(|m| m.len() > 0).unwrap_or(false) {
         return Ok(m4a);
     }
+    let stereo_wav = cache_dir.join(format!("{cache_key}.stereo.wav"));
+    if stereo_wav.is_file() && std::fs::metadata(&stereo_wav).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(stereo_wav);
+    }
 
     let (left, right) =
         dual_audio_tracks(demux).ok_or_else(|| "音频轨不足两条".to_string())?;
     let tracks = [left, right];
+
+    // 立体声文件要保留；清理临时文件时按文件名排除（闭包会把 PathBuf move 出去）
+    let kept_name = stereo_wav
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     let mut track_files: Vec<PathBuf> = Vec::new();
     let mut wav_files: Vec<PathBuf> = Vec::new();
     let result = (|| -> Result<PathBuf, String> {
         for (index, track) in tracks.iter().enumerate() {
             let stem = format!("{cache_key}.track{index}");
-            let track_file = write_track_playable(track, demux.duration_ms, cache_dir, &stem)?;
+            // 临时轨不排后台压缩：这里只要 PCM，编成 m4a 完全是浪费
+            let track_file = write_track_playable(track, demux.duration_ms, cache_dir, &stem, false)?;
             track_files.push(track_file.clone());
+            if track_file.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+                // 已经是解码好的 WAV，直接拿来混音，省一次 0.85 秒的解码
+                wav_files.push(track_file);
+                continue;
+            }
             let wav = cache_dir.join(format!("{stem}.decoded.wav"));
             crate::file_convert::decode_audio_to_wav(
                 &track_file.to_string_lossy(),
@@ -3238,25 +3350,22 @@ fn build_dual_stereo_playable(
             wav_files.push(wav);
         }
 
-        let stereo_wav = cache_dir.join(format!("{cache_key}.stereo.wav"));
         mix_dual_tracks_to_stereo_wav(&wav_files[0], &wav_files[1], &stereo_wav)?;
-
-        match crate::file_convert::convert_audio_impl(
-            &stereo_wav.to_string_lossy(),
-            &m4a.to_string_lossy(),
-        ) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&stereo_wav);
-                Ok(m4a.clone())
-            }
-            Err(error) => {
-                log::warn!("[NBMusic] 立体声 WAV 封装 M4A 失败，直接播放 WAV：{error}");
-                Ok(stereo_wav)
-            }
-        }
+        // 先返回 WAV 让播放立即开始（混音完就有声音），M4A 压缩挪到后台：
+        // 以前这里同步转码，65 秒的工程要卡 7 秒以上。
+        spawn_cache_compress(stereo_wav.clone(), m4a.clone());
+        Ok(stereo_wav)
     })();
 
     for path in track_files.iter().chain(wav_files.iter()) {
+        // 不要删刚混出来的立体声文件本身
+        if path
+            .file_name()
+            .map(|name| name.to_string_lossy() == kept_name)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let _ = std::fs::remove_file(path);
     }
     if result.is_err() {

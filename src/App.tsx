@@ -113,6 +113,34 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
     const last = lastOpenAudioRef.current;
     if (last && last.path === key && Date.now() - last.at < 1500) return;
     lastOpenAudioRef.current = { path: key, at: Date.now() };
+    // 纯播放器页（双击 .nbmusic）用「有没有 currentSong」决定显示加载圈还是播放器，
+    // 而冷启动解封装要 1~3 秒，这期间整个窗口只有一个转圈，看着就像卡住。
+    // 先用文件名撑一个占位歌曲，让播放器立刻画出来，导入完成后再被真实信息替换。
+    let placeholderId: string | null = null;
+    if (!useMusicStore.getState().currentSong) {
+      const fileName = path.split(/[\\/]/).pop() || path;
+      const stem = fileName.replace(/\.[^.\\/]+$/, "");
+      placeholderId = `pending:${key}`;
+      useMusicStore.setState({
+        currentSong: {
+          provider: "local",
+          id: placeholderId,
+          name: stem || "正在载入…",
+          artist: "",
+          artists: [],
+          album: "",
+          cover: "",
+          duration: 0,
+          fee: 0,
+          playable: true,
+          language: 0,
+          _localPath: path,
+        },
+        currentTime: 0,
+        duration: 0,
+        isPlaying: false,
+      });
+    }
     try {
       const store = useMusicStore.getState();
       await store.importLocalSongs([path]);
@@ -122,6 +150,10 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
       );
       if (!song) {
         console.warn("[OpenAudio] imported but song not found:", path);
+        // 导入失败（例如链接工程）时别把占位歌曲留在界面上
+        if (placeholderId && useMusicStore.getState().currentSong?.id === placeholderId) {
+          useMusicStore.setState({ currentSong: null });
+        }
         return;
       }
       // 先进入音乐页并等待音频元素挂载，否则 playSong 会因 audioRef 为空直接返回。
@@ -136,6 +168,9 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
     } catch (e) {
       console.error("[OpenAudio] open failed:", e);
       lastOpenAudioRef.current = null;
+      if (placeholderId && useMusicStore.getState().currentSong?.id === placeholderId) {
+        useMusicStore.setState({ currentSong: null });
+      }
     }
   }, [navigate]);
 
