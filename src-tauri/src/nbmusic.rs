@@ -332,6 +332,10 @@ pub struct NbmusicPlaylistEntryInfo {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_path: Option<String>,
+    /// 链接模式条目：容器里没有音频轨，播放/歌词都靠这里的平台身份实时获取。
+    /// 歌单展开时必须一并带给前端，否则歌单里这类歌会变成「没有音频轨」无法播放。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<NbmusicLink>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3805,6 +3809,7 @@ pub fn read_nbmusic_playlist(path: &str) -> Result<Option<NbmusicPlaylistInfo>, 
             artist: entry.artist.clone(),
             album: entry.album.clone(),
             duration_ms: entry.duration_ms,
+            link: read_link(&output_text),
             path: output_text,
             cover_path,
         });

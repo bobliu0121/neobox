@@ -2314,6 +2314,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           if (mySeq !== playSongSeq) return;
           const entries = playlist?.entries ?? [];
           if (entries.length > 0) {
+            const playlistProxyPort = get().proxyPort ?? 0;
             const songs: Song[] = entries.map((entry) => ({
               provider: "local",
               id: `${song.id}#nbpl${entry.index}`,
@@ -2321,8 +2322,13 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               artist: entry.artist || song.artist,
               artists: entry.artist ? [{ name: entry.artist }] : [],
               album: entry.album || song.album,
-              cover: entry.coverPath ? convertFileSrc(entry.coverPath) : "",
-              duration: entry.durationMs,
+              // 链接模式条目没有内嵌封面，退回平台封面代理地址，别让歌单里出现空白方块
+              cover: entry.coverPath
+                ? convertFileSrc(entry.coverPath)
+                : entry.link?.coverUrl
+                ? coverProxyUrl(entry.link.coverUrl, playlistProxyPort)
+                : "",
+              duration: entry.durationMs || entry.link?.durationMs || 0,
               fee: 0,
               playable: true,
               language: 0,
@@ -2332,6 +2338,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               _localFolderId: song._localFolderId,
               _localHasLyric: true,
               _nbmusicFromPlaylist: true,
+              // 带上平台身份：歌单里的链接模式条目靠它取流取词，缺了就会「没有可用音频轨」
+              _nbmusicLink: entry.link ?? undefined,
             }));
             // 歌单容器：播放模式默认列表循环（单曲循环会让整张歌单只播第一首），
             // 纯播放器页据此保留「播放队列 / 播放模式」等按钮

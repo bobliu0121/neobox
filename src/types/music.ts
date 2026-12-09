@@ -139,6 +139,8 @@ export interface NbmusicPlaylistEntryInfo {
   /** 解包到临时目录后的独立 `.nbmusic` 路径 */
   path: string;
   coverPath?: string;
+  /** 链接模式条目：容器里没有音频，靠平台身份实时取流 */
+  link?: NbmusicLinkInfo;
 }
 
 export interface NbmusicPlaylistInfo {
