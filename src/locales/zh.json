@@ -46,6 +46,7 @@
     "videoConverter": "视频转换",
     "mkaMuxer": "MKA 合成",
     "nbmusicEditor": "NBMusic 编辑",
+    "nbmusicCombine": "NBMusic 歌单",
     "bilibiliDownload": "B 站下载",
     "corruptFile": "文件损坏",
     "recording": "录制",
@@ -690,6 +691,7 @@
     "videoConverterDesc": "视频转 GIF 动图、首帧图片，或提取音频",
     "mkaMuxerDesc": "音频 + 字幕 + 封面合成为 MKA 文件",
     "nbmusicEditorDesc": "专用 .nbmusic 合成与编辑：多声道、字幕、封面、字体、高潮",
+    "nbmusicCombineDesc": "把多个 .nbmusic 组合成一个歌单：支持先建再分批追加、移除条目",
     "bilibiliDownloadDesc": "下载 B 站视频或音频（免登录，最高 480P）",
     "corruptFileDesc": "对文件进行可控随机损坏，用于测试修复工具的容错能力",
     "virtualCameraDesc": "免装驱动，用动态测试图代替真实摄像头，用于录制测试与卡顿排查"

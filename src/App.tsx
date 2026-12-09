@@ -144,11 +144,20 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
     }
     try {
       const store = useMusicStore.getState();
-      await store.importLocalSongs([path]);
-      const updated = useMusicStore.getState();
-      const song = updated.localSongs.find(
-        (item) => (item._localPath || "").toLowerCase() === key
-      );
+      // 直接用导入结果里的 Song 对象，不再回查 localSongs：
+      // 冷启动时 loadLocalSongs 的读盘 Promise 可能与导入并行，回查会因为列表被
+      // 短暂覆盖而找不到歌，导致占位歌曲被清掉、界面一直停在加载圈。
+      const imported = await store.importLocalSongs([path]);
+      const pick = (list: typeof imported.songs) =>
+        list.find((item) => (item._localPath || "").toLowerCase() === key);
+      let song = pick(imported.songs || []);
+      if (!song) {
+        // 仍然兜底查一次内存列表，并短暂重试，容忍读盘晚落地
+        for (let i = 0; i < 6 && !song; i += 1) {
+          song = pick(useMusicStore.getState().localSongs);
+          if (!song) await new Promise((resolve) => setTimeout(resolve, 120));
+        }
+      }
       if (!song) {
         console.warn("[OpenAudio] imported but song not found:", path);
         // 导入失败（例如链接工程）时别把占位歌曲留在界面上

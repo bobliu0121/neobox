@@ -272,7 +272,7 @@ interface MusicState {
   loadFavoriteSongs: () => Promise<void>;
   /** 切换本地红心（不依赖登录）；返回切换后的状态 */
   toggleFavoriteSong: (song: Song, liked?: boolean) => Promise<boolean>;
-  importLocalSongs: (paths: string[]) => Promise<{ count: number; noCoverCount: number }>;
+  importLocalSongs: (paths: string[]) => Promise<{ count: number; noCoverCount: number; songs: Song[] }>;
   importLocalFolder: (
     folder: string,
     recursive: boolean
@@ -603,8 +603,8 @@ async function mergeLocalSongInfos(
   set: (partial: (state: unknown) => unknown) => void,
   get: () => { localSongs: Song[] },
   folderId?: string
-): Promise<{ count: number; noCoverCount: number }> {
-  if (infos.length === 0) return { count: 0, noCoverCount: 0 };
+): Promise<{ count: number; noCoverCount: number; songs: Song[] }> {
+  if (infos.length === 0) return { count: 0, noCoverCount: 0, songs: [] };
 
   // 封面代理端口（链接模式兜底直连平台封面时用）；拿不到就原样返回 URL
   const proxyPort = (get() as unknown as { proxyPort?: number }).proxyPort ?? 0;
@@ -668,7 +668,7 @@ async function mergeLocalSongInfos(
   await s.set("localSongs", finalList);
   await s.save();
 
-  return { count: newSongs.length, noCoverCount: infos.filter((info) => !info.cover_path).length };
+  return { count: newSongs.length, noCoverCount: infos.filter((info) => !info.cover_path).length, songs: newSongs };
 }
 
 /// 持久化「本地导入的歌单」子文件夹列表
@@ -1378,7 +1378,16 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         (folder): folder is LocalMusicFolder =>
           !!folder && typeof folder.id === "string" && typeof folder.path === "string"
       );
-      set({ localSongs: restored, localFolders: restoredFolders });
+      // 与内存做并集而不是直接覆盖：冷启动时双击文件会先 import_local_music 把歌塞进内存，
+      // 如果这条读盘的 Promise 晚一步落地，覆盖会把刚导入的歌抹掉 —— 表现就是
+      // 「第一次打开某个 .nbmusic 一直卡在加载圈，关掉再开（歌已落盘）就很快」。
+      set((state) => {
+        const merged = new Map(state.localSongs.map((song) => [song.id, song]));
+        for (const song of restored) {
+          if (!merged.has(song.id)) merged.set(song.id, song);
+        }
+        return { localSongs: Array.from(merged.values()), localFolders: restoredFolders };
+      });
       // 后台自愈：封面缓存文件可能已被清理，失效时从音频重新提取（不阻塞启动）
       void repairLocalCovers(set, get);
     } catch {
@@ -1436,7 +1445,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       return await mergeLocalSongInfos(infos, set, get);
     } catch (e) {
       console.error("Import local songs failed:", e);
-      return { count: 0, noCoverCount: 0 };
+      return { count: 0, noCoverCount: 0, songs: [] };
     } finally {
       set({ importingLocal: false });
     }
@@ -1450,7 +1459,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         recursive,
       });
       if (infos.length === 0) {
-        return { count: 0, noCoverCount: 0 };
+        return { count: 0, noCoverCount: 0, songs: [] };
       }
       // 每个文件夹作为一个子文件夹（以绝对路径为稳定 id）
       const name = folder.split(/[\\/]/).filter(Boolean).pop() || folder;
@@ -1470,7 +1479,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       return await mergeLocalSongInfos(infos, set, get, folder);
     } catch (e) {
       console.error("Import local music folder failed:", e);
-      return { count: 0, noCoverCount: 0 };
+      return { count: 0, noCoverCount: 0, songs: [] };
     } finally {
       set({ importingLocal: false });
     }

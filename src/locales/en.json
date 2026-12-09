@@ -46,6 +46,7 @@
     "videoConverter": "Video Converter",
     "mkaMuxer": "MKA Muxer",
     "nbmusicEditor": "NBMusic Editor",
+    "nbmusicCombine": "NBMusic Playlist",
     "bilibiliDownload": "Bilibili Download",
     "corruptFile": "File Corruption",
     "recording": "Recording",
@@ -888,6 +889,7 @@
     "videoConverterDesc": "Convert video to GIF, a still frame, or extract audio",
     "mkaMuxerDesc": "Combine audio, subtitles and cover art into an MKA file",
     "nbmusicEditorDesc": "Dedicated .nbmusic muxer/editor: channels, subtitles, cover, fonts and climax markers",
+    "nbmusicCombineDesc": "Combine several .nbmusic files into one playlist: create it first, then append in batches, and remove entries anytime",
     "bilibiliDownloadDesc": "Download Bilibili video or audio (no login, up to 480P)",
     "corruptFileDesc": "Apply controllable random corruption to files, for testing recovery tools",
     "virtualCameraDesc": "No driver needed — a synthetic animated test pattern stands in for a real camera, for recording tests and stutter diagnosis"
