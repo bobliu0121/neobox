@@ -3832,8 +3832,19 @@ pub fn combine_nbmusic_files_impl(
     output: &str,
     title: Option<&str>,
 ) -> Result<NbmusicCombineResult, String> {
-    if paths.len() < 2 {
-        return Err("至少选择两个 .nbmusic 文件".to_string());
+    combine_nbmusic_files_with_min(paths, output, title, 2)
+}
+
+/// 组合实现：`min_files` 由调用方决定下限（内置工具要求 ≥2，
+/// 「平台歌单整体保存」允许单曲歌单只装 1 首）。
+pub fn combine_nbmusic_files_with_min(
+    paths: &[String],
+    output: &str,
+    title: Option<&str>,
+    min_files: usize,
+) -> Result<NbmusicCombineResult, String> {
+    if paths.len() < min_files {
+        return Err(format!("至少需要 {min_files} 个 .nbmusic 文件"));
     }
     if output.trim().is_empty() {
         return Err("输出路径不能为空".to_string());
@@ -4500,6 +4511,67 @@ pub async fn combine_nbmusic_files(
     })
     .await
     .map_err(|error| format!("NBMusic 组合任务异常: {error}"))?
+}
+
+/// 平台歌单整体保存：逐首生成好的 `.nbmusic` 再组装成歌单容器，允许只有 1 首。
+#[tauri::command]
+pub async fn assemble_nbmusic_playlist(
+    paths: Vec<String>,
+    output: String,
+    title: Option<String>,
+) -> Result<NbmusicCombineResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        combine_nbmusic_files_with_min(&paths, &output, title.as_deref(), 1)
+    })
+    .await
+    .map_err(|error| format!("NBMusic 歌单组装任务异常: {error}"))?
+}
+
+/// 平台歌单批量保存用的临时目录：逐首 `.nbmusic` 先落在系统临时目录，组装完即删。
+#[tauri::command]
+pub async fn nbmusic_temp_dir(prefix: Option<String>) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tag = prefix
+        .as_deref()
+        .map(|value| {
+            value
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                .take(24)
+                .collect::<String>()
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "playlist".to_string());
+    let dir = std::env::temp_dir().join(format!(
+        "neobox-nbmusic-{tag}-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// 清理批量保存的临时目录：只允许删除系统临时目录下的 neobox-nbmusic-* 目录。
+#[tauri::command]
+pub async fn nbmusic_temp_cleanup(path: String) -> Result<(), String> {
+    let dir = PathBuf::from(&path);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let target = std::fs::canonicalize(&dir).map_err(|e| format!("解析临时目录失败: {e}"))?;
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if !target.starts_with(&temp) || !name.starts_with("neobox-nbmusic-") {
+        return Err("拒绝清理非 NBMusic 临时目录".to_string());
+    }
+    std::fs::remove_dir_all(&target).map_err(|e| format!("清理临时目录失败: {e}"))?;
+    Ok(())
 }
 
 /// 内置工具用：增量写入歌单（可新建、可追加、可删除条目）。

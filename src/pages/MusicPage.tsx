@@ -2537,6 +2537,93 @@ const NbmusicSaveModeModal = memo(function NbmusicSaveModeModal() {
   );
 });
 
+// ═══════════════════════════════════════════════
+// 整张平台歌单保存为 .nbmusic 歌单容器
+// 两种模式：全部存完整数据（VIP 自动降级为链接）／全部只存链接
+// ═══════════════════════════════════════════════
+const NbmusicPlaylistSaveModal = memo(function NbmusicPlaylistSaveModal() {
+  const target = useMusicStore((s) => s.nbmusicPlaylistSaveTarget);
+  const progress = useMusicStore((s) => s.nbmusicPlaylistSaveProgress);
+  const close = useMusicStore((s) => s.closeNbmusicPlaylistSaveDialog);
+  const save = useMusicStore((s) => s.savePlaylistNbmusic);
+  const cancel = useMusicStore((s) => s.cancelNbmusicPlaylistSave);
+  const titleColor = useColorModeValue("gray.800", "white");
+  const hintColor = useColorModeValue("gray.500", "gray.400");
+
+  const running = !!progress;
+  const isOpen = !!target || running;
+  const percent =
+    progress && progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0;
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      // 保存中不允许关闭：中途关掉会让用户以为已经存好
+      onClose={running ? () => {} : close}
+      isCentered
+      size="md"
+      closeOnOverlayClick={!running}
+      closeOnEsc={!running}
+    >
+      <ModalOverlay />
+      <ModalContent>
+        <ModalHeader fontSize="md">把歌单保存为 .nbmusic</ModalHeader>
+        {!running && <ModalCloseButton />}
+        <ModalBody pb={6}>
+          {running && progress ? (
+            <VStack align="stretch" spacing={3}>
+              <HStack justify="space-between">
+                <Text fontSize="sm" color={titleColor} fontWeight="medium" noOfLines={1}>
+                  正在保存 {Math.min(progress.done + 1, progress.total)} / {progress.total}
+                </Text>
+                <Text fontSize="xs" color={hintColor}>
+                  {percent}%
+                </Text>
+              </HStack>
+              <Progress value={percent} size="sm" borderRadius="md" colorScheme="blue" />
+              <Text fontSize="xs" color={hintColor} noOfLines={1}>
+                {progress.current}
+              </Text>
+              <Text fontSize="xs" color={hintColor}>
+                已完成 {progress.done} 首
+                {progress.linked > 0 ? `，其中 ${progress.linked} 首存为在线链接` : ""}
+                {progress.failed > 0 ? `，跳过 ${progress.failed} 首` : ""}
+              </Text>
+              <Button mt={2} w="100%" variant="outline" onClick={cancel}>
+                取消保存
+              </Button>
+            </VStack>
+          ) : (
+            <>
+              <Text fontSize="sm" color={titleColor} mb={1} noOfLines={1}>
+                {target?.title || "歌单"}
+              </Text>
+              <Text fontSize="xs" color={hintColor} mb={4}>
+                共 {target?.songs.length ?? 0} 首，按歌单顺序写入同一个 .nbmusic
+              </Text>
+              <Button w="100%" mb={1} colorScheme="blue" onClick={() => void save("audio")}>
+                全部存完整数据
+              </Button>
+              <Text fontSize="xs" color={hintColor} mb={4}>
+                每首的音频、封面、歌词都封装进文件，离线可播；遇到 VIP / 无版权等取不到流的曲目会自动改存链接。
+              </Text>
+              <Button w="100%" mb={1} variant="outline" onClick={() => void save("link")}>
+                全部只存链接
+              </Button>
+              <Text fontSize="xs" color={hintColor}>
+                每首只记录平台身份，体积很小、保存很快；播放时需要联网，VIP 曲目当前能播才播得出来。
+              </Text>
+              <Text fontSize="xs" color={hintColor} mt={3}>
+                保存过程请不要关闭窗口，可以随时点取消。
+              </Text>
+            </>
+          )}
+        </ModalBody>
+      </ModalContent>
+    </Modal>
+  );
+});
+
 const PlayerBar = memo(function PlayerBar({ onExpand, hidden }: { onExpand?: () => void; hidden?: boolean }) {
   const currentSong = useMusicStore((s) => s.currentSong);
   const isPlaying = useMusicStore((s) => s.isPlaying);
@@ -5092,8 +5179,31 @@ setPlaylistKeyword("");
     }
   }, []);
 
-  const handleRemoveLocalSong = useCallback((id: string) => {
-    storeActions.removeLocalSong(id);
+  /**
+   * 左侧歌单「保存为 .nbmusic」：先把整张歌单的曲目拉全，避免只存到已加载的前 50 首；
+   * 落盘、模式选择与进度都在 store 的批量保存里，这里只负责触发。
+   */
+  const handleSaveLeftPlaylist = useCallback(async () => {
+    const st = useMusicStore.getState();
+    const total = st.leftPlaylistMeta?.track_count ?? st.leftPlaylistTracks.length;
+    if (st.leftPlaylistTracks.length < total) {
+      await st.loadAllLeftPlaylistTracks();
+    }
+    const now = useMusicStore.getState();
+    if (now.leftPlaylistTracks.length === 0) return;
+    now.requestSavePlaylistNbmusic(now.leftPlaylistTracks, now.leftPlaylistMeta?.name || "歌单");
+  }, []);
+
+  /** 右侧推荐歌单「保存为 .nbmusic」：先补拉剩余曲目，再走同一套批量保存 */
+  const handleSaveRightPlaylist = useCallback(async () => {
+    const st = useMusicStore.getState();
+    await st.loadAllRightPlaylistTracks();
+    const now = useMusicStore.getState();
+    if (now.rightPlaylistTracks.length === 0) return;
+    now.requestSavePlaylistNbmusic(now.rightPlaylistTracks, now.rightPlaylistMeta?.name || "歌单");
+  }, []);
+
+  const handleRemoveLocalSong = useCallback((id: string) => {    storeActions.removeLocalSong(id);
   }, [storeActions]);
 
   const handleClearLocalSongs = useCallback(() => {
@@ -6582,6 +6692,7 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
       {...dropProps}
     >
       <FileDropOverlay visible={isDragging} hint="松开即可导入本地音乐" />
+      <NbmusicPlaylistSaveModal />
       {/* 标题 + 登录 */}
       <HStack justify="space-between" w="100%" flexShrink={0}>
         <HStack spacing={3}>
@@ -6630,6 +6741,21 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                   ({displayedLeftTracks.length} 首)
                 </Text>
                 <Box flex={1} />
+                <Tooltip label="把整张歌单保存为 .nbmusic 歌单文件">
+                  <Button
+                    size="xs"
+                    leftIcon={<FileMusic size={12} />}
+                    variant="outline"
+                    borderColor={activeColor}
+                    color={activeColor}
+                    isDisabled={leftPlaylistTracks.length === 0}
+                    _hover={{ bg: hoverBg }}
+                    _active={{ transform: "scale(0.97)" }}
+                    onClick={() => void handleSaveLeftPlaylist()}
+                  >
+                    保存为 .nbmusic
+                  </Button>
+                </Tooltip>
                 <Button
                   size="xs"
                   leftIcon={<PlayBtn size={12} />}
@@ -7342,6 +7468,21 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                     ({rightPlaylistTracks.length} 首)
                   </Text>
                   <Box flex={1} />
+                  <Tooltip label="把整张歌单保存为 .nbmusic 歌单文件">
+                    <Button
+                      size="xs"
+                      leftIcon={<FileMusic size={12} />}
+                      variant="outline"
+                      borderColor={activeColor}
+                      color={activeColor}
+                      isDisabled={rightPlaylistTracks.length === 0}
+                      _hover={{ bg: hoverBg }}
+                      _active={{ transform: "scale(0.97)" }}
+                      onClick={() => void handleSaveRightPlaylist()}
+                    >
+                      保存为 .nbmusic
+                    </Button>
+                  </Tooltip>
                   <Button
                     size="xs"
                     leftIcon={<PlayBtn size={12} />}

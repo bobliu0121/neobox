@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { join } from "@tauri-apps/api/path";
 import { listen, emit } from "@tauri-apps/api/event";
 import { Store } from "@tauri-apps/plugin-store";
 import type {
@@ -404,6 +405,8 @@ interface MusicState {
   loadRightPlaylistTracks: (id: string) => Promise<void>;
   loadRightRankTracks: (rankId: string) => Promise<void>;
   loadMoreRightPlaylistTracks: () => Promise<void>;
+  /** 把右侧歌单剩余曲目全部拉齐（整张歌单保存前用） */
+  loadAllRightPlaylistTracks: () => Promise<void>;
   loadLikedList: () => Promise<void>;
   toggleLike: (songId: string) => Promise<void>;
   loadLyrics: (songId: string) => Promise<void>;
@@ -414,6 +417,23 @@ interface MusicState {
   closeNbmusicSaveDialog: () => void;
   /** 把在线平台歌曲保存为本地 `.nbmusic`；mode=link 时只记录平台链接，不下载音频 */
   savePlatformNbmusic: (song: Song, mode?: "audio" | "link") => Promise<void>;
+
+  /** 平台歌单整体保存为 `.nbmusic` 歌单容器 */
+  nbmusicPlaylistSaveTarget: { title: string; songs: Song[] } | null;
+  /** 批量保存进度（null 表示没在跑） */
+  nbmusicPlaylistSaveProgress: {
+    done: number;
+    total: number;
+    current: string;
+    /** 已完成里走链接模式（VIP/无版权兜底）的曲目数 */
+    linked: number;
+    failed: number;
+  } | null;
+  requestSavePlaylistNbmusic: (songs: Song[], title: string) => void;
+  closeNbmusicPlaylistSaveDialog: () => void;
+  /** mode=link：全部只存链接；mode=audio：能取流就存完整，取不到（VIP/下架）自动降级为链接 */
+  savePlaylistNbmusic: (mode: "audio" | "link") => Promise<void>;
+  cancelNbmusicPlaylistSave: () => void;
   loadRecommendations: () => Promise<void>;
   loadOfficialCharts: () => Promise<void>;
   togglePlaylistSubscribe: (playlistId: string, currentSubscribed: boolean) => Promise<void>;
@@ -1225,6 +1245,117 @@ function recordPlayHistory(newSong: Song, fromHistory: boolean) {
   });
 }
 
+// ═══════════════════════════════════════════════════════════
+// 平台歌曲 / 平台歌单 → `.nbmusic`
+// ═══════════════════════════════════════════════════════════
+
+/** 歌单批量保存的取消开关（单曲保存不受影响） */
+let playlistSaveAborted = false;
+
+interface PlatformSaveOptions {
+  quality: string;
+  proxyPort: number;
+  /** 链接模式不校验能否取流：歌单里的 VIP 曲目本来就取不到，仍应存成链接 */
+  skipPlayableCheck?: boolean;
+  /** 完整模式下取不到流（VIP / 下架 / 无版权）时自动降级为链接模式 */
+  fallbackToLink?: boolean;
+}
+
+/**
+ * 单首平台歌曲落到指定路径：取流 →（完整模式）取词 → 封装。
+ * 保存对话框、Toast 进度都由调用方负责，单曲保存与歌单批量保存共用这一条路径。
+ */
+async function savePlatformSongToPath(
+  song: Song,
+  targetPath: string,
+  mode: "audio" | "link",
+  options: PlatformSaveOptions
+): Promise<{ mode: "audio" | "link"; cues: number }> {
+  let effective: "audio" | "link" = mode;
+  let audioUrl = "";
+
+  if (mode === "audio") {
+    const urlResult = await requestSongUrl(song, options.quality);
+    if (urlResult?.playable && urlResult.url) {
+      // 平台直链需要本地代理补 Referer/Cookie；汽水已是解密后的 file://，交给后端直接读盘
+      audioUrl = urlResult.url.startsWith("file://")
+        ? urlResult.url
+        : await getProxyAudioUrl(urlResult.url, options.proxyPort);
+    } else if (options.fallbackToLink) {
+      effective = "link";
+    } else {
+      throw new Error(urlResult?.message || "无法获取播放地址（可能需要会员或已下架）");
+    }
+  } else if (!options.skipPlayableCheck) {
+    const urlResult = await requestSongUrl(song, options.quality);
+    if (!urlResult?.playable || !urlResult.url) {
+      throw new Error(urlResult?.message || "该歌曲当前无法在平台取流，无法建立在线链接");
+    }
+  }
+
+  const linkOnly = effective === "link";
+
+  // 歌词转成 Cue：优先 YRC 逐字（buildKaraokeLines 内部处理）；链接模式不写字幕
+  let cues: Array<{ startMs: number; endMs: number; text: string }> = [];
+  if (!linkOnly) {
+    try {
+      const lyrics = await requestSongLyrics(song);
+      const lines = buildKaraokeLines(lyrics).filter((line) => line.text.trim().length > 0);
+      const totalMs = song.duration > 0 ? Math.round(song.duration) : 0;
+      cues = lines.map((line, index) => {
+        const start = Math.max(0, Math.round(line.time * 1000));
+        // 末句结束时间取「下一句起点」，比固定 3 秒更贴歌词；末句用自身时长或 4 秒兜底
+        const next = lines[index + 1];
+        const nextStart = next ? Math.max(0, Math.round(next.time * 1000)) : 0;
+        const fallbackEnd = start + Math.round((line.duration || (index === lines.length - 1 ? 4 : 3)) * 1000);
+        let end = nextStart > start ? nextStart : fallbackEnd;
+        if (totalMs > start) end = Math.min(end, totalMs);
+        return { startMs: start, endMs: Math.max(start + 500, end), text: line.text.trim() };
+      });
+      // 兜底：平台只给了纯文本歌词（没有 [mm:ss] 时间轴），按整首歌均分生成字幕，
+      // 否则「有歌词但存出来没有字幕」，用户会以为保存功能坏了。
+      if (!cues.length) {
+        const plainText = (lyrics.lyric || "").replace(/\r/g, "").trim();
+        const hasStamp = /\[\d{1,2}:\d{1,2}/.test(plainText);
+        const plainLines = plainText
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line && !/^[[{].*[\]}]$/.test(line));
+        if (!hasStamp && plainLines.length > 0) {
+          const total = song.duration > 0 ? Math.round(song.duration) : plainLines.length * 3000;
+          const step = Math.max(1500, Math.floor(total / plainLines.length));
+          cues = plainLines.map((text, index) => {
+            const start = index * step;
+            return { startMs: start, endMs: Math.max(start + 500, start + step), text };
+          });
+          console.info("[Music] 歌词无时间轴，已按均分生成字幕", cues.length);
+        }
+      }
+    } catch (e) {
+      console.warn("[Music] 保存 .nbmusic: 取词失败，本次不带字幕", e);
+    }
+  }
+
+  // 链接模式只保留链接与基础元数据：不下载封面、不打包歌词
+  const coverUrl = !linkOnly && song.cover ? coverProxyUrl(song.cover, options.proxyPort) : undefined;
+  await invoke("save_platform_nbmusic", {
+    request: {
+      outputPath: targetPath,
+      audioUrl,
+      title: song.name,
+      artist: song.artist || undefined,
+      album: song.album || undefined,
+      coverUrl,
+      cues,
+      durationMs: song.duration > 0 ? Math.round(song.duration) : undefined,
+      linkOnly,
+      link: linkOnly ? nbmusicLinkFromSong(song, song.cover || undefined) : undefined,
+    },
+  });
+
+  return { mode: effective, cues: cues.length };
+}
+
 export const useMusicStore = create<MusicState>((set, get) => ({
   currentSong: null,
   isPlaying: false,
@@ -1310,6 +1441,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   expandedStyle: "modern",
   musicToast: null,
   nbmusicSaveTarget: null,
+  nbmusicPlaylistSaveTarget: null,
+  nbmusicPlaylistSaveProgress: null,
   adUnlockSong: null,
   adUnlockCountdown: 0,
   dynamicEnabled: false,
@@ -3988,8 +4121,25 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
   },
 
-  loadLikedList: async () => {
-    try {
+  loadAllRightPlaylistTracks: async () => {
+    const meta = get().rightPlaylistMeta;
+    const total = meta?.track_count ?? 0;
+    if (!meta?.id || total === 0) return;
+    // 逐页复用 loadMore（含队列同步与去重）；判据只在「长度不再增长」时退出，避免死循环
+    for (let guard = 0; guard < 200; guard += 1) {
+      if (get().rightPlaylistMeta?.id !== meta.id) break;
+      const before = get().rightPlaylistTracks.length;
+      if (before >= total) break;
+      if (get().rightPlaylistLoadingMore) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      await get().loadMoreRightPlaylistTracks();
+      if (get().rightPlaylistTracks.length === before && !get().rightPlaylistLoadingMore) break;
+    }
+  },
+
+  loadLikedList: async () => {    try {
       const provider = get().playbackSource;
       const favorites = get().favoriteSongs;
       if (provider === "kugou") {
@@ -4262,7 +4412,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       set({ musicToast: { type: "warning", message: "本地歌曲已是本地文件，无需保存为 .nbmusic" } });
       return;
     }
-    const linkOnly = mode === "link";
 
     // 先让用户选好落点，取消就不再发起网络请求
     const { save } = await import("@tauri-apps/plugin-dialog");
@@ -4280,110 +4429,157 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
     if (!target) return;
 
-    set({ musicToast: { type: "success", message: linkOnly ? "正在保存在线链接 .nbmusic…" : "正在保存为 .nbmusic…" } });
+    set({
+      musicToast: {
+        type: "success",
+        message: mode === "link" ? "正在保存在线链接 .nbmusic…" : "正在保存为 .nbmusic…",
+      },
+    });
 
     try {
-      // 只有完整模式需要音频；链接模式先确认平台能取到流，避免存下一个打不开的链接
-      let audioUrl = "";
-      const urlResult = await requestSongUrl(song, state.playbackQuality);
-      if (linkOnly) {
-        if (!urlResult.playable || !urlResult.url) {
-          set({
-            musicToast: {
-              type: "warning",
-              message: urlResult.message || "该歌曲当前无法在平台取流，无法建立在线链接",
-            },
-          });
-          return;
-        }
-      } else {
-        if (!urlResult.playable || !urlResult.url) {
-          set({
-            musicToast: {
-              type: "warning",
-              message: urlResult.message || "无法获取播放地址（可能需要会员或已下架）",
-            },
-          });
-          return;
-        }
-        // 平台直链需要本地代理补 Referer/Cookie；汽水已是解密后的 file://，交给后端直接读盘
-        audioUrl = urlResult.url.startsWith("file://")
-          ? urlResult.url
-          : await getProxyAudioUrl(urlResult.url, state.proxyPort);
-      }
-
-      // 歌词转成 Cue：优先 YRC 逐字（buildKaraokeLines 内部处理）；链接模式不写字幕
-      let cues: Array<{ startMs: number; endMs: number; text: string }> = [];
-      if (!linkOnly) {
-        try {
-          const lyrics = await requestSongLyrics(song);
-          const lines = buildKaraokeLines(lyrics).filter((line) => line.text.trim().length > 0);
-          const totalMs = song.duration > 0 ? Math.round(song.duration) : 0;
-          cues = lines.map((line, index) => {
-            const start = Math.max(0, Math.round(line.time * 1000));
-            // 末句结束时间取「下一句起点」，比固定 3 秒更贴歌词；末句用自身时长或 4 秒兜底
-            const next = lines[index + 1];
-            const nextStart = next ? Math.max(0, Math.round(next.time * 1000)) : 0;
-            const fallbackEnd = start + Math.round((line.duration || (index === lines.length - 1 ? 4 : 3)) * 1000);
-            let end = nextStart > start ? nextStart : fallbackEnd;
-            if (totalMs > start) end = Math.min(end, totalMs);
-            return { startMs: start, endMs: Math.max(start + 500, end), text: line.text.trim() };
-          });
-          // 兜底：平台只给了纯文本歌词（没有 [mm:ss] 时间轴），按整首歌均分生成字幕，
-          // 否则「有歌词但存出来没有字幕」，用户会以为保存功能坏了。
-          if (!cues.length) {
-            const plainText = (lyrics.lyric || "").replace(/\r/g, "").trim();
-            const hasStamp = /\[\d{1,2}:\d{1,2}/.test(plainText);
-            const plainLines = plainText
-              .split("\n")
-              .map((line) => line.trim())
-              .filter((line) => line && !/^[[{].*[\]}]$/.test(line));
-            if (!hasStamp && plainLines.length > 0) {
-              const total = song.duration > 0 ? Math.round(song.duration) : plainLines.length * 3000;
-              const step = Math.max(1500, Math.floor(total / plainLines.length));
-              cues = plainLines.map((text, index) => {
-                const start = index * step;
-                return { startMs: start, endMs: Math.max(start + 500, start + step), text };
-              });
-              console.info("[Music] 歌词无时间轴，已按均分生成字幕", cues.length);
-            }
-          }
-        } catch (e) {
-          console.warn("[Music] savePlatformNbmusic: lyric fetch failed, saving without lyrics", e);
-        }
-      }
-
-      // 链接模式只保留链接与基础元数据：不下载封面、不打包歌词
-      const coverUrl = !linkOnly && song.cover ? coverProxyUrl(song.cover, state.proxyPort) : undefined;
-      const result = await invoke<{ outputPath: string; size: number }>("save_platform_nbmusic", {
-        request: {
-          outputPath: target,
-          audioUrl,
-          title: song.name,
-          artist: song.artist || undefined,
-          album: song.album || undefined,
-          coverUrl,
-          cues,
-          durationMs: song.duration > 0 ? Math.round(song.duration) : undefined,
-          linkOnly,
-          link: linkOnly ? nbmusicLinkFromSong(song, song.cover || undefined) : undefined,
-        },
+      const result = await savePlatformSongToPath(song, target, mode, {
+        quality: state.playbackQuality,
+        proxyPort: state.proxyPort,
       });
+      const usedLink = result.mode === "link";
       // 字幕是「保存成功但没歌词」的主要坑：明确告诉用户这次到底带没带字幕
-      const subtitleNote = linkOnly
-        ? ""
-        : cues.length > 0
-        ? `（含字幕 ${cues.length} 行）`
+      const subtitleNote = usedLink
+        ? "（在线链接，不含字幕）"
+        : result.cues > 0
+        ? `（含字幕 ${result.cues} 行）`
         : "（平台未返回歌词，本次未含字幕）";
       set({
         musicToast: {
-          type: !linkOnly && cues.length === 0 ? "warning" : "success",
-          message: `${linkOnly ? "已保存在线链接" : "已保存"}为 .nbmusic${subtitleNote}：${result.outputPath}`,
+          type: !usedLink && result.cues === 0 ? "warning" : "success",
+          message: `${usedLink ? "已保存在线链接" : "已保存"}为 .nbmusic${subtitleNote}：${target}`,
         },
       });
     } catch (e) {
       console.error("[Music] savePlatformNbmusic failed:", e);
       set({ musicToast: { type: "error", message: `保存失败：${String(e)}` } });
+    }
+  },
+
+  requestSavePlaylistNbmusic: (songs, title) => {
+    // 本地歌曲已是文件，歌单里只保留在线曲目；全本地时直接提示
+    const platform = songs.filter((song) => song.provider && song.provider !== "local");
+    if (platform.length === 0) {
+      set({ musicToast: { type: "warning", message: "这个歌单里没有可保存的在线歌曲" } });
+      return;
+    }
+    set({ nbmusicPlaylistSaveTarget: { title, songs: platform } });
+  },
+
+  closeNbmusicPlaylistSaveDialog: () => {
+    set({ nbmusicPlaylistSaveTarget: null });
+  },
+
+  cancelNbmusicPlaylistSave: () => {
+    playlistSaveAborted = true;
+  },
+
+  savePlaylistNbmusic: async (mode) => {
+    const state = get();
+    const target = state.nbmusicPlaylistSaveTarget;
+    if (!target || target.songs.length === 0) return;
+    set({ nbmusicPlaylistSaveTarget: null });
+
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const stem = sanitizeFileStem(target.title || "未命名歌单") || "未命名歌单";
+    let output: string | null = null;
+    try {
+      output = await save({
+        defaultPath: `${stem}.nbmusic`,
+        filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
+      });
+    } catch (e) {
+      console.error("[Music] open playlist save dialog failed:", e);
+      set({ musicToast: { type: "error", message: "无法打开保存对话框" } });
+      return;
+    }
+    if (!output) return;
+
+    playlistSaveAborted = false;
+    const total = target.songs.length;
+    set({
+      nbmusicPlaylistSaveProgress: {
+        done: 0,
+        total,
+        current: target.songs[0]?.name ?? "",
+        linked: 0,
+        failed: 0,
+      },
+    });
+
+    let workDir = "";
+    const files: string[] = [];
+    let linked = 0;
+    let failed = 0;
+    const failures: string[] = [];
+    try {
+      workDir = await invoke<string>("nbmusic_temp_dir", { prefix: "playlist" });
+      for (let index = 0; index < total; index += 1) {
+        if (playlistSaveAborted) break;
+        const song = target.songs[index];
+        set({
+          nbmusicPlaylistSaveProgress: { done: index, total, current: song.name, linked, failed },
+        });
+        const file = await join(workDir, `${String(index + 1).padStart(3, "0")}.nbmusic`);
+        try {
+          const result = await savePlatformSongToPath(song, file, mode, {
+            quality: state.playbackQuality,
+            proxyPort: state.proxyPort,
+            // 链接模式不必逐首验证能否取流：VIP / 无版权曲目本来就取不到
+            skipPlayableCheck: mode === "link",
+            // 完整模式遇到 VIP / 下架自动降级为链接，保证歌单不缺口
+            fallbackToLink: mode === "audio",
+          });
+          files.push(file);
+          if (result.mode === "link") linked += 1;
+        } catch (e) {
+          failed += 1;
+          failures.push(`${song.name}：${String(e)}`);
+          console.warn("[Music] 歌单保存跳过一首", song.name, e);
+        }
+      }
+
+      if (playlistSaveAborted) {
+        set({ musicToast: { type: "warning", message: "已取消歌单保存" } });
+        return;
+      }
+      if (files.length === 0) {
+        set({
+          musicToast: {
+            type: "error",
+            message: `歌单保存失败：${failures[0] ?? "没有可保存的歌曲"}`,
+          },
+        });
+        return;
+      }
+
+      const result = await invoke<{ outputPath: string; size: number }>("assemble_nbmusic_playlist", {
+        paths: files,
+        output,
+        title: target.title || undefined,
+      });
+      const linkedNote = linked > 0 ? `，其中 ${linked} 首为在线链接` : "";
+      const failedNote = failed > 0 ? `，${failed} 首跳过` : "";
+      set({
+        musicToast: {
+          type: failed > 0 ? "warning" : "success",
+          message: `已保存歌单 ${files.length} 首${linkedNote}${failedNote}：${result.outputPath}`,
+        },
+      });
+    } catch (e) {
+      console.error("[Music] savePlaylistNbmusic failed:", e);
+      set({ musicToast: { type: "error", message: `歌单保存失败：${String(e)}` } });
+    } finally {
+      set({ nbmusicPlaylistSaveProgress: null });
+      if (workDir) {
+        void invoke("nbmusic_temp_cleanup", { path: workDir }).catch((e) => {
+          console.warn("[Music] 清理歌单临时目录失败", e);
+        });
+      }
     }
   },
 
