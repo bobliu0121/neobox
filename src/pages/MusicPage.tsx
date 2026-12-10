@@ -6289,6 +6289,8 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
           </LiquidGlassCard>
 
           <PlayerBar onExpand={handleExpandPlayer} hidden={expandedPlayer} />
+          {/* 这个分支是独立 return，必须自己挂载歌单保存弹窗，否则点按钮没有任何反应 */}
+          <NbmusicPlaylistSaveModal />
         <PlayQueueDrawer
           activeColor={activeColor}
           hoverBg={hoverBg}
