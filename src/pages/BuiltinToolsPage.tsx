@@ -32,6 +32,7 @@ import {
   FileWarning,
   Music2,
   ListMusic,
+  Scissors,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -66,6 +67,7 @@ const defaultTools: ViewItem[] = [
   { id: "mka-muxer", path: "/mka-muxer", icon: Layers, titleKey: "sidebar.mkaMuxer", descriptionKey: "builtinTools.mkaMuxerDesc", color: "#14B8A6", beta: true },
   { id: "nbmusic-editor", path: "/nbmusic-editor", icon: Music2, titleKey: "sidebar.nbmusicEditor", descriptionKey: "builtinTools.nbmusicEditorDesc", color: "#0EA5E9", beta: true },
   { id: "nbmusic-combine", path: "/nbmusic-combine", icon: ListMusic, titleKey: "sidebar.nbmusicCombine", descriptionKey: "builtinTools.nbmusicCombineDesc", color: "#22C55E", beta: true },
+  { id: "nbmusic-split", path: "/nbmusic-split", icon: Scissors, titleKey: "sidebar.nbmusicSplit", descriptionKey: "builtinTools.nbmusicSplitDesc", color: "#F97316", beta: true },
   { id: "corrupt-file", path: "/corrupt-file", icon: FileWarning, titleKey: "sidebar.corruptFile", descriptionKey: "builtinTools.corruptFileDesc", color: "#DC2626", beta: true },
   { id: "nvidia-recording", path: "/nvidia-recording", icon: Video, titleKey: "sidebar.nvidiaRecording", descriptionKey: "builtinTools.nvidiaRecordingDesc", color: "#76B900" },
   { id: "autoclicker", path: "/autoclicker", icon: MousePointerClick, titleKey: "sidebar.autoclicker", descriptionKey: "builtinTools.autoclickerDesc", color: "#FF8C00" },

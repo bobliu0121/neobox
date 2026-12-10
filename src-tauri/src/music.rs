@@ -710,6 +710,9 @@ fn build_local_song_info(
         cover_source.clear();
 
         if extension == "nbmusic" {
+            // 旧版本会在 `.nbmusic` 同目录留下 `xxx.nbmusic_cover.jpg` 之类的封面文件；
+            // 每次导入/打开顺手清掉，保证源目录只剩用户自己的文件。
+            crate::nbmusic::cleanup_stray_cover_files(raw_path);
             is_playlist = crate::nbmusic::is_playlist_container(raw_path);
             // 一次解析同时取基础元信息与在线链接（链接模式：容器没有音频，时长只在 link 里）
             if let Ok((nb_title, nb_artist, nb_album, nb_duration, nb_link)) =

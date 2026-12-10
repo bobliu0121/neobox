@@ -707,6 +707,8 @@ pub fn run() {
         nbmusic::assemble_nbmusic_playlist,
         nbmusic::nbmusic_temp_dir,
         nbmusic::nbmusic_temp_cleanup,
+        nbmusic::split_nbmusic_playlist,
+        nbmusic::extract_nbmusic_parts,
         nbmusic::append_nbmusic_playlist,
         nbmusic::nbmusic_playlist_summary,
         nbmusic::probe_nbmusic,

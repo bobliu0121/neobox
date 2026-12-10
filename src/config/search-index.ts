@@ -210,6 +210,14 @@ export const searchIndex: SearchItem[] = [
     keywords: ["nbmusic", "歌单", "组合", "合成", "播放列表", "playlist", "追加"],
   },
   {
+    id: "nbmusic-split",
+    nameKey: "sidebar.nbmusicSplit",
+    path: "/nbmusic-split",
+    icon: Music,
+    category: "builtin-tool",
+    keywords: ["nbmusic", "拆解", "拆分", "提取", "音频", "字幕", "封面", "split"],
+  },
+  {
     id: "memory-limit",
     nameKey: "optimization.memoryLimit.title",
     path: "/optimize/memory-limit",

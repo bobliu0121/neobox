@@ -47,6 +47,7 @@
     "mkaMuxer": "MKA 合成",
     "nbmusicEditor": "NBMusic 编辑",
     "nbmusicCombine": "NBMusic 歌单",
+    "nbmusicSplit": "NBMusic 拆解",
     "bilibiliDownload": "B 站下载",
     "corruptFile": "文件损坏",
     "recording": "录制",
@@ -692,6 +693,7 @@
     "mkaMuxerDesc": "音频 + 字幕 + 封面合成为 MKA 文件",
     "nbmusicEditorDesc": "专用 .nbmusic 合成与编辑：多声道、字幕、封面、字体、高潮",
     "nbmusicCombineDesc": "把多个 .nbmusic 组合成一个歌单：支持先建再分批追加、移除条目",
+    "nbmusicSplitDesc": "把 .nbmusic 拆开：歌单拆成子 .nbmusic，单个工程拆出音频、字幕、封面",
     "bilibiliDownloadDesc": "下载 B 站视频或音频（免登录，最高 480P）",
     "corruptFileDesc": "对文件进行可控随机损坏，用于测试修复工具的容错能力",
     "virtualCameraDesc": "免装驱动，用动态测试图代替真实摄像头，用于录制测试与卡顿排查"
@@ -2779,6 +2781,9 @@
     "resolutionNote": "720p 接近常见摄像头的默认采集规格；2592x1944 用于模拟 5MP 摄像头。",
     "resolutionTip": "要复现「高分辨率采集导致卡顿」，请切到 2592x1944 后录制。若此时虚拟摄像头也卡顿，说明瓶颈在合成或编码管线，而非摄像头本身。"
   },
+  "nbmusicSplit": {
+    "title": "NBMusic 拆解"
+  },
   "nbmusicCombine": {
     "title": "NBMusic 歌单",
     "open": "打开歌单",
@@ -2787,3 +2792,5 @@
     "target": "歌单文件（.nbmusic）",
     "playlistTitle": "歌单标题"
   }}
+
+

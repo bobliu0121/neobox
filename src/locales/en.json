@@ -47,6 +47,7 @@
     "mkaMuxer": "MKA Muxer",
     "nbmusicEditor": "NBMusic Editor",
     "nbmusicCombine": "NBMusic Playlist",
+    "nbmusicSplit": "NBMusic Split",
     "bilibiliDownload": "Bilibili Download",
     "corruptFile": "File Corruption",
     "recording": "Recording",
@@ -890,6 +891,7 @@
     "mkaMuxerDesc": "Combine audio, subtitles and cover art into an MKA file",
     "nbmusicEditorDesc": "Dedicated .nbmusic muxer/editor: channels, subtitles, cover, fonts and climax markers",
     "nbmusicCombineDesc": "Combine several .nbmusic files into one playlist: create it first, then append in batches, and remove entries anytime",
+    "nbmusicSplitDesc": "Split .nbmusic: a playlist into child .nbmusic files, a project into audio, subtitles and cover",
     "bilibiliDownloadDesc": "Download Bilibili video or audio (no login, up to 480P)",
     "corruptFileDesc": "Apply controllable random corruption to files, for testing recovery tools",
     "virtualCameraDesc": "No driver needed — a synthetic animated test pattern stands in for a real camera, for recording tests and stutter diagnosis"
@@ -2969,6 +2971,9 @@
     "resolutionNote": "720p matches the usual default capture mode of real cameras; 2592x1944 simulates a 5MP camera.",
     "resolutionTip": "To reproduce stutter caused by high-resolution capture, switch to 2592x1944 and record. If the virtual camera stutters too, the bottleneck is the compositing or encoding pipeline rather than the camera itself."
   },
+  "nbmusicSplit": {
+    "title": "NBMusic Split"
+  },
   "nbmusicCombine": {
     "title": "NBMusic Playlist",
     "open": "Open playlist",
@@ -2977,3 +2982,4 @@
     "target": "Playlist file (.nbmusic)",
     "playlistTitle": "Playlist title"
   }}
+

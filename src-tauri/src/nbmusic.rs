@@ -4605,6 +4605,187 @@ pub async fn probe_nbmusic(path: String) -> Result<NbmusicProbe, String> {
         .map_err(|error| format!("NBMusic 探测任务异常: {error}"))?
 }
 
+// ─────────────────────────── 内置工具：拆解 .nbmusic ───────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NbmusicExtractOutcome {
+    /// "playlist"（拆成子歌单）或 "project"（拆出音频/字幕/封面等）
+    pub kind: String,
+    pub title: String,
+    pub output_dir: String,
+    pub files: Vec<String>,
+}
+
+/// 拆出来的文件名：去掉 Windows 非法字符、限长，保留可读性。
+fn sanitize_extract_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            ch if (ch as u32) < 0x20 => '_',
+            ch => ch,
+        })
+        .collect();
+    out = out.trim().trim_end_matches('.').to_string();
+    if out.chars().count() > 80 {
+        out = out.chars().take(80).collect();
+    }
+    if out.is_empty() {
+        out = "未命名".to_string();
+    }
+    out
+}
+
+/// 把歌单容器拆成一个个独立的子 `.nbmusic`（内容按原样复制，不重新封装）。
+pub fn split_nbmusic_playlist_impl(
+    path: &str,
+    output_dir: &str,
+) -> Result<NbmusicExtractOutcome, String> {
+    let info = read_nbmusic_playlist(path)?
+        .ok_or_else(|| "这个文件不是歌单容器，无法拆成子歌单".to_string())?;
+    let dir = PathBuf::from(output_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    let mut files = Vec::new();
+    for entry in &info.entries {
+        let base = match entry.artist.trim() {
+            "" => format!("{:02} - {}", entry.index + 1, entry.title),
+            artist => format!("{:02} - {} - {artist}", entry.index + 1, entry.title),
+        };
+        let target = dir.join(format!("{}.nbmusic", sanitize_extract_name(&base)));
+        std::fs::copy(&entry.path, &target).map_err(|e| format!("写出子歌单失败: {e}"))?;
+        files.push(target.to_string_lossy().to_string());
+    }
+    Ok(NbmusicExtractOutcome {
+        kind: "playlist".to_string(),
+        title: info.title,
+        output_dir: dir.to_string_lossy().to_string(),
+        files,
+    })
+}
+
+/// 把单个 `.nbmusic` 拆成可外部使用的音频 / 字幕 / 封面 / 元信息。
+/// 音频按原编码直出（AAC/MP3/FLAC/WAV），字幕转 LRC，封面按原图写出。
+pub fn extract_nbmusic_parts_impl(
+    path: &str,
+    output_dir: &str,
+) -> Result<NbmusicExtractOutcome, String> {
+    let demux = demux_nbmusic(path)?;
+    if demux.playlist.is_some() {
+        return Err("这是歌单容器：请先拆成子歌单，或对子文件逐首导出".to_string());
+    }
+    let dir = PathBuf::from(output_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    let stem = sanitize_extract_name(
+        Path::new(path)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("nbmusic"),
+    );
+    let mut files: Vec<String> = Vec::new();
+
+    for (index, track) in demux.audio_tracks.iter().enumerate() {
+        let Some(ext) = project_audio_ext(&track.codec_id) else {
+            log::warn!("[NBMusic] 拆解跳过不支持的音轨编码 {}", track.codec_id);
+            continue;
+        };
+        let target = dir.join(format!("{stem} - audio-{}.{ext}", index + 1));
+        crate::matroska::write_playable_audio_parts(
+            &track.codec_id,
+            &track.codec_private,
+            track.sample_rate,
+            track.channels,
+            track.bit_depth,
+            &track.frames,
+            &target,
+        )?;
+        files.push(target.to_string_lossy().to_string());
+    }
+
+    for (index, subtitle) in demux.subtitle_tracks.iter().enumerate() {
+        let lrc = subtitle_lrc_from_cues(&subtitle.cues);
+        if lrc.trim().is_empty() {
+            continue;
+        }
+        let target = dir.join(format!("{stem} - subtitle-{}.lrc", index + 1));
+        if std::fs::write(&target, lrc).is_ok() {
+            files.push(target.to_string_lossy().to_string());
+        }
+    }
+
+    if let Some((mime, data)) = demux.cover.as_ref() {
+        let ext = match mime.as_str() {
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "jpg",
+        };
+        let target = dir.join(format!("{stem} - cover.{ext}"));
+        if std::fs::write(&target, data).is_ok() {
+            files.push(target.to_string_lossy().to_string());
+        }
+    }
+
+    let meta = serde_json::json!({
+        "title": demux.title,
+        "artist": demux.artist,
+        "album": demux.album,
+        "durationMs": demux.duration_ms,
+        "spec": demux.spec,
+        "audioTracks": demux.audio_tracks.len(),
+        "subtitleTracks": demux.subtitle_tracks.len(),
+        "hasCover": demux.cover.is_some(),
+        "link": demux.link.as_ref().map(|link| serde_json::json!({
+            "provider": link.provider,
+            "songId": link.song_id,
+            "durationMs": link.duration_ms,
+            "coverUrl": link.cover_url,
+        })),
+    });
+    let meta_path = dir.join(format!("{stem} - meta.json"));
+    if std::fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    )
+    .is_ok()
+    {
+        files.push(meta_path.to_string_lossy().to_string());
+    }
+
+    if files.is_empty() {
+        return Err("这个 .nbmusic 里没有可拆出的音频、字幕或封面".to_string());
+    }
+
+    Ok(NbmusicExtractOutcome {
+        kind: "project".to_string(),
+        title: demux.title,
+        output_dir: dir.to_string_lossy().to_string(),
+        files,
+    })
+}
+
+/// 内置工具：歌单容器 → 子 `.nbmusic`。
+#[tauri::command]
+pub async fn split_nbmusic_playlist(
+    path: String,
+    output_dir: String,
+) -> Result<NbmusicExtractOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || split_nbmusic_playlist_impl(&path, &output_dir))
+        .await
+        .map_err(|error| format!("拆解歌单任务异常: {error}"))?
+}
+
+/// 内置工具：单个 `.nbmusic` → 音频 / 字幕 / 封面 / 元信息。
+#[tauri::command]
+pub async fn extract_nbmusic_parts(
+    path: String,
+    output_dir: String,
+) -> Result<NbmusicExtractOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || extract_nbmusic_parts_impl(&path, &output_dir))
+        .await
+        .map_err(|error| format!("拆解 NBMusic 任务异常: {error}"))?
+}
+
 #[tauri::command]
 pub async fn load_nbmusic_project(path: String) -> Result<NbmusicProject, String> {
     tauri::async_runtime::spawn_blocking(move || load_nbmusic_project_file(&path))

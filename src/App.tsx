@@ -55,6 +55,7 @@ import {
   MkaMuxerPage,
   NbmusicEditorPage,
   NbmusicCombinePage,
+  NbmusicSplitPage,
   CorruptFilePage,
   BilibiliDownloadPage,
   MusicPage,
@@ -624,6 +625,12 @@ function App({ musicOnly = false }: { musicOnly?: boolean }) {
                     path="/nbmusic-combine"
                     element={
                       <NbmusicCombinePage />
+                    }
+                  />
+                  <Route
+                    path="/nbmusic-split"
+                    element={
+                      <NbmusicSplitPage />
                     }
                   />
                   <Route

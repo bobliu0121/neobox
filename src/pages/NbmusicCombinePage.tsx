@@ -249,22 +249,55 @@ export default function NbmusicCombinePage() {
   }, []);
 
   const handleWrite = useCallback(async () => {
-    if (!playlistPath) {
-      toast({ title: "请先选择或新建歌单文件", status: "warning", duration: 2500 });
-      return;
-    }
     if (!pending.length && !removeIndexes.length) {
       toast({ title: "没有需要写入的内容", description: "先添加几个 .nbmusic，或勾选要移除的条目", status: "warning", duration: 3000 });
       return;
     }
+    if (!playlistPath && removeIndexes.length > 0) {
+      toast({ title: "移除条目需要先打开已有歌单", status: "warning", duration: 3000 });
+      return;
+    }
+
+    // 允许「先导入子 nbmusic，保存时再选落点」：没选歌单文件就先问保存位置，
+    // 文件还不存在就当作新建歌单一次性组装。
+    let targetPath = playlistPath;
+    if (!targetPath) {
+      try {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const picked = await save({
+          title: "保存 .nbmusic 歌单",
+          defaultPath: `${(title.trim() || "未命名歌单").replace(/[\\/:*?"<>|]/g, "_")}.nbmusic`,
+          filters: [{ name: "NBMusic", extensions: ["nbmusic"] }],
+        });
+        if (typeof picked !== "string") return;
+        targetPath = picked;
+        setPlaylistPath(picked);
+      } catch (e) {
+        toast({ title: "无法打开保存对话框", description: String(e), status: "error", duration: 4000 });
+        return;
+      }
+    }
+
+    const isExisting = !!summary && summary.path.toLowerCase() === targetPath.toLowerCase();
+    if (!isExisting && removeIndexes.length > 0) {
+      toast({ title: "新歌单没有可移除的条目", status: "warning", duration: 3000 });
+      return;
+    }
+
     setSaving(true);
     try {
-      const result = await invoke<CombineResult>("append_nbmusic_playlist", {
-        playlistPath,
-        paths: pending.map((item) => item.path),
-        title: title.trim() || null,
-        removeIndexes,
-      });
+      const result = isExisting
+        ? await invoke<CombineResult>("append_nbmusic_playlist", {
+            playlistPath: targetPath,
+            paths: pending.map((item) => item.path),
+            title: title.trim() || null,
+            removeIndexes,
+          })
+        : await invoke<CombineResult>("assemble_nbmusic_playlist", {
+            paths: pending.map((item) => item.path),
+            output: targetPath,
+            title: title.trim() || null,
+          });
       toast({
         title: "歌单已保存",
         description: `共 ${result.songCount} 首 · ${formatSize(result.size)} · ${result.outputPath}`,
@@ -279,7 +312,7 @@ export default function NbmusicCombinePage() {
     } finally {
       setSaving(false);
     }
-  }, [loadSummary, pending, playlistPath, removeIndexes, title, toast]);
+  }, [loadSummary, pending, playlistPath, removeIndexes, summary, title, toast]);
 
   // 打开页面时若带了 ?path=，直接载入
   useEffect(() => {
@@ -358,7 +391,7 @@ export default function NbmusicCombinePage() {
             value={playlistPath}
             onChange={(e) => setPlaylistPath(e.target.value)}
             onBlur={() => void loadSummary(playlistPath)}
-            placeholder="歌单文件路径（.nbmusic）"
+            placeholder="歌单文件路径（.nbmusic，可留空：先加歌，保存时再选）"
             bg={fieldBg}
           />
           <FormControl>
@@ -371,7 +404,8 @@ export default function NbmusicCombinePage() {
               bg={fieldBg}
             />
             <FormHelperText fontSize="2xs">
-              可以分多次添加：先保存一个只有几首的歌单，之后再回来继续追加，不需要一次选完。
+              可以先点「添加 .nbmusic」把子文件都导入进来，最后再点「写入歌单」选择保存位置；
+              也可以分多次追加到已有歌单里。
             </FormHelperText>
           </FormControl>
         </VStack>
