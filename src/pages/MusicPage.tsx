@@ -6226,6 +6226,28 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
               </Text>
             </VStack>
             <Box flex={1} />
+            <Tooltip label="把整张歌单保存为 .nbmusic 歌单文件">
+              <Button
+                size="xs"
+                leftIcon={<FileMusic size={12} />}
+                variant="outline"
+                borderColor={activeColor}
+                color={activeColor}
+                isDisabled={searchExpandedTracks.length === 0}
+                _hover={{ bg: hoverBg }}
+                _active={{ transform: "scale(0.97)" }}
+                onClick={() =>
+                  useMusicStore
+                    .getState()
+                    .requestSavePlaylistNbmusic(
+                      searchExpandedTracks,
+                      searchExpandedPlaylist?.name || "歌单"
+                    )
+                }
+              >
+                保存为 .nbmusic
+              </Button>
+            </Tooltip>
             <Button
               size="xs"
               leftIcon={<PlayBtn size={12} />}
