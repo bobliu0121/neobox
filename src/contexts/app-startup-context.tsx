@@ -158,17 +158,17 @@ const AppStartupContext = createContext<AppStartupContextType>({
   saveMusicPlayPauseHotkey: async () => null,
   lyricsBtnHotkey: "",
   saveLyricsBtnHotkey: async () => null,
-  hotkeysEnabled: true,
+  hotkeysEnabled: false,
   saveHotkeysEnabled: async () => {},
-  overlayHotkeyEnabled: true,
+  overlayHotkeyEnabled: false,
   saveOverlayHotkeyEnabled: async () => {},
   autoclickerHotkeyEnabled: false,
   saveAutoclickerHotkeyEnabled: async () => {},
-  musicPrevHotkeyEnabled: true,
+  musicPrevHotkeyEnabled: false,
   saveMusicPrevHotkeyEnabled: async () => {},
-  musicNextHotkeyEnabled: true,
+  musicNextHotkeyEnabled: false,
   saveMusicNextHotkeyEnabled: async () => {},
-  musicPlayPauseHotkeyEnabled: true,
+  musicPlayPauseHotkeyEnabled: false,
   saveMusicPlayPauseHotkeyEnabled: async () => {},
 });
 
@@ -194,12 +194,12 @@ export function AppStartupProvider({
   const [musicNextHotkey, setMusicNextHotkey] = useState(DEFAULT_MUSIC_NEXT_HOTKEY);
   const [musicPlayPauseHotkey, setMusicPlayPauseHotkey] = useState(DEFAULT_MUSIC_PLAYPAUSE_HOTKEY);
   const [lyricsBtnHotkey, setLyricsBtnHotkey] = useState("");
-  const [hotkeysEnabled, setHotkeysEnabled] = useState(true);
-  const [overlayHotkeyEnabled, setOverlayHotkeyEnabled] = useState(true);
+  const [hotkeysEnabled, setHotkeysEnabled] = useState(false);
+  const [overlayHotkeyEnabled, setOverlayHotkeyEnabled] = useState(false);
   const [autoclickerHotkeyEnabled, setAutoclickerHotkeyEnabled] = useState(false);
-  const [musicPrevHotkeyEnabled, setMusicPrevHotkeyEnabled] = useState(true);
-  const [musicNextHotkeyEnabled, setMusicNextHotkeyEnabled] = useState(true);
-  const [musicPlayPauseHotkeyEnabled, setMusicPlayPauseHotkeyEnabled] = useState(true);
+  const [musicPrevHotkeyEnabled, setMusicPrevHotkeyEnabled] = useState(false);
+  const [musicNextHotkeyEnabled, setMusicNextHotkeyEnabled] = useState(false);
+  const [musicPlayPauseHotkeyEnabled, setMusicPlayPauseHotkeyEnabled] = useState(false);
   const hasStarted = useRef(false);
   // 最新的 overlay 设置（供事件监听器读取，避免闭包过期）
   const overlaySettingsRef = useRef<OverlaySettings | null>(null);

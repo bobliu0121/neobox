@@ -68,6 +68,31 @@ $env:CARGO_HOME = "C:\cargo-home"
 $env:CARGO_TARGET_DIR = "C:\nexbox-target"
 ```
 
+另外 `dlltool` 也有同样的问题：编译 `windows-sys` / `parking_lot_core` 时会尝试在
+**target 目录**下生成 `.lib`，若 target 位于中文路径会直接失败：
+
+```text
+dlltool.exe: Can't create .lib file: C:\Users\<中文>\...\kernel32.dll_imports.lib: No such file or directory
+error: could not compile `windows-sys`
+```
+
+因此 `CARGO_TARGET_DIR` 必须落在 ASCII 路径上。仓库提供了封装脚本，一次性处理路径检查、
+`dist` 占位与 monitor 预构建：
+
+```bash
+bash scripts/build-in-rust.sh check   # 类型检查（日常用，最快）
+bash scripts/build-in-rust.sh test    # Rust 单元测试
+bash scripts/build-in-rust.sh build   # 完整构建
+```
+
+脚本默认使用 `C:\rust\target` 作为 target、复用 `~/.cargo` 作为依赖缓存；源码仍可留在
+原位置，只需把 `CARGO_TARGET_DIR` 指向 ASCII 目录即可绕开 `windres` / `dlltool` / `ar`
+三个工具的老问题。
+
+> 注意：`npm run build` 若因 esbuild 在受限环境下无法删除临时文件而失败，
+> 该脚本会自动写入一个最小的 `dist/index.html` 占位——它只用于让 Tauri 的
+> `generate_context!` 通过编译校验，**不是可运行的前端产物**，发布前仍需真实构建。
+
 或在 Windows 上使用 MSVC 工具链（`rustup default stable-x86_64-pc-windows-msvc`）。
 
 ### GNU 构建的运行时 DLL

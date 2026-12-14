@@ -33,6 +33,7 @@ import { useDynamicIsland } from "@/components/ui/dynamic-island";
 import {
   LuMonitor,
   LuInfo,
+  LuShieldCheck,
   LuSettings,
   LuChevronDown,
   LuCheck,
@@ -84,7 +85,7 @@ import { useAppStartup } from "@/contexts/app-startup-context";
 import {
   DndContext,
   closestCenter,
-  PointerSensor,
+  PointerSensor, TouchSensor,
   KeyboardSensor,
   useSensor,
   useSensors,
@@ -227,6 +228,7 @@ function GeneralSettings() {
   const [navOrder, setNavOrder] = useState<string[]>(defaultNavOrder);
   const navSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } /* 触屏：长按 220ms 后拖动，避免与滚动冲突 */ }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const dragHandleColor = useColorModeValue("gray.400", "gray.500");
@@ -2654,6 +2656,34 @@ function AboutSettings() {
   // 卡片图标底色（浅色/深色适配）
   const iconBg = useColorModeValue("#f1f2f4", "#262626");
 
+  // ── 管理员权限状态 ──
+  // NeoBox 默认以普通权限运行：管理员进程受 UIPI 限制，会导致输入法
+  // 无法在窗口内切换中英文。需要 MFT 整盘搜索 / SMART / 驱动服务时，
+  // 由用户在这里主动提权重启。
+  const [isElevated, setIsElevated] = useState(false);
+  const [elevationBusy, setElevationBusy] = useState(false);
+  useEffect(() => {
+    invoke<boolean>("is_running_elevated")
+      .then((v) => setIsElevated(!!v))
+      .catch(() => setIsElevated(false));
+  }, []);
+
+  const handleRestartAsAdmin = useCallback(async () => {
+    setElevationBusy(true);
+    try {
+      await invoke("restart_as_admin");
+      // 后端会在提权实例启动后退出当前进程，这里不需要额外处理
+    } catch (e) {
+      setElevationBusy(false);
+      toast({
+        title: String(e),
+        status: "error",
+        duration: 4000,
+        isClosable: true,
+      });
+    }
+  }, [toast]);
+
   // 作者与仓库信息（Bobliu 维护分支）
   const AUTHOR_NAME = "Bobliu";
   const AUTHOR_GITHUB = "https://github.com/bobliu0121";
@@ -3068,6 +3098,50 @@ function AboutSettings() {
             <Box color={cmv9b3ca8} _groupHover={{ color: getActiveColor() }}>
               <Text fontSize="xl" lineHeight="1">›</Text>
             </Box>
+          </HStack>
+        </LiquidGlassCard>
+
+        {/* ── 管理员权限 ──
+            默认以普通权限运行：管理员进程受 UIPI 限制，会让输入法无法在本窗口
+            内切换中英文。需要 MFT 整盘搜索 / SMART / 驱动服务时才主动提权。 */}
+        <LiquidGlassCard p={4}>
+          <HStack spacing={4}>
+            <Box
+              w="42px"
+              h="42px"
+              borderRadius="lg"
+              bg={iconBg}
+              display="flex"
+              alignItems="center"
+              justifyContent="center"
+              flexShrink={0}
+            >
+              <LuShieldCheck size={20} color={cmv048128} />
+            </Box>
+            <VStack spacing={1} align="start" flex={1}>
+              <Text fontSize="md" fontWeight="bold" color={labelColor} noOfLines={1}>
+                {t("settings.aboutSettings.adminTitle")}
+              </Text>
+              <Text fontSize="sm" color={subLabelColor}>
+                {isElevated
+                  ? t("settings.aboutSettings.adminRunningAsAdmin")
+                  : t("settings.aboutSettings.adminRunningNormal")}
+              </Text>
+            </VStack>
+            {!isElevated && (
+              <Button
+                size="sm"
+                variant="outline"
+                borderColor={arrowColor}
+                color={labelColor}
+                isLoading={elevationBusy}
+                loadingText={t("settings.aboutSettings.adminRestarting")}
+                onClick={() => void handleRestartAsAdmin()}
+                flexShrink={0}
+              >
+                {t("settings.aboutSettings.adminRestart")}
+              </Button>
+            )}
           </HStack>
         </LiquidGlassCard>
       </HStack>

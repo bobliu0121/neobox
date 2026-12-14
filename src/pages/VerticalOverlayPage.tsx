@@ -12,6 +12,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -275,6 +276,12 @@ export default function VerticalOverlayPage() {
   const win = getCurrentWindow();
   // 记录拖动过程中的最新窗口位置，避免 startDragging 返回后读取到旧坐标
   const movedPosRef = useRef<{ x: number; y: number } | null>(null);
+  // 触摸拖窗：原生拖动循环只认鼠标消息，触摸改用 pointer 跟踪 + setPosition
+  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow({
+    onDragEnd: (pos) => {
+      void persistPosition(pos.x, pos.y);
+    },
+  });
   const lastSaveRef = useRef(0);
   // 移动停止后的兜底保存定时器（拖动结束 → 立即关闭时防止最后一次位置丢失）
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -425,9 +432,15 @@ export default function VerticalOverlayPage() {
         WebkitUserSelect: "none",
         border: "none",
         overflow: "hidden",
+        // 禁用浏览器默认触摸手势，否则手指拖动被当成滚动、面板不动
+        touchAction: touchDragStyle.touchAction,
       }}
+      onPointerDown={(e) => void handleTouchDragStart(e)}
       onMouseDown={(e) => {
         e.preventDefault();
+        // 触摸按下时由 onPointerDown 接管，这里只处理鼠标，
+        // 否则手指按下也会调用原生拖动循环（对触摸无效，还会吞掉 pointer 事件）
+        if (e.button !== 0) return;
         // 发起 OS 级拖动（不依赖其返回时机，避免读到拖动前位置）
         win.startDragging().catch(() => {});
         // 拖动结束后（mouseup）保存最终位置

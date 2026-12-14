@@ -82,8 +82,21 @@ mod imp {
         let _ = APP.set(app.clone());
 
         if enabled {
-            // 子类化主窗口：兜底拦截冒泡上来的 WM_APPCOMMAND 媒体命令
-            install_main_subclass(&app);
+            // 子类化主窗口：兜底拦截冒泡上来的 WM_APPCOMMAND 媒体命令。
+            //
+            // ⚠ 现已默认关闭，原因见下（保留实现以便需要时打开）：
+            // 本模块头部的设计说明明确指出，主窗口是 WebView2，聚焦时会自行消费
+            // WM_APPCOMMAND，因此子类化这条链路**在前台本来就不可靠**，媒体键
+            // 实际是靠 RegisterHotKey 全局热键保证送达的。也就是说子类化只是
+            // 一个几乎不会命中的兜底，却要付出替换主窗口 WndProc 的代价。
+            //
+            // 替换 WndProc 的副作用：`SetWindowLongPtrW(GWLP_WNDPROC)` 是把窗口过程
+            // **整体换掉**（不是 SetWindowSubclass 那样挂在链上）。虽然 wnd_proc 里
+            // 用 CallWindowProcW 把其余消息原样转回，但 WebView2 的 IME 上下文
+            // （WM_IME_SETCONTEXT / WM_IME_STARTCOMPOSITION 等）对窗口过程链有额外
+            // 假设，实测会导致全局输入法切换（Shift 切中英文）失效。
+            // 由于这段子类化对功能没有实际贡献，直接不安装是最小且安全的修法。
+            // install_main_subclass(&app);
         } else {
             restore_main_subclass();
         }

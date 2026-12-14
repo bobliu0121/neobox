@@ -523,7 +523,11 @@
     },
     "releaseHistory": "发布历史",
     "releaseNoNotes": "该版本没有填写发布说明。",
-    "viewOnGitHub": "在 GitHub 查看"
+    "viewOnGitHub": "在 GitHub 查看",
+    "adminRestartCard": {
+      "title": "管理员重启",
+      "subtitle": "以管理员权限重启（整盘搜索、磁盘健康等功能需要）"
+    }
   },
   "hardware": {
     "title": "硬件信息",
@@ -1303,7 +1307,12 @@
         "download": "下载",
         "restartInstall": "重启安装",
         "skip": "暂不"
-      }
+      },
+      "adminTitle": "管理员权限",
+      "adminRunningNormal": "当前以普通权限运行（输入法可正常切换中英文）",
+      "adminRunningAsAdmin": "当前以管理员权限运行",
+      "adminRestart": "以管理员身份重启",
+      "adminRestarting": "正在重启…"
     }
   },
   "resolutionConverter": {
@@ -2791,6 +2800,5 @@
     "write": "写入歌单",
     "target": "歌单文件（.nbmusic）",
     "playlistTitle": "歌单标题"
-  }}
-
-
+  }
+}

@@ -17,6 +17,7 @@ import { useDesktopLyricsSync } from "@/hooks/useDesktopLyricsSync";
 import type { ControlAction } from "@/hooks/useDesktopLyricsSync";
 import { LyricsCanvas } from "@/components/desktop-lyrics/LyricsCanvas";
 import { LyricsControlBar } from "@/components/desktop-lyrics/LyricsControlBar";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 import {
   startDragging,
   setIgnoreCursorEvents,
@@ -244,6 +245,12 @@ export default function DesktopLyricsPage() {
   );
 
   // 窗口样式
+  // 触摸拖窗：Windows 原生拖动循环只认鼠标消息，手指拖不动窗口。
+  // 未锁定时由前端跟踪 pointer 位移直接移动窗口。
+  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow({
+    enabled: () => !isLockedRef.current,
+  });
+
   const containerStyle: React.CSSProperties = {
     width: "100%",
     height: "100%",
@@ -252,6 +259,8 @@ export default function DesktopLyricsPage() {
     alignItems: "center",
     justifyContent: "center",
     cursor: isLocked ? "default" : isHovered ? "move" : "default",
+    // 未锁定时禁用浏览器默认触摸手势，否则手指拖动会被当成滚动、窗口不动
+    touchAction: isLocked ? "auto" : touchDragStyle.touchAction,
     transition: "background 0.2s ease, border-radius 0.2s ease",
     // 未锁定 + 悬浮时显示背景轮廓
     ...(isHovered && !isLocked
@@ -271,6 +280,7 @@ export default function DesktopLyricsPage() {
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
+        onPointerDown={(e) => void handleTouchDragStart(e)}
       >
         <span
           style={{
@@ -309,6 +319,7 @@ export default function DesktopLyricsPage() {
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onMouseDown={handleMouseDown}
+      onPointerDown={(e) => void handleTouchDragStart(e)}
     >
       <div
         style={{

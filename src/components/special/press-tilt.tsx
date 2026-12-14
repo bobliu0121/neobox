@@ -69,7 +69,11 @@ export function PressTilt({
       ref={containerRef}
       position="relative"
       userSelect="none"
-      touchAction="none"
+      // 只禁用横向手势，纵向保留给页面滚动。
+      // 原先写的是 touchAction="none"，导致每张卡片都成为「禁止滚动」的死区——
+      // 工具页/优化页几乎被卡片铺满，触屏上整页滑不动。按压倾斜只需要接管
+      // 指针起点，不需要禁掉纵向滚动。
+      touchAction="pan-y"
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={release}

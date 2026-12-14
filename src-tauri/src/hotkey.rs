@@ -15,7 +15,10 @@ pub fn is_hotkeys_enabled() -> bool {
 
 // ==================== 每个热键的独立开关 ====================
 // 单热键实际生效 = 总开关 && 该热键独立开关。
-// 默认开启；连点器热键默认为关闭（需用户手动开启）。
+//
+// 全部默认关闭：全局热键会被 OS 拦截，注册后 Windows 不再把该组合键交给输入法。
+// 旧的默认值里 `Shift+F10`（悬浮框）会直接吃掉 Shift，使整个应用无法切换中英文。
+// 需要热键的用户在设置页主动开启，功能本身不变。
 
 macro_rules! define_hotkey_enabled {
     ($static_name:ident, $get_name:ident, $set_name:ident, $default:expr) => {
@@ -29,12 +32,12 @@ macro_rules! define_hotkey_enabled {
     };
 }
 
-define_hotkey_enabled!(OVERLAY_ENABLED, is_overlay_enabled, set_overlay_enabled, true);
+define_hotkey_enabled!(OVERLAY_ENABLED, is_overlay_enabled, set_overlay_enabled, false);
 define_hotkey_enabled!(AUTOCLICKER_ENABLED, is_autoclicker_enabled, set_autoclicker_enabled, false);
-define_hotkey_enabled!(MUSIC_PREV_ENABLED, is_music_prev_enabled, set_music_prev_enabled, true);
-define_hotkey_enabled!(MUSIC_NEXT_ENABLED, is_music_next_enabled, set_music_next_enabled, true);
-define_hotkey_enabled!(MUSIC_PLAYPAUSE_ENABLED, is_music_playpause_enabled, set_music_playpause_enabled, true);
-define_hotkey_enabled!(LYRIC_BTN_ENABLED, is_lyric_btn_enabled, set_lyric_btn_enabled, true);
+define_hotkey_enabled!(MUSIC_PREV_ENABLED, is_music_prev_enabled, set_music_prev_enabled, false);
+define_hotkey_enabled!(MUSIC_NEXT_ENABLED, is_music_next_enabled, set_music_next_enabled, false);
+define_hotkey_enabled!(MUSIC_PLAYPAUSE_ENABLED, is_music_playpause_enabled, set_music_playpause_enabled, false);
+define_hotkey_enabled!(LYRIC_BTN_ENABLED, is_lyric_btn_enabled, set_lyric_btn_enabled, false);
 
 /// 应用单个热键的注册/注销（以总开关与独立开关共同决定生效与否）。
 /// - shortcut 为空直接返回。
@@ -983,11 +986,16 @@ pub fn load_saved_hotkey(app: &tauri::AppHandle, key: &str, default: &str) -> St
     }
 }
 
-/// 读取热键总开关，未保存时默认开启
+/// 读取热键总开关，未保存时默认**关闭**。
+///
+/// 为什么默认关闭：全局热键由 OS 层拦截，一旦注册，Windows 就不再把这个组合键
+/// 交给输入法处理。默认开启的 `Shift+F10`（悬浮框）会让整个应用无法用 Shift
+/// 切换中英文——这是高危的默认值。用户需要热键时到设置里主动开启即可，
+/// 开启后仍是全局生效。默认安全优于默认方便。
 pub fn load_saved_hotkeys_enabled(app: &tauri::AppHandle) -> bool {
     match read_settings_value(app, "hotkeys-enabled") {
         Some(serde_json::Value::Bool(b)) => b,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -997,6 +1005,41 @@ pub fn load_saved_hotkey_enabled(app: &tauri::AppHandle, key: &str, default: boo
         Some(serde_json::Value::Bool(b)) => b,
         _ => default,
     }
+}
+
+/// 一次性迁移：把历史配置里已开启的热键全部关闭。
+///
+/// 背景：旧版本的默认值是「热键默认开启」，其中悬浮框热键是 `Shift+F10`。
+/// Windows 的全局热键由 OS 拦截，注册后就不再把这个组合键交给输入法，
+/// 结果整个应用无法用 Shift 切换中英文。只改默认值救不了已经存过 `true` 的老用户，
+/// 所以这里做一次强制关闭。
+///
+/// 用独立的标记键 `hotkeys-disabled-migration-v1` 保证**只执行一次**：
+/// 迁移后用户再主动开启热键，重启不会被再次关掉。
+pub fn migrate_disable_all_hotkeys(app: &tauri::AppHandle) {
+    const MARKER: &str = "hotkeys-disabled-migration-v1";
+    if read_settings_value(app, MARKER).and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+
+    let keys = [
+        "hotkeys-enabled",
+        "overlay-hotkey-enabled",
+        "autoclicker-hotkey-enabled",
+        "music-prev-hotkey-enabled",
+        "music-next-hotkey-enabled",
+        "music-playpause-hotkey-enabled",
+        "lyrics-btn-hotkey-enabled",
+    ];
+    // 仅在「确实存过 true」时才写，避免给全新用户凭空写出一堆 false 键。
+    for key in keys {
+        if read_settings_value(app, key).and_then(|v| v.as_bool()) == Some(true) {
+            save_settings_value(app, key, serde_json::json!(false));
+            log::info!("[Hotkey] 迁移：已关闭 {key}");
+        }
+    }
+    save_settings_value(app, MARKER, serde_json::json!(true));
+    log::info!("[Hotkey] 一次性迁移完成：历史热键已全部关闭（防输入法失效）");
 }
 
 

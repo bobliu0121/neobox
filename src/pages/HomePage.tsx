@@ -8,6 +8,7 @@ import { useState, useEffect, useRef } from "react";
 import HardwareModelCard from "@/components/HardwareModelCard";
 import RandomImageCard, { useRandomImageEnabled } from "@/components/RandomImageCard";
 import { FeedbackCard, useFeedbackEnabled } from "@/components/QqFeedbackCards";
+import { AdminRestartCard } from "@/components/AdminRestartCard";
 import { HomeAdCards } from "@/components/ads/home-ad-card";
 import { useAds } from "@/hooks/use-ads";
 import { store } from "@/lib/store";
@@ -154,17 +155,17 @@ export default function HomePage() {
             </HStack>
           ) : null}
         </Box>
-        {feedbackReady && feedbackEnabled || homeAds.length > 0 ? (
-          <Box pt={6}>
-            <VStack spacing={2} align="stretch">
-              {/* 反馈：80px 方形图标块 */}
-              <HStack spacing={2} justify="flex-end">
-                {feedbackReady && feedbackEnabled && <FeedbackCard />}
-              </HStack>
-              {homeAds.length > 0 && <HomeAdCards ads={homeAds} />}
-            </VStack>
-          </Box>
-        ) : null}
+        {/* 右侧图标区常驻：提权卡片自己判断是否渲染，
+            不能把它挂在 feedbackEnabled 条件下，否则关掉反馈卡片时提权入口也一起消失。 */}
+        <Box pt={6}>
+          <VStack spacing={2} align="stretch">
+            <HStack spacing={2} justify="flex-end">
+              {feedbackReady && feedbackEnabled && <FeedbackCard />}
+              <AdminRestartCard />
+            </HStack>
+            {homeAds.length > 0 && <HomeAdCards ads={homeAds} />}
+          </VStack>
+        </Box>
       </Flex>
 
       {homeCardsReady &&

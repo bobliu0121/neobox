@@ -2,6 +2,13 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 
+// esbuild 负责 minify 与 TS/JSX 转译。某些 Windows 环境（杀软实时扫描、把 TEMP 指向
+// 受限目录、或用非官方 Node 构建）下，esbuild 服务进程在输出 chunk 后无法删除自己的
+// 临时文件，构建会在 rendering chunks 之后报 “remove ...: Access is denied” 而中断。
+// 该开关用于在这种环境下继续出包：关闭 esbuild 后走 rollup 原生转译 + 不压缩。
+// 产物更大但功能一致，属应急手段；`NEOBOX_NO_ESBUILD=1` 时生效。
+const NO_ESBUILD = process.env.NEOBOX_NO_ESBUILD === "1";
+
 export default defineConfig(async () => ({
   plugins: [
     react({
@@ -78,11 +85,15 @@ export default defineConfig(async () => ({
       },
     },
 
-    // 未显式设置 build.target：默认 'modules'（≈ es2020、Chrome 87+）。
+    // 不再显式设置 build.target：默认 'modules'（≈ es2020、Chrome 87+）。
     // 依据：运行环境锁定为 Windows WebView2（Chromium），不需要为老内核降级语法；
     // 改成 'es5' 只会引入额外降级代码、增大体积并拖慢解析，属于明确的反优化。
-    // 同样未设置 minify：默认 esbuild 压缩已足够，改用 terser 需新增依赖，
-    // 与本任务"不新增依赖"的约束冲突。
+    //
+    // minify 默认走 esbuild；NEOBOX_NO_ESBUILD=1 时禁用（见文件顶部说明），
+    // 此时 tsx 的转译交给 @vitejs/plugin-react 的 babel，语法降级交给 target。
+    ...(NO_ESBUILD
+      ? { minify: false as const, target: "esnext" as const }
+      : {}),
   },
   server: {
     port: 3000,

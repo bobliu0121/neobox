@@ -3,14 +3,16 @@
 
 fn main() {
     // ═══════════════════════════════════════════════════════════════════
-    // 第零优先：权限保障。
-    // manifest 已从 requireAdministrator 改为 asInvoker（MSIX 包内禁止入口提权），
-    // 因此在运行时检测：未提权则通过 UAC（runas）重启自身。
-    // 对普通 exe：效果与原来双击弹 UAC 一致；
-    // 对 MSIX：解决"不支持该请求"启动失败，提权进程继承包身份。
+    // 启动时**不再自动提权**。
+    //
+    // 原因：管理员进程受 UIPI（用户界面特权隔离）约束，会阻断权限较低的
+    // 输入法进程向窗口发消息，导致整个窗口无法用 Shift 切换中英文
+    // （微软拼音与第三方输入法都受影响，状态条毫无反应）。
+    //
+    // 需要管理员能力的功能（MFT 整盘搜索、SMART 磁盘健康、驱动/服务操作等）
+    // 改为由用户从界面上的「以管理员身份重启」按钮主动提权，
+    // 实现见 `relaunch_as_admin`。
     // ═══════════════════════════════════════════════════════════════════
-    #[cfg(windows)]
-    ensure_elevation();
 
     // ═══════════════════════════════════════════════════════════════════
     // 第一优先：初始化日志（在任何 Tauri 代码之前）
@@ -72,110 +74,12 @@ fn is_music_file_launch() -> bool {
     })
 }
 
-/// 检测当前进程是否已提权；未提权则通过 ShellExecuteW("runas") 以管理员重启自身。
-/// UAC 被拒绝或启动失败时直接退出（NeoBox 的核心功能依赖管理员权限）。
-#[cfg(windows)]
-fn ensure_elevation() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    // 双击 `.nbmusic` / `.mka` 进入纯播放器模式，只用到播放器、音频代理、
-    // 媒体键等普通权限能力，不需要管理员；这里直接放行，避免每次听歌弹 UAC。
-    if is_music_file_launch() {
-        return;
-    }
-
-    unsafe {
-        let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            // 打不开 token（极罕见）：放行，让后续逻辑按原有方式运行/报错
-            return;
-        }
-        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
-        let mut ret_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        );
-        CloseHandle(token);
-        if ok == 0 || elevation.TokenIsElevated != 0 {
-            // 已提权（或检测失败）：正常继续
-            return;
-        }
-
-        // 未提权：以管理员身份重启自身
-        log::info!("[BOOT] 当前未提权，尝试通过 UAC 以管理员重启自身");
-        let exe: Vec<u16> = std::env::current_exe()
-            .unwrap_or_default()
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-
-        // 文件关联/拖拽启动时，路径在命令行参数里；UAC 重启必须原样带上，
-        // 否则提权后的实例会丢掉 `.nbmusic` 路径，只剩一个空主窗口。
-        let params_text = std::env::args_os()
-            .skip(1)
-            .map(|arg| {
-                let text = arg.to_string_lossy();
-                if text.is_empty() {
-                    "\"\"".to_string()
-                } else if text.chars().any(|ch| ch.is_whitespace() || ch == '"') {
-                    format!("\"{}\"", text.replace('"', "\\\""))
-                } else {
-                    text.into_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let params: Vec<u16> = if params_text.is_empty() {
-            Vec::new()
-        } else {
-            params_text.encode_utf16().chain(std::iter::once(0)).collect()
-        };
-        let params_ptr = if params.is_empty() {
-            std::ptr::null()
-        } else {
-            params.as_ptr()
-        };
-
-        let result = ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            exe.as_ptr(),
-            params_ptr,
-            std::ptr::null(),
-            SW_SHOWNORMAL as i32,
-        );
-        if result as usize > 32 {
-            // 提权实例已拉起，当前实例退出
-            std::process::exit(0);
-        } else {
-            // 用户拒绝 UAC 或启动失败：退出（无权限跑不下去）
-            log::warn!(
-                "[BOOT] UAC 提权未成功 (ShellExecuteW code={})，退出",
-                result as usize
-            );
-            std::process::exit(0);
-        }
-    }
-}
-
-/// 仅当 exe 位于 WindowsApps（MSIX 包内运行）时，把进程 AUMID 设为包 AUMID。
-/// 包 AUMID = PackageFamilyName!ApplicationId（如 MuLiuSaMa.NeoBox_rkw8a3fpq7zcw!NeoBox）。
-/// PackageFamilyName 从包安装目录名解析（格式固定：<FamilyName>_<Version>_<Arch>__<Hash>，
-/// MSIX Identity Name 不允许下划线，故取首尾段拼接即可；哈希固定 13 字符无下划线）。
-/// ApplicationId 必须与 MSIX 包清单中的 <Application Id> 完全一致。
+/// 当前进程是否以管理员权限运行。
+///
+/// 为什么需要区分：NeoBox 曾经默认自动提权，但管理员进程受 UIPI
+/// （用户界面特权隔离）约束，会阻断权限较低的输入法进程向窗口发消息，
+/// 表现为「整个窗口按 Shift 无法切换中英文、输入法状态条毫无反应」。
+/// 现在改为默认不提权，仅在用户主动点击「以管理员身份重启」时才提权。
 #[cfg(windows)]
 fn set_packaged_aumid() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;

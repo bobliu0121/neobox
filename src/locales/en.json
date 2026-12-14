@@ -721,7 +721,11 @@
     },
     "releaseHistory": "Release History",
     "releaseNoNotes": "No release notes for this version.",
-    "viewOnGitHub": "View on GitHub"
+    "viewOnGitHub": "View on GitHub",
+    "adminRestartCard": {
+      "title": "Restart as admin",
+      "subtitle": "Restart with administrator rights (needed for full-disk search, disk health)"
+    }
   },
   "hardware": {
     "title": "Hardware Info",
@@ -1477,7 +1481,12 @@
         "download": "Download",
         "restartInstall": "Restart to Install",
         "skip": "Later"
-      }
+      },
+      "adminTitle": "Administrator privileges",
+      "adminRunningNormal": "Running with standard privileges (IME works normally)",
+      "adminRunningAsAdmin": "Running as administrator",
+      "adminRestart": "Restart as administrator",
+      "adminRestarting": "Restarting…"
     }
   },
   "resolutionConverter": {
@@ -2981,5 +2990,5 @@
     "write": "Write playlist",
     "target": "Playlist file (.nbmusic)",
     "playlistTitle": "Playlist title"
-  }}
-
+  }
+}

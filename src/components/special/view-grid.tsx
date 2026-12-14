@@ -13,7 +13,7 @@ import { Grip } from "lucide-react";
 import {
   DndContext,
   closestCenter,
-  PointerSensor,
+  PointerSensor, TouchSensor,
   useSensor,
   useSensors,
   type DragEndEvent,
@@ -155,6 +155,7 @@ function SortableGridCard({ tool }: { tool: ViewItem }) {
         top="6px"
         left="6px"
         zIndex={20}
+        className="neobox-drag-handle"
         cursor={isDragging ? "grabbing" : "grab"}
         opacity={0}
         _groupHover={{ opacity: 1 }}
@@ -292,7 +293,8 @@ export function ViewGrid({ tools, onReorder }: ViewGridProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 8 },
-    })
+    }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } /* 触屏：长按 220ms 后拖动，避免与滚动冲突 */ }),
   );
 
   const [activeId, setActiveId] = useState<string | null>(null);

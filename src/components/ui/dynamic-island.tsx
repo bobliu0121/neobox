@@ -1030,13 +1030,24 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
   }, [isExternal, externalDurationMs, clearPendingSeek]);
   useEffect(() => {
     const move = (ev: MouseEvent) => { if (dragRef.current) applyDrag(ev); };
+    // 触摸拖动只产生 pointermove，不会有 mousemove 流；
+    // 两者都监听，鼠标与触摸各走各的，互不影响。
+    const pMove = (ev: PointerEvent) => {
+      if (ev.pointerType === "touch" && dragRef.current) applyDrag(ev as unknown as MouseEvent);
+    };
     const up = () => endDrag();
     window.addEventListener("mousemove", move);
+    window.addEventListener("pointermove", pMove, true);
     window.addEventListener("mouseup", up);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
     window.addEventListener("mouseleave", up);
     return () => {
       window.removeEventListener("mousemove", move);
+      window.removeEventListener("pointermove", pMove, true);
       window.removeEventListener("mouseup", up);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
       window.removeEventListener("mouseleave", up);
     };
   }, [applyDrag, endDrag]);
@@ -1200,8 +1211,15 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
               e.stopPropagation();
               startDrag(barRef.current as HTMLElement, e); // 用进度条本身的 rect，避免左右空白
             }}
+            // 触摸：同样从按下位置开始 seek，后续由 pointermove 驱动
+            onPointerDown={(e) => {
+              if (e.pointerType !== "touch") return;
+              e.preventDefault();
+              e.stopPropagation();
+              startDrag(barRef.current as HTMLElement, e as unknown as React.MouseEvent);
+            }}
             onClick={(e) => e.stopPropagation()} // 阻断冒泡，避免点击/拖动触发灵动岛收起
-            style={{ position: "relative", height: 14, display: "flex", alignItems: "center", cursor: "pointer", minWidth: 0, gap: 8, marginTop: 14 }}
+            style={{ position: "relative", height: 14, display: "flex", alignItems: "center", cursor: "pointer", minWidth: 0, gap: 8, marginTop: 14, touchAction: "none" }}
           >
             <div style={{ fontSize: 10, fontWeight: 600, color: descColor, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", minWidth: 26 }}>
               {formatMusicTime(displayTimeSec)}

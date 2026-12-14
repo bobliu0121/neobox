@@ -74,6 +74,57 @@ body {
   display: none;
 }
 
+/* ── 触屏设备适配 ──
+   触屏没有鼠标滚轮，滚动条是唯一可靠的「长列表快速定位」手段，
+   因此在这类设备上把滚动条显示出来并加宽到手指能拖的宽度。
+   用 pointer: coarse 判定（触摸为主），不影响鼠标用户。 */
+@media (pointer: coarse) {
+  * {
+    scrollbar-width: thin;
+  }
+  *::-webkit-scrollbar {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: rgba(128, 128, 128, 0.55);
+    border-radius: 6px;
+    /* 加内边距让视觉细一些，但命中区仍是 12px */
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+  *::-webkit-scrollbar-thumb:active {
+    background: rgba(128, 128, 128, 0.8);
+    background-clip: padding-box;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* 滚动容器统一禁止「橡皮筋」连带拉动整页：
+   触屏滚到边界时，不该把整个窗口内容一起拽动。 */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+/* 触屏上强制显示排序手柄。
+   手柄默认 opacity: 0 + _groupHover 才显示，而触屏没有 hover，
+   结果是「看不见也点不到」，卡片排序功能在平板上完全不可用。
+   这里在粗指针设备上常显，并放大到手指能点的尺寸。 */
+@media (pointer: coarse) {
+  .neobox-drag-handle {
+    opacity: 0.75 !important;
+    width: 32px !important;
+    height: 32px !important;
+  }
+  .neobox-drag-handle:active {
+    opacity: 1 !important;
+  }
+}
+
 /* 视口级禁止横向滚动（兜底）：
    果冻弹跳动画（scale 1.05）会把 fixed 导航栏等元素瞬时放大，
    transform 溢出计入 scrollable overflow，可能在 body/html 层产生横向滚动条。 */

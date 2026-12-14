@@ -661,7 +661,11 @@
     },
     "releaseHistory": "發佈歷史",
     "releaseNoNotes": "該版本沒有填寫發佈說明。",
-    "viewOnGitHub": "在 GitHub 檢視"
+    "viewOnGitHub": "在 GitHub 檢視",
+    "adminRestartCard": {
+      "title": "管理員重啟",
+      "subtitle": "以管理員權限重新啟動（整盤搜尋、磁碟健康等功能需要）"
+    }
   },
   "hardware": {
     "title": "硬體資訊",
@@ -1182,7 +1186,12 @@
         "restartInstall": "重新啟動安裝",
         "skip": "暫不"
       },
-      "feedbackTitle": "問題反饋"
+      "feedbackTitle": "問題反饋",
+      "adminTitle": "管理員權限",
+      "adminRunningNormal": "目前以一般權限執行（輸入法可正常切換中英文）",
+      "adminRunningAsAdmin": "目前以管理員權限執行",
+      "adminRestart": "以管理員身分重新啟動",
+      "adminRestarting": "正在重新啟動…"
     },
     "networkSettings": {
       "title": "網路延遲測試",
@@ -2921,5 +2930,5 @@
     "write": "寫入歌單",
     "target": "歌單檔案（.nbmusic）",
     "playlistTitle": "歌單標題"
-  }}
-
+  }
+}

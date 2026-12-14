@@ -8,6 +8,7 @@ import { useCallback, useState, useEffect, useRef } from "react";
 import { GlobalSearch } from "./global-search";
 import { CloseConfirmDialog } from "../CloseConfirmDialog";
 import { store } from "@/lib/store";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 
 export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   const iconColor = useColorModeValue("gray.600", "gray.400");
@@ -94,13 +95,80 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
     })();
   }, []);
 
+  /**
+   * 标题栏拖动。
+   *
+   * `startDragging()` 会让 Windows 进入**系统级模态拖动循环**：鼠标捕获从 WebView
+   * 转交 OS，直到松开左键才退出。原来的写法在 `mousedown` 里无条件调用它，带来两个问题：
+   *
+   * 1. **拖出窗口后松开**：鼠标移出窗口再松手时，WebView 可能收不到 `mouseup`，
+   *    而系统循环已经结束，前端却没有任何信号，表现为“窗口还黏在鼠标上”。
+   * 2. **快速点击误触发**：双击标题栏、或想点空白处却带了一两像素位移时，
+   *    也会进入模态拖动循环，与随后的点击事件互相干扰。
+   *
+   * 处理方式：按下后先不拖动，等指针**移动超过阈值**（4px）才启动系统拖动；
+   * 若 `mouseup` 先于阈值发生，就当作普通点击、完全不进入拖动循环。
+   * 这样既保留“按住就能拖”的手感，又不会为一次点击付出模态循环的代价。
+   */
+  const dragStateRef = useRef<{ x: number; y: number; started: boolean } | null>(null);
+
+  /** 结束本轮拖动跟踪，清理挂在 window 上的监听 */
+  const stopDragTracking = useCallback(() => {
+    dragStateRef.current = null;
+    window.removeEventListener("mousemove", handleDragMove, true);
+    window.removeEventListener("mouseup", handleDragUp, true);
+    // 函数声明提升让这两个引用始终指向同一份实现，无需 ref 间接层
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function handleDragMove(e: MouseEvent) {
+    const state = dragStateRef.current;
+    if (!state || state.started) return;
+    if (Math.abs(e.clientX - state.x) < 4 && Math.abs(e.clientY - state.y) < 4) return;
+    state.started = true;
+    // 不 await：await 期间鼠标可能已松开，导致拖动不触发
+    getCurrentWindow()
+      .startDragging()
+      .catch(() => {
+        /* 拖动失败（如窗口不可移动）不应影响后续交互 */
+      })
+      .finally(stopDragTracking);
+  }
+
+  function handleDragUp() {
+    // 松手时还没越过阈值 → 这是一次点击，不进入拖动循环
+    stopDragTracking();
+  }
+
+  // 触摸拖窗：Windows 原生拖动循环只认鼠标消息，手指拖不动窗口，
+  // 这里改由前端跟踪 pointer 位移并直接 setPosition（详见该 hook 的说明）。
+  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow();
+
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    // 只响应左键：右键/中键不应触发窗口拖动
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
       return;
     }
-    // 不 await：await 期间鼠标可能已松开，导致拖动不触发
-    getCurrentWindow().startDragging().catch(() => {});
+    // 已在拖动中（系统循环进行时）不要重复进入
+    if (dragStateRef.current?.started) return;
+
+    dragStateRef.current = { x: e.clientX, y: e.clientY, started: false };
+    // 捕获阶段监听：即使鼠标移出窗口，只要事件仍派发到文档也能收到
+    window.addEventListener("mousemove", handleDragMove, true);
+    window.addEventListener("mouseup", handleDragUp, true);
+    // handleDragMove / handleDragUp 是稳定的函数声明，无需列入依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopDragTracking]);
+
+  useEffect(() => {
+    // 组件卸载时务必解绑，避免残留监听器在窗口销毁后继续持有闭包
+    return () => {
+      window.removeEventListener("mousemove", handleDragMove, true);
+      window.removeEventListener("mouseup", handleDragUp, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleMinimize = async () => {
@@ -207,6 +275,28 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
         h="48px"
         zIndex={999}
         onMouseDown={handleMouseDown}
+        // 触摸按下时走自实现的拖窗（原生拖动循环对触摸无效）
+        onPointerDown={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
+            return;
+          }
+          void handleTouchDragStart(e);
+        }}
+        // touchAction: none 必须加，否则 WebView2 会把手指拖动当成滚动/缩放，
+        // pointermove 直接被浏览器消费，窗口依然不动。
+        style={{ touchAction: touchDragStyle.touchAction }}
+        // Windows 惯例：双击标题栏在「最大化 / 还原」之间切换。
+        // 只绑在空白区域（按钮与搜索区已 stopPropagation），不会与控件冲突。
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
+            return;
+          }
+          void handleMaximize();
+        }}
+        // 拖动标题栏时不要选中文字
+        userSelect="none"
       >
         <Flex justify="space-between" align="center" h="full" pl={4} pr={4}>
           <Flex
@@ -243,7 +333,7 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
               </Box>
             )}
           </Flex>
-          <HStack id="window-controls" spacing={1} h="40px" align="center">
+          <HStack id="window-controls" spacing={2} h="48px" align="center">
             <IconButton
               icon={<LuMinus size={18} />}
               aria-label="最小化"
@@ -252,9 +342,11 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
               bg={bgColor}
               backdropFilter="blur(10px)"
               color={iconColor}
-              h="36px"
-              minW="36px"
-              w="36px"
+              // 44px 是触屏推荐的最小点击区。原来 36px 且三个按钮紧挨着，
+              // 手指点击很容易把「最小化」点成「关闭」。
+              h="44px"
+              minW="44px"
+              w="44px"
               _hover={{
                 color: hoverColor,
                 bg: minimizeHoverBg,
@@ -269,9 +361,11 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
               bg={bgColor}
               backdropFilter="blur(10px)"
               color={iconColor}
-              h="36px"
-              minW="36px"
-              w="36px"
+              // 44px 是触屏推荐的最小点击区。原来 36px 且三个按钮紧挨着，
+              // 手指点击很容易把「最小化」点成「关闭」。
+              h="44px"
+              minW="44px"
+              w="44px"
               _hover={{
                 color: hoverColor,
                 bg: minimizeHoverBg,
@@ -286,9 +380,11 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
               bg={bgColor}
               backdropFilter="blur(10px)"
               color={iconColor}
-              h="36px"
-              minW="36px"
-              w="36px"
+              // 44px 是触屏推荐的最小点击区。原来 36px 且三个按钮紧挨着，
+              // 手指点击很容易把「最小化」点成「关闭」。
+              h="44px"
+              minW="44px"
+              w="44px"
               _hover={{
                 color: closeHoverColor,
                 bg: closeHoverBg,

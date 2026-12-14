@@ -199,6 +199,10 @@ static MAIN_WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 /// 是否以开机自启(--autostart)方式启动（供前端判断加载完成后是否自隐藏到托盘）
 static AUTOSTART_MODE: AtomicBool = AtomicBool::new(false);
 
+/// 「以管理员身份重启」时附加到命令行的标记参数。
+/// 带此参数的实例跳过单实例检查（旧实例此刻可能尚未退出）。
+const RELAUNCH_FLAG: &str = "--relaunch-admin";
+
 /// 开机自启(--autostart)模式下前端(WebView2)是否已成功加载就绪。
 /// 由 tray::minimize_to_tray（前端 App.tsx 挂载后必然调用）置位，
 /// 供启动诊断判断“是否只启动后端、前端未起来”。
@@ -366,6 +370,164 @@ fn is_autostart_mode() -> bool {
     AUTOSTART_MODE.load(Ordering::SeqCst)
 }
 
+/// 当前进程是否以管理员权限运行。前端据此决定是否显示「以管理员身份重启」入口。
+#[tauri::command]
+fn is_running_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        elevation::is_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 以管理员身份重启自身（用户主动点击时调用）。
+///
+/// 为什么要做成手动操作：管理员进程受 UIPI 约束，会阻断权限较低的输入法进程
+/// 向窗口发消息，使整个窗口无法切换中英文。因此默认以普通权限运行，
+/// 需要 MFT 整盘搜索 / SMART / 驱动服务等能力时由用户主动提权。
+/// 提权成功后当前实例会被前端退出；UAC 被取消则返回错误提示。
+#[tauri::command]
+async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // relaunch_as_admin 用 ShellExecuteExW 确认提权实例已创建，
+        // 失败（含用户取消 UAC）会直接返回 Err，此时**保持当前实例继续运行**，
+        // 前端弹出错误提示即可，不会出现“两个都没了”的情况。
+        elevation::relaunch_as_admin()?;
+
+        // 新实例已创建。给它一点时间完成单实例注册与窗口初始化，
+        // 再退出当前实例——否则新实例可能因为旧实例仍持有单实例锁而自行退出，
+        // 表现为“点了没反应”。
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            // hide 而不是直接 exit：先把窗口藏掉，用户不会看到旧实例残留
+            if let Some(win) = handle.get_webview_window("main") {
+                let _ = win.hide();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            handle.exit(0);
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("仅 Windows 支持以管理员身份重启".into())
+    }
+}
+
+/// Windows 提权相关工具。
+#[cfg(windows)]
+mod elevation {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// 当前进程是否已提权
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// 以管理员身份重启自身；命令行参数原样传递
+    /// （否则通过文件关联启动的 `.nbmusic` / `.mka` 路径会丢失）。
+    ///
+    /// 用 `ShellExecuteExW` 而不是 `ShellExecuteW`：前者能通过
+    /// `SEE_MASK_NOCLOSEPROCESS` 判断提权实例是否**真的创建成功**。
+    /// `ShellExecuteW` 在 UAC 弹窗出现时就返回“成功”，此时用户可能还在决定是否授权；
+    /// 若这时就把当前实例退掉，用户一取消就什么都不剩了。
+    pub fn relaunch_as_admin() -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe: Vec<u16> = std::env::current_exe()
+            .map_err(|e| format!("获取自身路径失败：{e}"))?
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+
+        // 参数原样传递（含引号转义），否则文件关联启动的路径会丢；
+        // 同时追加 RELAUNCH_FLAG，让新实例跳过单实例检查
+        // （旧实例此刻还没退完，仍持有单实例锁）。
+        let mut parts: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                let text = arg.to_string_lossy();
+                if text.is_empty() {
+                    "\"\"".to_string()
+                } else if text.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+                    format!("\"{}\"", text.replace('"', "\\\""))
+                } else {
+                    text.into_owned()
+                }
+            })
+            .collect();
+        if !parts.iter().any(|a| a == super::RELAUNCH_FLAG) {
+            parts.push(super::RELAUNCH_FLAG.to_string());
+        }
+        let params_text = parts.join(" ");
+        let params: Vec<u16> = if params_text.is_empty() {
+            Vec::new()
+        } else {
+            params_text.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = PCWSTR(verb.as_ptr());
+        sei.lpFile = PCWSTR(exe.as_ptr());
+        sei.lpParameters = if params.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params.as_ptr())
+        };
+        sei.nShow = SW_SHOWNORMAL.0;
+
+        if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
+            let code = unsafe { windows::Win32::Foundation::GetLastError() };
+            // 1223 = ERROR_CANCELLED：用户在 UAC 弹窗点了「否」
+            if code.0 == 1223 {
+                return Err("已取消提权".to_string());
+            }
+            return Err(format!("提权失败（错误码 {}）", code.0));
+        }
+
+        // 关掉句柄避免泄漏（新进程已在运行，不需要等它结束）
+        if !sei.hProcess.is_invalid() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(sei.hProcess) };
+        }
+        Ok(())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 在创建窗口前就确定启动模式并暂存待打开文件：
@@ -383,8 +545,13 @@ pub fn run() {
         }
     }
 
+    // 「以管理员身份重启」拉起的实例带这个标记。
+    // 它启动时旧实例通常还没退完、仍持有单实例锁，若走正常单实例检查会直接退出，
+    // 表现为「点了没反应」。因此这类实例跳过单实例插件，独立启动后再由旧实例退出。
+    let relaunch_launch = startup_args.iter().any(|a| a == RELAUNCH_FLAG);
+
     let builder = tauri::Builder::default();
-    let builder = if music_launch {
+    let builder = if music_launch || relaunch_launch {
         builder
     } else {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -604,6 +771,10 @@ pub fn run() {
             // 启动时直接从持久化配置读取用户设置的快捷键并注册，
             // 不再依赖前端启动后覆盖，避免用户自定义热键重启后失效。
             // 音乐专属模式只恢复播放控制热键，悬浮框/连点器/歌词按钮热键不启动。
+            // 一次性迁移：关闭历史配置中已开启的热键。
+            // 必须放在下面读取各热键开关之前，否则读到的是迁移前的旧值。
+            hotkey::migrate_disable_all_hotkeys(app.handle());
+
             let music_prev_hotkey = hotkey::load_saved_hotkey(app.handle(), "music-prev-hotkey", "Alt+[");
             let music_next_hotkey = hotkey::load_saved_hotkey(app.handle(), "music-next-hotkey", "Alt+]");
             let music_playpause_hotkey = hotkey::load_saved_hotkey(app.handle(), "music-playpause-hotkey", "Alt+Space");
@@ -621,11 +792,12 @@ pub fn run() {
                     hotkey::load_saved_hotkey(app.handle(), "lyrics-btn-hotkey", "");
 
                 // 恢复每个热键的独立开关（在注册热键前设置，使 apply_hotkeys_enabled 能正确判断）
-                // 连点器热键默认关闭，其余热键默认开启
+                // 全部默认关闭：全局热键会抢走输入法对该组合键的处理（旧默认的
+                // Shift+F10 会让 Shift 切中英文失效）。用户需要时在设置页主动开启。
                 hotkey::set_overlay_enabled(hotkey::load_saved_hotkey_enabled(
                     app.handle(),
                     "overlay-hotkey-enabled",
-                    true,
+                    false,
                 ));
                 hotkey::set_autoclicker_enabled(hotkey::load_saved_hotkey_enabled(
                     app.handle(),
@@ -635,7 +807,7 @@ pub fn run() {
                 hotkey::set_lyric_btn_enabled(hotkey::load_saved_hotkey_enabled(
                     app.handle(),
                     "lyrics-btn-hotkey-enabled",
-                    true,
+                    false,
                 ));
 
                 let _ = hotkey::init_overlay(app.handle(), &overlay_hotkey);
@@ -646,17 +818,17 @@ pub fn run() {
             hotkey::set_music_prev_enabled(hotkey::load_saved_hotkey_enabled(
                 app.handle(),
                 "music-prev-hotkey-enabled",
-                true,
+                false,
             ));
             hotkey::set_music_next_enabled(hotkey::load_saved_hotkey_enabled(
                 app.handle(),
                 "music-next-hotkey-enabled",
-                true,
+                false,
             ));
             hotkey::set_music_playpause_enabled(hotkey::load_saved_hotkey_enabled(
                 app.handle(),
                 "music-playpause-hotkey-enabled",
-                true,
+                false,
             ));
             let _ = hotkey::init_music_prev(app.handle(), &music_prev_hotkey);
             let _ = hotkey::init_music_next(app.handle(), &music_next_hotkey);
@@ -1112,6 +1284,8 @@ pub fn run() {
             tray::exit_app,
             tray::check_update_and_show,
             is_autostart_mode,
+            is_running_elevated,
+            restart_as_admin,
             // === MCTier 命令 ===
             utils::cursor::get_cursor_position,
             utils::cursor::set_desktop_lyrics_click_through,

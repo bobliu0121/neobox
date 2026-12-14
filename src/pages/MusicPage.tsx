@@ -96,6 +96,19 @@ import {
   Lock,
 } from "lucide-react";
 import { useMusicStore, coverProxyUrl, stopTimeSync } from "@/stores/music-store";
+import {
+  addSearchHistory,
+  hslToHex,
+  loadSearchHistory,
+  makeVividColor,
+  parseLrc,
+  resolveVipKind,
+  saveSearchHistory,
+  shiftLightness,
+  sliderBgStyle,
+  VIVID_PALETTE,
+  type LyricLine,
+} from "@/lib/music-utils";
 import { LiquidGlassCard } from "@/components/special/liquid-glass-card";
 import type { Song, Playlist, Artist, MusicComment, Album, Mv, MusicProvider, PlayHistoryEntry, LocalMusicFolder } from "@/types/music";
 import { MusicLoginSection } from "@/components/MusicLoginSection";
@@ -112,7 +125,7 @@ import { VinylDisc } from "@/components/VinylDisc";
 import { CustomColorPicker } from "@/components/special/custom-color-picker";
 import { hexToHsv, hsvToHex } from "@/lib/color-utils";
 import { VirtualList } from "@/components/VirtualList";
-import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { DndContext, closestCenter, PointerSensor, TouchSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { DesktopLyricsSettingsModal } from "@/components/DesktopLyricsSettingsModal";
@@ -210,12 +223,6 @@ const rangeSliderSx = {
  * 每个唯一百分比值生成一条新 CSS 规则，播放越久 <style> 标签越大，
  * 浏览器样式重计算越慢 —— 这是"播放越久越卡"的根因。
  */
-function sliderBgStyle(activeColor: string, pct: number, trackBg: string) {
-  return {
-    background: `linear-gradient(to right, ${activeColor} 0%, ${activeColor} ${pct}%, ${trackBg} ${pct}%, ${trackBg} 100%)`,
-  };
-}
-
 // ── 圆角播放控制图标 ──
 // 用 SVG path + Q 曲线实现圆角三角形，避免有棱有角
 
@@ -256,58 +263,6 @@ const QUALITY_OPTIONS: { value: string; label: string; desc: string; svip: boole
   { value: "exhigh",   label: "极高",     desc: "999k", svip: false },
   { value: "standard", label: "标准",     desc: "128k", svip: false },
 ];
-
-// ═══════════════════════════════════════════════
-// LRC 解析工具：将 [mm:ss.xx] 格式的歌词文本解析为行数组
-// ═══════════════════════════════════════════════
-interface LyricLine {
-  time: number; // 秒
-  text: string;
-  translation?: string;
-}
-
-function parseLrc(lyric: string, translation?: string): LyricLine[] {
-  if (!lyric) return [];
-  const lines: LyricLine[] = [];
-  const transMap = new Map<number, string>();
-
-  // 解析翻译歌词
-  if (translation) {
-    const transLines = translation.split("\n");
-    for (const line of transLines) {
-      const match = line.match(/\[(\d+):(\d+(?:\.\d+)?)\]/);
-      if (match) {
-        const time = parseInt(match[1]) * 60 + parseFloat(match[2]);
-        const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/, "").trim();
-        if (text) transMap.set(time, text);
-      }
-    }
-  }
-
-  // 解析主歌词
-  const mainLines = lyric.split("\n");
-  for (const line of mainLines) {
-    const matches = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
-    if (matches.length === 0) continue;
-    // MKA 内嵌字幕 \N 双行：第一行作主文本，第二行作翻译
-    const rawText = line
-      .replace(/\[\d+:\d+(?:\.\d+)?\]/g, "")
-      .trim()
-      .replace(/\\N/g, "\n");
-    if (!rawText) continue;
-    const parts = rawText.split("\n");
-    const mainText = parts[0]?.trim() || "";
-    const embeddedTrans = parts[1]?.trim() || "";
-    if (!mainText) continue;
-    for (const m of matches) {
-      const time = parseInt(m[1]) * 60 + parseFloat(m[2]);
-      lines.push({ time, text: mainText, translation: transMap.get(time) || embeddedTrans || undefined });
-    }
-  }
-
-  lines.sort((a, b) => a.time - b.time);
-  return lines;
-}
 
 // ═══════════════════════════════════════════════
 // 歌词滚动组件：超长歌词轮播显示
@@ -770,116 +725,6 @@ interface ExpandedPlayerProps {
  * 沉浸背景固定色板（纯色，均为深色调中性色）：
  * 青 / 深蓝 / 深橙 / 紫粉 / 黄色 / 红色 / 绿色 / 灰色
  */
-const VIVID_PALETTE: { name: string; hue: number; hex: string; rgb: [number, number, number] }[] = [
-  { name: "青", hue: 194, hex: "#126d83", rgb: [18, 109, 131] },
-  { name: "深蓝", hue: 232, hex: "#303679", rgb: [48, 54, 121] },
-  { name: "深橙", hue: 18, hex: "#804127", rgb: [128, 65, 39] },
-  { name: "紫粉", hue: 313, hex: "#7e356e", rgb: [126, 53, 110] },
-  { name: "黄色", hue: 44, hex: "#7e681f", rgb: [126, 104, 31] },
-  { name: "红色", hue: 354, hex: "#7d2c33", rgb: [125, 44, 51] },
-  { name: "绿色", hue: 84, hex: "#5e8023", rgb: [94, 128, 35] },
-  { name: "灰色", hue: -1, hex: "#333333", rgb: [51, 51, 51] },
-];
-
-/** HSL → hex */
-function hslToHex(h: number, s: number, l: number): string {
-  const hue2rgb = (p: number, q: number, t: number) => {
-    let tt = t;
-    if (tt < 0) tt += 1;
-    if (tt > 1) tt -= 1;
-    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
-    if (tt < 1 / 2) return q;
-    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
-    return p;
-  };
-  let r: number, g: number, b: number;
-  if (s === 0) {
-    r = g = b = l;
-  } else {
-    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-    const p = 2 * l - q;
-    r = hue2rgb(p, q, h / 360 + 1 / 3);
-    g = hue2rgb(p, q, h / 360);
-    b = hue2rgb(p, q, h / 360 - 1 / 3);
-  }
-  return "#" + [r, g, b].map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
-}
-
-/** 在颜色基础上微调亮度（保持色相/饱和度），返回 hex */
-function shiftLightness(rgb: [number, number, number], dL: number): string {
-  const r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const d = max - min;
-  const l0 = (max + min) / 2;
-  const s = d === 0 ? 0 : l0 > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (d !== 0) {
-    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
-    else if (max === g) h = ((b - r) / d + 2) * 60;
-    else h = ((r - g) / d + 4) * 60;
-    h = ((h % 360) + 360) % 360;
-  }
-  const nl = Math.min(0.97, Math.max(0.03, l0 + dL));
-  return hslToHex(h, s, nl);
-}
-
-/**
- * 封面主色 → 沉浸背景色：
- * 提取封面色相，在固定色板中选最近色；封面几乎无色（饱和度过低）时用灰色。
- * 额外返回 deep/light（仅微调亮度），用于"左深右浅但差别不大"的柔和渐变背景
- */
-function makeVividColor(cr: number, cg: number, cb: number): {
-  hex: string;
-  deep: string;
-  light: string;
-  rgb: [number, number, number];
-  isLight: boolean;
-} {
-  const r = cr / 255, g = cg / 255, b = cb / 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const d = max - min;
-  const l = (max + min) / 2;
-  const s = d === 0 ? 0 : l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (d !== 0) {
-    switch (max) {
-      case r: h = ((g - b) / d + (g < b ? 6 : 0)) * 60; break;
-      case g: h = ((b - r) / d + 2) * 60; break;
-      default: h = ((r - g) / d + 4) * 60;
-    }
-  }
-  h = ((h % 360) + 360) % 360;
-
-  // 饱和度极低 → 灰色
-  if (s < 0.08) {
-    return {
-      hex: "#333333",
-      deep: shiftLightness([51, 51, 51], -0.07),
-      light: shiftLightness([51, 51, 51], 0.07),
-      rgb: [51, 51, 51],
-      isLight: false,
-    };
-  }
-  // 色相环找最近固定色（灰色 hue=-1 不参与匹配）
-  let best = VIVID_PALETTE[0];
-  let bestDist = 361;
-  for (const c of VIVID_PALETTE) {
-    if (c.hue < 0) continue;
-    const dist = Math.min(Math.abs(h - c.hue), 360 - Math.abs(h - c.hue));
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = c;
-    }
-  }
-  return {
-    hex: best.hex,
-    deep: shiftLightness(best.rgb, -0.07),
-    light: shiftLightness(best.rgb, 0.07),
-    rgb: best.rgb,
-    isLight: false,
-  };
-}
-
 // 封面渐染样式：左侧满铺封面图层（伸到顶栏/控制栏下方），歌词条压在羽化区上。
 // 右缘用 mask 羽化融入"封面最右缘主导色"背景——羽化末端的像素色与背景色天然一致，无接缝；
 // 顶/底各叠一层与文字方案同向的轻渐变（浅缘配白雾、深缘配黑雾），保证悬浮图标可读
@@ -3640,7 +3485,8 @@ const PlayQueueDrawer = memo(function PlayQueueDrawer({
   const isOpen = useMusicStore((s) => s.queuePanelOpen);
   const isPlaying = useMusicStore((s) => s.isPlaying);
 
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } /* 触屏：长按 220ms 后拖动，避免与滚动冲突 */ }),);
 
   const close = useCallback(() => useMusicStore.getState().setQueuePanelOpen(false), []);
   const handlePlay = useCallback((song: Song) => {
@@ -3766,22 +3612,6 @@ const SEARCH_PROVIDERS: { id: MusicProvider; name: string; logo: string }[] = [
  * 网易云 fee 的官方语义：0 免费、1 VIP、4 付费专辑、8 免费（低音质）。
  * 之前用 fee > 0 一律标 VIP，会把 fee=8 的免费歌曲和 fee=4 的付费专辑误标成 VIP。
  */
-function resolveVipKind(song: { provider?: string; fee?: number }): "vip" | "paid" | null {
-  const fee = song.fee ?? 0;
-  if (fee <= 0) return null;
-  if (song.provider === "netease") {
-    if (fee === 1) return "vip";
-    if (fee === 4) return "paid";
-    if (fee === 8) return null;
-    return "vip";
-  }
-  if (song.provider === "qqmusic") {
-    // QQ 音乐的 pay_play 同时覆盖绿钻与数字专辑，无法进一步区分，统一标「付费」
-    return "paid";
-  }
-  return "vip";
-}
-
 /** VIP/付费歌曲徽标：按平台 fee 语义显示，避免免费低音质/付费专辑被误标 VIP */
 const VipSongMark = memo(function VipSongMark({
   song,
@@ -4152,32 +3982,6 @@ function SearchProviderSwitcher({ onSwitch }: { onSwitch?: (provider: MusicProvi
 // ═══════════════════════════════════════════════
 
 // ── 搜索历史（localStorage 持久化，最新在前，去重，最多 10 条）──
-const SEARCH_HISTORY_KEY = "music_search_history";
-const SEARCH_HISTORY_MAX = 10;
-function loadSearchHistory(): string[] {
-  try {
-    const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr)
-      ? arr.filter((x) => typeof x === "string").slice(0, SEARCH_HISTORY_MAX)
-      : [];
-  } catch {
-    return [];
-  }
-}
-function saveSearchHistory(list: string[]) {
-  try {
-    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(list.slice(0, SEARCH_HISTORY_MAX)));
-  } catch {
-    /* 忽略存储异常 */
-  }
-}
-function addSearchHistory(keyword: string, list: string[]): string[] {
-  const v = keyword.trim();
-  if (!v) return list;
-  return [v, ...list.filter((k) => k !== v)].slice(0, SEARCH_HISTORY_MAX);
-}
-
 interface SearchBoxProps {
   onUnifiedSearch: (searchInput: string) => void;
   onArtistClick?: (artist: Artist) => void;
@@ -4654,18 +4458,6 @@ export default function MusicPage() {
     }
   }, [musicToast, toast]);
 
-  // ── 内存诊断（临时）：区分 JS 堆 vs 渲染/媒体层，定位 WebView2 进程内存持续涨 ──
-  useEffect(() => {
-    const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
-    if (!mem) return;
-    const t = setInterval(() => {
-      const used = (mem.usedJSHeapSize / 1048576).toFixed(1);
-      const limit = (mem.jsHeapSizeLimit / 1048576).toFixed(0);
-      console.log(`[mem] JS heap ${used}MB / ${limit}MB`);
-    }, 5000);
-    return () => clearInterval(t);
-  }, []);
-
   // actions 是稳定的，用 useRef 只获取一次，避免每次渲染重新创建导致 useCallback 失效
   const storeActionsRef = useRef(useMusicStore.getState());
   const storeActions = storeActionsRef.current;
@@ -4693,6 +4485,9 @@ export default function MusicPage() {
   const mvCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [mvClosing, setMvClosing] = useState(false);
   const [mvIsPlaying, setMvIsPlaying] = useState(false);
+  // 触屏没有 hover：MV 播放中控制栏默认隐藏（pointerEvents: none）且只能靠
+  // _groupHover 恢复，触屏上等于永久点不到。这里用「轻触视频区域」切换控制栏。
+  const [mvControlsShown, setMvControlsShown] = useState(false);
   const [mvCurrentTime, setMvCurrentTime] = useState(0);
   const [mvDuration, setMvDuration] = useState(0);
   const [mvVolume, setMvVolume] = useState(() => {
@@ -5986,7 +5781,13 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                     onClick={() => {
                       const v = mvVideoRef.current;
                       if (!v) return;
-                      if (v.paused) v.play(); else v.pause();
+                      if (v.paused) {
+                        v.play();
+                        // 触屏轻触恢复播放时，把控制栏显出来，方便继续操作
+                        setMvControlsShown(true);
+                      } else {
+                        v.pause();
+                      }
                     }}
                   >
                     {!mvIsPlaying && (
@@ -6021,8 +5822,10 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                     zIndex={1}
                     bg="linear-gradient(to top, rgba(0,0,0,0.85), transparent)"
                     sx={{
-                      opacity: mvIsPlaying ? 0 : 1,
-                      pointerEvents: mvIsPlaying ? "none" : "auto",
+                      // 播放中默认隐藏，但「点出来」或 hover 时恢复可点。
+                      // 触屏没有 hover，不能只依赖 _groupHover，否则控制栏永远点不到。
+                      opacity: mvIsPlaying && !mvControlsShown ? 0 : 1,
+                      pointerEvents: mvIsPlaying && !mvControlsShown ? "none" : "auto",
                       transition: "opacity 0.3s",
                       _groupHover: { opacity: 1, pointerEvents: "auto" },
                     }}

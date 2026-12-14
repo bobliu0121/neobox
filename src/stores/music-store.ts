@@ -28,6 +28,17 @@ import type {
 import { buildKaraokeLines } from "@/lib/karaoke-lyrics";
 import { store } from "@/lib/store";
 import { ensureAudioContextActive } from "@/lib/audio-spectrum";
+import {
+  MAX_PERSIST_HISTORY,
+  nbmusicLinkFromSong,
+  playlistEntriesToSongs,
+  sanitizeFileStem,
+  serializeFavoriteSong,
+  serializeHistorySong,
+  serializeLocalSong,
+  songFromNbmusicLink,
+  withFavoriteIds,
+} from "@/stores/music-serialize";
 
 /** 汽水签名依赖探测/下载接口（对应 Rust 端 QishuiDepsStatus） */
 interface QishuiDepsStatusPayload {
@@ -455,87 +466,6 @@ const getStore = async (): Promise<Store> => {
   }
   return storeInstance;
 };
-
-// 序列化本地歌曲对象用于持久化，确保字段完整
-function serializeLocalSong(song: Song): Record<string, unknown> {
-  return {
-    provider: "local",
-    id: song.id,
-    name: song.name,
-    artist: song.artist,
-    artists: song.artists || [],
-    album: song.album,
-    cover: song.cover || "",
-    duration: song.duration,
-    fee: song.fee ?? 0,
-    playable: song.playable ?? true,
-    language: song.language ?? 0,
-    hash: song.hash,
-    _localPath: song._localPath,
-    _localPlayPath: song._localPlayPath,
-    _localFolderId: song._localFolderId,
-    _localCoverPath: song._localCoverPath,
-    _localHasLyric: song._localHasLyric,
-    _nbmusicPlaylist: song._nbmusicPlaylist,
-    _nbmusicLink: song._nbmusicLink,
-  };
-}
-
-// 本地红心序列化：本地歌曲保留播放路径/封面缓存，在线歌曲复用历史序列化字段
-function serializeFavoriteSong(song: Song): Record<string, unknown> {
-  return song.provider === "local" ? serializeLocalSong(song) : serializeHistorySong(song);
-}
-
-/** 把本地红心 id 合并进「已喜欢」集合，保证未登录时也能点亮红心 */
-function withFavoriteIds(remoteIds: Set<string>, favorites: Song[]): Set<string> {
-  const merged = new Set(remoteIds);
-  for (const song of favorites) merged.add(song.id);
-  return merged;
-}
-
-// ============================================================
-//  持久化播放历史（跨平台：网易云/酷狗/QQ/咪咕/汽水/本地导入）
-//  区别于会话级 playHistory（「上一首」回溯栈），这里存的是完整时间线
-// ============================================================
-
-/** 持久化播放历史上限：每条含完整 Song，300 条约 100KB JSON */
-const MAX_PERSIST_HISTORY = 300;
-
-/**
- * 序列化历史条目里的歌曲：白名单输出所有播放必需字段（跨平台 mid/hash/content_id 等），
- * 封面为 data URI 时不写入（单张封面就能上几百 KB，会把 store 文件撑爆），
- * 本地歌曲重启后靠 _localCoverPath 还原。
- */
-function serializeHistorySong(song: Song): Record<string, unknown> {
-  return {
-    provider: song.provider,
-    id: song.id,
-    mid: song.mid,
-    media_mid: song.media_mid,
-    name: song.name,
-    artist: song.artist,
-    artists: song.artists || [],
-    album: song.album,
-    cover: (song.cover || "").startsWith("data:") ? "" : song.cover || "",
-    duration: song.duration,
-    fee: song.fee ?? 0,
-    playable: song.playable ?? true,
-    language: song.language ?? 0,
-    hash: song.hash,
-    album_id: song.album_id,
-    album_audio_id: song.album_audio_id,
-    hq_hash: song.hq_hash,
-    sq_hash: song.sq_hash,
-    res_hash: song.res_hash,
-    qq_song_id: song.qq_song_id,
-    content_id: song.content_id,
-    _localPath: song._localPath,
-    _localPlayPath: song._localPlayPath,
-    _localFolderId: song._localFolderId,
-    _localCoverPath: song._localCoverPath,
-    _localHasLyric: song._localHasLyric,
-  };
-}
 
 // 防抖落盘：每首歌播放时写一次文件太重，合并到 1.2s 窗口
 let historySaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1003,49 +933,6 @@ async function requestSongLyrics(song: Song): Promise<Lyrics> {
   return invoke<Lyrics>("music_lyric", { id: song.id });
 }
 
-/** 文件名里不能出现的字符统一替换，避免保存对话框路径非法 */
-function sanitizeFileStem(name: string): string {
-  return (name || "").replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, " ").trim();
-}
-
-/** 用 `.nbmusic` 里的平台身份还原出一首“平台歌曲”，复用既有的取流/取词命令 */
-function songFromNbmusicLink(base: Song, link: NbmusicLinkInfo): Song {
-  return {
-    ...base,
-    provider: link.provider,
-    id: link.songId,
-    mid: link.mid,
-    media_mid: link.mediaMid,
-    hash: link.hash,
-    album_id: link.albumId,
-    album_audio_id: link.albumAudioId,
-    hq_hash: link.hqHash,
-    sq_hash: link.sqHash,
-    res_hash: link.resHash,
-    content_id: link.contentId,
-  };
-}
-
-/** 从平台歌曲收集写进 NBMUSIC_LINK 的身份字段（字段名按 Rust camelCase） */
-function nbmusicLinkFromSong(song: Song, coverUrl?: string): NbmusicLinkInfo {
-  return {
-    provider: song.provider,
-    songId: song.id,
-    mid: song.mid,
-    mediaMid: song.media_mid,
-    hash: song.hash,
-    albumId: song.album_id,
-    albumAudioId: song.album_audio_id,
-    hqHash: song.hq_hash,
-    sqHash: song.sq_hash,
-    resHash: song.res_hash,
-    contentId: song.content_id,
-    qqSongId: song.qq_song_id,
-    durationMs: song.duration > 0 ? Math.round(song.duration) : undefined,
-    coverUrl,
-  };
-}
-
 /// 后端 verify_local_covers 返回的单条封面修复结果
 interface CoverRepairPayload {
   id: string;
@@ -1191,6 +1078,30 @@ let volumeFadeTimer: ReturnType<typeof setInterval> | null = null;
 let volumeFadeSeq = 0;
 // 当前渐变是否为「渐出后暂停」：渐出中途调音量时需立即补上暂停，避免"已暂停"状态下仍出声
 let volumeFadeIsPause = false;
+
+// 广告解锁倒计时定时器：cancel 时必须能停掉，否则取消后仍会在倒计时结束时强行开播
+let adUnlockTimer: ReturnType<typeof setInterval> | null = null;
+
+function clearAdUnlockTimer() {
+  if (adUnlockTimer) {
+    clearInterval(adUnlockTimer);
+    adUnlockTimer = null;
+  }
+}
+
+/**
+ * 歌词/元数据变化后统一补推一次。
+ *
+ * 为什么需要它：`timeupdate` 不会在暂停状态下触发，所以歌词晚到、音轨切换、封面就绪
+ * 这些「不伴随播放进度变化」的时刻，必须主动推一次 SMTC 与桌面歌词，否则手机端与
+ * 桌面歌词会一直停在上一条。这段逻辑原先在 store 里被抄了十几处（且推法略有出入，
+ * 有的带了节流参数、有的漏了桌面歌词），收敛到一处避免改漏。
+ */
+function notifyLyricsAndOverlays(forceSmtc = true) {
+  pushSmtc(forceSmtc);
+  const s = useMusicStore.getState();
+  if (s.desktopLyricsVisible) s.emitDesktopLyricsData();
+}
 
 function cancelVolumeFade() {
   volumeFadeSeq++;
@@ -2448,32 +2359,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           const entries = playlist?.entries ?? [];
           if (entries.length > 0) {
             const playlistProxyPort = get().proxyPort ?? 0;
-            const songs: Song[] = entries.map((entry) => ({
-              provider: "local",
-              id: `${song.id}#nbpl${entry.index}`,
-              name: entry.title || `第 ${entry.index + 1} 首`,
-              artist: entry.artist || song.artist,
-              artists: entry.artist ? [{ name: entry.artist }] : [],
-              album: entry.album || song.album,
-              // 链接模式条目没有内嵌封面，退回平台封面代理地址，别让歌单里出现空白方块
-              cover: entry.coverPath
-                ? convertFileSrc(entry.coverPath)
-                : entry.link?.coverUrl
-                ? coverProxyUrl(entry.link.coverUrl, playlistProxyPort)
-                : "",
-              duration: entry.durationMs || entry.link?.durationMs || 0,
-              fee: 0,
-              playable: true,
-              language: 0,
-              hash: entry.path,
-              _localPath: entry.path,
-              _localCoverPath: entry.coverPath,
-              _localFolderId: song._localFolderId,
-              _localHasLyric: true,
-              _nbmusicFromPlaylist: true,
-              // 带上平台身份：歌单里的链接模式条目靠它取流取词，缺了就会「没有可用音频轨」
-              _nbmusicLink: entry.link ?? undefined,
-            }));
+            const songs: Song[] = playlistEntriesToSongs(song, entries, {
+              proxyPort: playlistProxyPort,
+              convertFileSrc,
+              coverProxyUrl,
+            });
             // 歌单容器：播放模式默认列表循环（单曲循环会让整张歌单只播第一首），
             // 纯播放器页据此保留「播放队列 / 播放模式」等按钮
             set({ playMode: "list", singleLoopOnly: false });
@@ -3138,13 +3028,16 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   startAdUnlock: () => {
     const song = get().adUnlockSong;
     if (!song) return;
+    // 先停掉上一轮倒计时，避免重复点「解锁」叠出多个定时器，
+    // 那样倒计时会跳变、且每个定时器都会各触发一次 playSong
+    clearAdUnlockTimer();
     set({ adUnlockCountdown: 5 });
     let remaining = 5;
-    const timer = setInterval(() => {
+    adUnlockTimer = setInterval(() => {
       remaining -= 1;
       set({ adUnlockCountdown: remaining });
       if (remaining <= 0) {
-        clearInterval(timer);
+        clearAdUnlockTimer();
         set({ adUnlockSong: null, adUnlockCountdown: 0 });
         // 广告看完，重试播放（后端会尝试旧版接口获取标准音质 URL）
         void get().playSong(song);
@@ -3153,6 +3046,9 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   cancelAdUnlock: () => {
+    // 必须同时停掉定时器：只清状态的话，倒计时会继续跑完并在 5 秒后
+    // 调用 playSong 强行开播，等于「取消了还是播」
+    clearAdUnlockTimer();
     set({ adUnlockSong: null, adUnlockCountdown: 0 });
   },
 
@@ -3319,8 +3215,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         currentLyricsSongId: song.id,
         duration: result.durationMs > 0 ? result.durationMs / 1000 : st.duration,
       }));
-      pushSmtc(true);
-      if (get().desktopLyricsVisible) get().emitDesktopLyricsData();
+      notifyLyricsAndOverlays();
 
       if (audio) {
         audio.src = convertFileSrc(result.playPath);
@@ -4248,10 +4143,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       set({ currentLyrics: lyrics });
       // 歌词到位后立刻补推一次 SMTC 状态：手机远程端的歌词走这份 LRC，
       // 暂停状态下没有 timeupdate 事件，不补推的话手机永远拿不到歌词
-      pushSmtc(true);
-      if (get().desktopLyricsVisible) {
-        get().emitDesktopLyricsData();
-      }
+      notifyLyricsAndOverlays();
     } catch {
       set({ currentLyrics: null });
       if (get().desktopLyricsVisible) {
@@ -4290,10 +4182,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             hasLyric = true;
             set({ currentLyrics: { lyric: lrcText }, currentLyricsSongId: song.id });
             // 歌词到位后立刻补推（同上：暂停状态无 timeupdate，手机端等不到）
-            pushSmtc(true);
-            if (get().desktopLyricsVisible) {
-              get().emitDesktopLyricsData();
-            }
+            notifyLyricsAndOverlays();
           }
         }
         if (!hasLyric) {
@@ -4306,10 +4195,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               if (lyrics?.lyric && lyrics.lyric.trim()) {
                 hasLyric = true;
                 set({ currentLyrics: lyrics, currentLyricsSongId: song.id });
-                pushSmtc(true);
-                if (get().desktopLyricsVisible) {
-                  get().emitDesktopLyricsData();
-                }
+                notifyLyricsAndOverlays();
               }
             } catch (e) {
               console.warn("[Music] 链接模式歌词加载失败:", e);
@@ -4379,10 +4265,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : await invoke<Lyrics>("music_lyric", { id: song.id });
       set({ currentLyrics: lyrics });
       // 歌词到位后立刻补推一次 SMTC 状态（暂停时无 timeupdate 事件，必须主动推）
-      pushSmtc(true);
-      if (get().desktopLyricsVisible) {
-        get().emitDesktopLyricsData();
-      }
+      notifyLyricsAndOverlays();
     } catch {
       set({ currentLyrics: null });
       if (get().desktopLyricsVisible) {

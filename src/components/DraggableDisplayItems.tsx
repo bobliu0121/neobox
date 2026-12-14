@@ -8,7 +8,7 @@ import {
   DndContext,
   closestCenter,
   KeyboardSensor,
-  PointerSensor,
+  PointerSensor, TouchSensor,
   useSensor,
   useSensors,
   DragEndEvent,
@@ -178,6 +178,7 @@ export function DraggableDisplayItems({
         distance: 8,
       },
     }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } /* 触屏：长按 220ms 后拖动，避免与滚动冲突 */ }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
     })

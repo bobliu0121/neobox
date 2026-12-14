@@ -13,7 +13,7 @@ import { useTranslation } from "react-i18next";
 import {
   DndContext,
   closestCenter,
-  PointerSensor,
+  PointerSensor, TouchSensor,
   useSensor,
   useSensors,
   type DragEndEvent,
@@ -133,6 +133,7 @@ function SortableListItem({ tool, activeDrag }: { tool: ViewItem; activeDrag: bo
           top="50%"
           transform="translateY(-50%)"
           zIndex={20}
+          className="neobox-drag-handle"
           cursor={isDragging ? "grabbing" : "grab"}
           opacity={0}
           _groupHover={{ opacity: 1 }}
@@ -200,7 +201,8 @@ export function ViewList({ tools, onReorder }: ViewListProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 8 },
-    })
+    }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } /* 触屏：长按 220ms 后拖动，避免与滚动冲突 */ }),
   );
 
   const [activeId, setActiveId] = useState<string | null>(null);
