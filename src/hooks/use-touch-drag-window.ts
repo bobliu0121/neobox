@@ -50,6 +50,8 @@ interface DragState {
   rafId: number | null;
   pendingX: number;
   pendingY: number;
+  /** 窗口初始位置是否已取到（异步 IPC 返回后置位） */
+  ready: boolean;
 }
 
 /** 超过这个位移（CSS 像素）才算拖动，用于区分点按 */
@@ -101,6 +103,9 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
     (e: PointerEvent) => {
       const st = stateRef.current;
       if (!st || e.pointerId !== st.pointerId) return;
+      // 窗口初始位置还没取到：记录不动，等 ready 后由下一次 pointermove 生效。
+      // 这个窗口通常只有一帧，不影响手感，但能避免用 0 坐标把窗口甩到左上角。
+      if (!st.ready) return;
       e.preventDefault();
       const dx = e.clientX - st.startClientX;
       const dy = e.clientY - st.startClientY;
@@ -149,30 +154,29 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       if (enabledRef.current && !enabledRef.current()) return;
       if (stateRef.current) return; // 已在拖，忽略第二根手指
 
-      let pos: { x: number; y: number } | null = null;
-      try {
-        pos = await win.outerPosition();
-      } catch {
-        return;
-      }
-      if (!pos) return;
-
-      stateRef.current = {
-        pointerId: e.pointerId,
+      // 先挂监听、再取窗口位置。
+      //
+      // `outerPosition()` 是一次异步 IPC，往返可能几十毫秒；若先 await 再挂监听，
+      // 用户「点一下就松手」时 pointerup 已经发生、监听还没挂上，这次触摸会被整个
+      // 漏掉，表现为「第一次拖不动、第二次才生效」。
+      // 因此这里先用占位状态登记本次触摸并挂好监听，位置到达后再补进状态。
+      const pointerId = e.pointerId;
+      const pendingState: DragState = {
+        pointerId,
         startClientX: e.clientX,
         startClientY: e.clientY,
-        startWinX: pos.x,
-        startWinY: pos.y,
-        lastWinX: pos.x,
-        lastWinY: pos.y,
+        startWinX: 0,
+        startWinY: 0,
+        lastWinX: 0,
+        lastWinY: 0,
         moved: false,
         rafId: null,
-        pendingX: pos.x,
-        pendingY: pos.y,
+        pendingX: 0,
+        pendingY: 0,
+        ready: false,
       };
-      // 捕获阶段监听：事件先于任何子元素处理器到达。
-      // 处理器存进 ref，保证 add/removeEventListener 拿到同一引用，
-      // 也避免把函数声明塞进依赖数组导致每次渲染重新绑定。
+      stateRef.current = pendingState;
+
       const move = (ev: Event) => onMove(ev as PointerEvent);
       const up = () => onUp();
       const cancel = () => onCancel();
@@ -180,8 +184,31 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       window.addEventListener("pointermove", move, true);
       window.addEventListener("pointerup", up, true);
       window.addEventListener("pointercancel", cancel, true);
+
+      let pos: { x: number; y: number } | null = null;
+      try {
+        pos = await win.outerPosition();
+      } catch {
+        pos = null;
+      }
+
+      // 等待期间可能已经抬手（stateRef 被清空）或被新触摸取代，此时直接放弃
+      if (stateRef.current !== pendingState) return;
+      if (!pos) {
+        detach();
+        stateRef.current = null;
+        return;
+      }
+
+      pendingState.startWinX = pos.x;
+      pendingState.startWinY = pos.y;
+      pendingState.lastWinX = pos.x;
+      pendingState.lastWinY = pos.y;
+      pendingState.pendingX = pos.x;
+      pendingState.pendingY = pos.y;
+      pendingState.ready = true;
     },
-    [win, onMove, onUp, onCancel]
+    [win, onMove, onUp, onCancel, detach]
   );
 
   useEffect(() => {

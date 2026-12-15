@@ -1,6 +1,6 @@
 [package]
 name = "neobox"
-version = "1.4.5"
+version = "1.4.6"
 description = "NeoBox - 性能监控与系统优化工具箱"
 authors = ["MuLiu_SaMa"]
 license = "GPL-3.0"
@@ -267,4 +267,3 @@ panic = "unwind"
 #   更关键的是——本项目正在做热路径性能优化，opt-level=1/2 的 dev 构建
 #   无法代表 release 的真实行为，容易被误当成"优化已生效"来测。发布验证
 #   统一走 release profile，dev 只保证调试信息完整与增量编译速度。
-

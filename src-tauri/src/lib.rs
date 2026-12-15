@@ -704,18 +704,27 @@ pub fn run() {
                     match event {
                         tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
+                            // 无论哪种模式，关闭前都先把窗口几何落盘
+                            main_window::save_current_window(&main_clone.app_handle());
                             // 音乐专属模式没有托盘，关闭窗口即退出进程。
                             if MUSIC_ONLY_MODE.load(Ordering::SeqCst) {
                                 main_clone.app_handle().exit(0);
                                 return;
                             }
-                            main_window::save_current_position(&main_clone.app_handle());
                             let _ = main_clone.hide();
                             emit_main_visibility(&main_clone.app_handle(), false);
                         }
                         tauri::WindowEvent::Resized(_) => {
                             let minimized = main_clone.is_minimized().unwrap_or(false);
+                            // 记录非最大化时的几何：最大化后 outer_size() 返回的是
+                            // 最大化尺寸，只有这里持续记下的才是「还原尺寸」。
+                            if !main_clone.is_maximized().unwrap_or(false) {
+                                main_window::capture_current(&main_clone.app_handle());
+                            }
                             emit_main_visibility(&main_clone.app_handle(), !minimized);
+                        }
+                        tauri::WindowEvent::Moved(_) => {
+                            main_window::capture_current(&main_clone.app_handle());
                         }
                         _ => {}
                     }
@@ -759,9 +768,9 @@ pub fn run() {
                         }
                     });
                 } else {
-                    // 正常启动：确保非跳过任务栏、恢复上次位置（无记录则居中）、正常显示
+                    // 正常启动：确保非跳过任务栏、恢复上次几何（尺寸+位置+最大化）、正常显示
                     let _ = main_window.set_skip_taskbar(false);
-                    main_window::restore_position(app.handle());
+                    main_window::apply_saved_window(app.handle());
                     let _ = main_window.show();
                     emit_main_visibility(app.handle(), true);
                     log::info!("正常启动：主窗口已显示");
@@ -1423,7 +1432,7 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 // 退出前兜底保存主窗口位置（与竖排悬浮窗 cleanup 对齐）
                 utils::lyrics_btn::cleanup(); // 卸载歌词解锁鼠标钩子，结束钩子线程
-                main_window::save_current_position(app_handle);
+                main_window::save_current_window(app_handle);
                 sensor::stop_sensor_process(app_handle);
                 hardware::cleanup_hardware_cache();
                 overlay_panel::cleanup(); // 先停后台轮询线程(FPS/传感器)，再恢复 Gamma

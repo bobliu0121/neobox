@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "NeoBox",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "identifier": "NeoBox",
   "build": {
     "frontendDist": "../dist",
@@ -15,8 +15,6 @@
         "title": "NeoBox",
         "width": 1230,
         "height": 771,
-        "minWidth": 1140,
-        "minHeight": 715,
         "resizable": true,
         "fullscreen": false,
         "decorations": false,
