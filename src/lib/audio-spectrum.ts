@@ -81,6 +81,9 @@ export async function ensureAudioContextActive(): Promise<boolean> {
 const analyserCache = new WeakMap<HTMLAudioElement, AnalyserNode>();
 // 源节点同样永久缓存：分析样式需要从同一条链路再分出一路到 ScriptProcessor 取原始 PCM
 const sourceCache = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
+// 输出增益节点（音量均衡 / loudness normalization）：source → analyser → outGain → destination。
+// 分析用旁路（ScriptProcessor）直接从 source 取，读到的是均衡前的原始 PCM。
+const outGainCache = new WeakMap<HTMLAudioElement, GainNode>();
 
 /**
  * 为 audio 元素创建（或复用）AnalyserNode（createMediaElementSource 接管）。
@@ -95,14 +98,21 @@ export function getAnalyser(audio: HTMLAudioElement): AnalyserNode | null {
       console.warn("[spectrum] AudioContext not running, 跳过接管:", ctx?.state);
       return null;
     }
-    const source = sourceCache.get(audio) ?? ctx.createMediaElementSource(audio);
-    sourceCache.set(audio, source);
+    let source = sourceCache.get(audio);
+    if (!source) {
+      source = ctx.createMediaElementSource(audio);
+      sourceCache.set(audio, source);
+    }
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 1024; // 512 bins
     analyser.smoothingTimeConstant = 0.8;
+    const outGain = ctx.createGain();
+    outGain.gain.value = 1;
     source.connect(analyser);
-    analyser.connect(ctx.destination);
+    analyser.connect(outGain);
+    outGain.connect(ctx.destination);
     analyserCache.set(audio, analyser);
+    outGainCache.set(audio, outGain);
     console.info("[spectrum] Analyser 接管成功（createMediaElementSource）");
     return analyser;
   } catch (e) {
@@ -120,6 +130,22 @@ export function getMediaSource(audio: HTMLAudioElement): MediaElementAudioSource
   if (cached) return cached;
   if (!getAnalyser(audio)) return null;
   return sourceCache.get(audio) ?? null;
+}
+
+/**
+ * 取（或经 getAnalyser 建立）该 audio 元素的输出增益节点（位于 analyser 与 destination 之间），
+ * 供音量均衡调节播放增益。AudioContext 未运行时返回 null（此时音频仍走原生播放，不做均衡）。
+ */
+export function getOutputGain(audio: HTMLAudioElement): GainNode | null {
+  const cached = outGainCache.get(audio);
+  if (cached) return cached;
+  if (!getAnalyser(audio)) return null;
+  return outGainCache.get(audio) ?? null;
+}
+
+/** 读取该 audio 元素的输出增益节点缓存（不主动创建） */
+export function peekOutputGain(audio: HTMLAudioElement): GainNode | null {
+  return outGainCache.get(audio) ?? null;
 }
 
 /** MediaElementSource 永久接管：不能断开（断开即静音且无法重建），保留导出为 no-op */

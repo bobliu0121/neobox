@@ -5,11 +5,15 @@ import {
   AN_BANDS,
   MusicAnalyzer,
   makeAnalysisSample,
-  measureTrackLoudness,
   keyName,
   type AnalysisSample,
-  type TrackLoudness,
 } from "@/lib/music-analysis";
+import {
+  ensureTrackLoudness,
+  getLoudnessNormalizeState,
+  subscribeLoudnessNormalize,
+  type LoudnessNormalizeState,
+} from "@/lib/loudness-normalize";
 import { useMusicStore } from "@/stores/music-store";
 
 /**
@@ -101,8 +105,6 @@ const OUT_WAIT = 0.22;
 const OUT_DUR = 0.62;
 const TUCK = 165;
 
-// 整首响度后台测量结果缓存（key = songId|src；切回同一首不重复测量）
-const trackLoudCache = new Map<string, TrackLoudness>();
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : Number.isFinite(v) ? v : 0;
@@ -345,7 +347,7 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
   });
   const dragRef = useRef<number | null>(null);
   const lyricShownRef = useRef({ main: "", next: "" });
-  const trackLoudRef = useRef<TrackLoudness | null>(null);
+  const normRef = useRef<LoudnessNormalizeState>(getLoudnessNormalizeState());
   const firstSongRef = useRef(true);
 
   const [layout, setLayout] = useState<LayoutState>({
@@ -361,8 +363,9 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
 
   const [sampleRate, setSampleRate] = useState(48000);
   const isPlaying = useMusicStore((s) => s.isPlaying);
-  const [trackLoud, setTrackLoud] = useState<TrackLoudness | null>(null);
-  trackLoudRef.current = trackLoud;
+  // 音量均衡 / 整首响度状态（由 loudness-normalize 统一测量与缓存，与播放增益同源）
+  const [norm, setNorm] = useState<LoudnessNormalizeState>(getLoudnessNormalizeState);
+  normRef.current = norm;
 
   const [readout, setReadout] = useState<Readout>({
     bpm: 0,
@@ -417,8 +420,6 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
     const v = viewRef.current!;
     v.resetSong();
     engineRef.current?.reset();
-    setTrackLoud(null);
-    trackLoudRef.current = null;
     lyricShownRef.current = { main: "", next: "" };
     setLyric({ main: "", next: "" });
     if (!firstSongRef.current) v.outAt = performance.now() / 1000;
@@ -511,35 +512,16 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
     };
   }, [active, audio]);
 
-  // ── 整首响度：后台拉取并解码整个音频再测量 ──
+  // ── 音量均衡状态订阅（整首响度由该模块测量并缓存） ──
   useEffect(() => {
-    if (!active || !audio) return;
-    const key = `${props.songId}|${audio.currentSrc || audio.src}`;
-    const cached = trackLoudCache.get(key);
-    if (cached) {
-      setTrackLoud(cached);
-      trackLoudRef.current = cached;
-      return;
-    }
-    const ctrl = new AbortController();
-    const rate = getAudioContext()?.sampleRate ?? 48000;
-    const timer = window.setTimeout(() => {
-      const url = audio.currentSrc || audio.src;
-      if (!url) return;
-      void measureTrackLoudness(url, rate, ctrl.signal)
-        .then((res) => {
-          if (ctrl.signal.aborted || !res) return;
-          trackLoudCache.set(key, res);
-          setTrackLoud(res);
-          trackLoudRef.current = res;
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => {
-      ctrl.abort();
-      window.clearTimeout(timer);
-    };
-  }, [active, audio, props.songId]);
+    setNorm(getLoudnessNormalizeState());
+    return subscribeLoudnessNormalize(setNorm);
+  }, []);
+  // 进入分析样式且当前曲目还没测出整首响度时，请求后台测一次（即使均衡关闭）
+  useEffect(() => {
+    if (!active) return;
+    ensureTrackLoudness();
+  }, [active, props.songId]);
 
   // ── 主循环：步进 + 绘制（每帧只改画布和文本节点，不重建 React 树） ──
   useEffect(() => {
@@ -692,10 +674,10 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
             v.clips++;
             v.clipAt = now;
           }
-          const tl2 = trackLoudRef.current;
-          v.songOK = !!tl2;
-          if (tl2) {
-            v.songLUFS = tl2.lufs;
+          const tl2 = normRef.current;
+          v.songOK = tl2.known && tl2.lufs != null;
+          if (v.songOK) {
+            v.songLUFS = tl2.lufs as number;
             v.songGain = tl2.gainDb;
           }
           if (engine) {
@@ -1152,10 +1134,10 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
   if (bitrate > 0) {
     chips.push(`${Math.round(bitrate / 1000)} kbps`);
   }
-  if (trackLoud) {
-    let t = `整首 ${trackLoud.lufs.toFixed(1)} LUFS`;
-    if (Math.abs(trackLoud.gainDb) >= 0.05) {
-      t += ` · 均衡 ${trackLoud.gainDb >= 0 ? "+" : ""}${trackLoud.gainDb.toFixed(1)} dB`;
+  if (norm.known && norm.lufs != null) {
+    let t = `整首 ${norm.lufs.toFixed(1)} LUFS`;
+    if (Math.abs(norm.gainDb) >= 0.05) {
+      t += ` · 均衡 ${norm.gainDb >= 0 ? "+" : ""}${norm.gainDb.toFixed(1)} dB`;
     }
     chips.push(t);
   }
@@ -1367,6 +1349,31 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
               >
                 正在播放
               </span>
+              <button
+                type="button"
+                aria-pressed={norm.enabled}
+                title="音量均衡：按每首歌的整首响度自动调整增益（对齐 -18 LUFS 再 +4 dB，且不超过峰值防削波），让每首歌听起来一样响"
+                onClick={() => useMusicStore.getState().setLoudnessNormalize(!norm.enabled)}
+                style={{
+                  flexShrink: 0,
+                  padding: "4px 8px",
+                  borderRadius: 6,
+                  border: "none",
+                  cursor: "pointer",
+                  background: norm.enabled ? accentCss : "rgba(255,255,255,0.1)",
+                  color: norm.enabled ? "#fff" : "rgba(255,255,255,0.6)",
+                  fontSize: fsS(12.5),
+                  fontWeight: 600,
+                  lineHeight: 1.2,
+                  whiteSpace: "nowrap",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                音量均衡 · {norm.enabled ? "开" : "关"}
+                {norm.enabled && norm.known && Math.abs(norm.gainDb) >= 0.05
+                  ? ` ${norm.gainDb >= 0 ? "+" : ""}${norm.gainDb.toFixed(1)} dB`
+                  : ""}
+              </button>
               <div
                 style={{
                   flex: 1,

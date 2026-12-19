@@ -1306,8 +1306,32 @@ export interface TrackLoudness {
   peak: number;
 }
 
-const TRACK_LOUD_REF = -18.0;
-const TRACK_PREAMP = 4.0;
+export const TRACK_LOUD_REF = -18.0;
+export const TRACK_PREAMP = 4.0;
+/** 未知响度（尚未测量、无缓存）时假定的增益 dB：与 cloudy 的 unknownGain 一致 */
+export const TRACK_UNKNOWN_GAIN = -8.0;
+
+/**
+ * 把一首歌的整首响度换算成均衡增益（线性倍数）：对齐到 -18 LUFS（ReplayGain 2），
+ * 再 +4 dB 预增益抬到接近其他播放器的响度，且不超过 1/峰值 以免削波。
+ * 对应 cloudy 的 loudGain()。lufs 为 null 时按未知响度（-8 dB → 约 -4 dB）处理。
+ */
+export function loudGainFor(lufs: number | null, peak: number): number {
+  const gainDb = (lufs == null ? TRACK_UNKNOWN_GAIN : TRACK_LOUD_REF - lufs) + TRACK_PREAMP;
+  let g = Math.pow(10, gainDb / 20);
+  if (peak > 0) g = Math.min(g, 1 / peak);
+  return g;
+}
+
+/** 均衡增益（dB）→ 线性倍数 */
+export function dbToGain(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+/** 线性倍数 → dB */
+export function gainToDb(g: number): number {
+  return g > 0 ? 20 * Math.log10(g) : -120;
+}
 
 /**
  * 拉取并解码整首音频，按 ITU-R BS.1770-4 / EBU R128 计算积分响度与峰值。
@@ -1411,8 +1435,7 @@ async function loudnessOfBuffer(buf: AudioBuffer, signal?: AbortSignal): Promise
   }
   if (cnt === 0) return null;
   const lufs = lufsOf(acc / cnt);
-  let g = Math.pow(10, (TRACK_LOUD_REF - lufs + TRACK_PREAMP) / 20);
-  if (peak > 0) g = Math.min(g, 1 / peak);
+  const g = loudGainFor(lufs, peak);
   const gainDb = 20 * Math.log10(g);
   return { lufs, gainDb, peak };
 }

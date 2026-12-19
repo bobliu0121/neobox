@@ -28,6 +28,7 @@ import type {
 import { buildKaraokeLines } from "@/lib/karaoke-lyrics";
 import { store } from "@/lib/store";
 import { ensureAudioContextActive } from "@/lib/audio-spectrum";
+import { configureLoudnessNormalize, onTrackStarted } from "@/lib/loudness-normalize";
 import {
   MAX_PERSIST_HISTORY,
   nbmusicLinkFromSong,
@@ -128,6 +129,8 @@ interface MusicState {
   duration: number;
   volume: number;
   prevVolume: number;
+  /** 音量均衡（按每首歌的整首响度自动调整增益，移植自 cloudy 的 loudness normalization） */
+  loudnessNormalize: boolean;
   playMode: PlayMode;
   playQueue: Song[];
   currentIndex: number;
@@ -329,6 +332,7 @@ interface MusicState {
   prevTrack: () => void;
   seekTo: (time: number) => void;
   setVolume: (v: number) => void;
+  setLoudnessNormalize: (on: boolean) => void;
   togglePlayMode: () => void;
   /** 开始看广告解锁 VIP 歌曲（倒计时后自动重试播放） */
   startAdUnlock: () => void;
@@ -1275,6 +1279,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   duration: 0,
   volume: 0.7,
   prevVolume: 0.7,
+  loudnessNormalize: true,
   playMode: "list",
   singleLoopOnly: false,
   playQueue: [],
@@ -1679,6 +1684,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         if (audio) audio.volume = vol;
       }
       persistedVolumeLoaded = true;
+      const normalizeOn = await store.get<boolean>("loudnessNormalize");
+      if (normalizeOn != null) {
+        set({ loudnessNormalize: normalizeOn });
+        configureLoudnessNormalize(normalizeOn, get().audioRef);
+      }
       if (mode) set({ playMode: mode });
       if (quality) set({ playbackQuality: quality });
       if (fontSize != null) set({ lyricsFontSize: fontSize });
@@ -2453,6 +2463,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               // 代理会给平台直链补 Referer/Cookie；汽水的 file:// 由同一函数转成 asset 协议
               audio.src = await getProxyAudioUrl(result.url, state.proxyPort);
               audio.volume = get().volume;
+              onTrackStarted(audio, song, audio.src);
               await audio.play();
               if (mySeq !== playSongSeq) return;
               set({
@@ -2517,6 +2528,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         audio.src = audioUrl;
         // 使用 await 后的最新音量：冷启动时音量可能在本次 playSong 等待期间才从磁盘恢复
         audio.volume = get().volume;
+        onTrackStarted(audio, song, audioUrl);
         try {
           await audio.play();
           if (mySeq !== playSongSeq) return;
@@ -2622,6 +2634,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
 
       audio.src = audioUrl;
       audio.volume = get().volume;
+      onTrackStarted(audio, song, audioUrl);
       await audio.play();
 
       if (mySeq !== playSongSeq) return;
@@ -2793,6 +2806,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             if (localPath) {
               audioRef.src = convertFileSrc(localPath);
               audioRef.currentTime = savedTime;
+              onTrackStarted(audioRef, song, audioRef.src);
               try {
                 await audioRef.play();
                 set({ isPlaying: true });
@@ -2844,6 +2858,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
               audioRef.src = audioUrl;
               audioRef.currentTime = savedTime;
+              onTrackStarted(audioRef, song, audioUrl);
               await audioRef.play();
               set({ isPlaying: true });
               return;
@@ -3026,6 +3041,12 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
   },
 
+  setLoudnessNormalize: (on) => {
+    set({ loudnessNormalize: on });
+    configureLoudnessNormalize(on, get().audioRef);
+    getStore().then((s) => s.set("loudnessNormalize", on).then(() => s.save()));
+  },
+
   startAdUnlock: () => {
     const song = get().adUnlockSong;
     if (!song) return;
@@ -3157,6 +3178,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           const wasPlaying = state.isPlaying;
           const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
           state.audioRef.src = audioUrl;
+          onTrackStarted(state.audioRef, state.currentSong, audioUrl);
           state.audioRef.currentTime = resumeAt;
           if (wasPlaying) state.audioRef.play().catch(() => {});
           set({ currentQuality: qualityLabel(result.quality), currentBitrate: result.br });
@@ -3225,6 +3247,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       if (audio) {
         audio.src = convertFileSrc(result.playPath);
         audio.volume = get().volume;
+        onTrackStarted(audio, song, audio.src);
         const resume = () => {
           try {
             audio.currentTime = resumeAt;
