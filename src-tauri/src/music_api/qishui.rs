@@ -2629,5 +2629,6 @@ pub async fn qishui_lyric(app: AppHandle, id: String) -> Result<Lyrics, String> 
         translation,
         roma: None,
         yrc: if yrc.is_empty() { None } else { Some(yrc) },
+        yrc_right: None,
     })
 }

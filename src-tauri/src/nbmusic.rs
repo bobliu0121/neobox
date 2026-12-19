@@ -13,6 +13,7 @@ use crate::matroska::{
     parse_subtitle_import_events, prepare_audio, read_float, read_uint, read_vint_id,
     read_vint_size,
 };
+use crate::music_api::models::Lyrics;
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2918,22 +2919,13 @@ pub fn extract_playable_audio(
             }
         }
         let demux = demux_nbmusic_subtitles(path)?;
-        let lrc_path = cache_dir.join(format!("{cache_key}.lyrics-v3.lrc"));
-        if !lrc_path.is_file() {
-            let lrc = if dual {
-                dual_subtitle_lrc(&demux)
-            } else {
-                demux
-                    .audio_tracks
-                    .iter()
-                    .find(|track| track.default)
-                    .or_else(|| demux.audio_tracks.first())
-                    .and_then(|track| pick_subtitle(&demux, track))
-                    .map(|subtitle| subtitle_lrc_from_cues(&subtitle.cues))
-                    .unwrap_or_default()
-            };
-            if !lrc.is_empty() {
-                let _ = std::fs::write(&lrc_path, lrc);
+        let lyrics_path = cache_dir.join(format!("{cache_key}.lyrics-v4.json"));
+        if !lyrics_path.is_file() {
+            let lyrics = default_playback_lyrics(&demux);
+            if !lyrics.lyric.is_empty() || lyrics.yrc.is_some() {
+                if let Ok(json) = serde_json::to_string(&lyrics) {
+                    let _ = std::fs::write(&lyrics_path, json);
+                }
             }
         }
         let cover_path = match cached_cover(&cover_cache_dir(), cache_key) {
@@ -2968,15 +2960,14 @@ pub fn extract_playable_audio(
         .ok_or_else(|| ".nbmusic 没有可用音频轨".to_string())?;
 
     let dual_pair = dual_audio_tracks(&demux);
-    let lrc = if dual_pair.is_some() {
-        dual_subtitle_lrc(&demux)
-    } else {
-        pick_subtitle(&demux, audio)
-            .map(|subtitle| subtitle_lrc_from_cues(&subtitle.cues))
-            .unwrap_or_default()
-    };
-    if !lrc.is_empty() {
-        let _ = std::fs::write(cache_dir.join(format!("{cache_key}.lyrics-v3.lrc")), lrc);
+    let default_lyrics = default_playback_lyrics(&demux);
+    if !default_lyrics.lyric.is_empty() || default_lyrics.yrc.is_some() {
+        if let Ok(json) = serde_json::to_string(&default_lyrics) {
+            let _ = std::fs::write(
+                cache_dir.join(format!("{cache_key}.lyrics-v4.json")),
+                json,
+            );
+        }
     }
 
     // 双轨工程：把两条音轨分别解成 PCM，再合成为一个立体声文件，
@@ -3046,15 +3037,19 @@ pub fn list_audio_tracks(path: &str) -> Result<Vec<NbmusicAudioTrackOption>, Str
 pub struct NbmusicTrackPlayback {
     pub play_path: String,
     pub duration_ms: u64,
-    pub lyrics: String,
+    /// LRC 行级歌词 + YRC 逐字歌词（来自字幕轨的 chars 逐字时间）
+    pub lyrics: Lyrics,
     /// 实际播放的音轨序号；null 表示双声道混音/默认轨
     pub track_index: Option<usize>,
 }
 
-/// 单条音轨对应的字幕：优先按 dualSide 标记找同侧字幕轨；
+/// 取指定音轨对应的字幕轨：优先按 dualSide 标记找同侧字幕轨；
 /// 旧文件没有 dualSide 时，按该音轨在左右对中的位置对应字幕轨顺序
 /// （两条字幕轨都是 roles=[original]、语言一致，否则会一律取到左侧字幕）。
-fn single_track_lrc(demux: &NbmusicDemux, track: &DemuxAudioTrack) -> String {
+fn single_track_subtitle<'a>(
+    demux: &'a NbmusicDemux,
+    track: &DemuxAudioTrack,
+) -> Option<&'a DemuxSubtitleTrack> {
     let side = track.dual_role.as_deref();
     let by_side = side.and_then(|side| {
         demux
@@ -3079,7 +3074,7 @@ fn single_track_lrc(demux: &NbmusicDemux, track: &DemuxAudioTrack) -> String {
     } else {
         None
     };
-    let chosen = by_side
+    by_side
         .or(by_order)
         .or_else(|| pick_subtitle(demux, track))
         .or_else(|| {
@@ -3087,9 +3082,30 @@ fn single_track_lrc(demux: &NbmusicDemux, track: &DemuxAudioTrack) -> String {
                 .subtitle_tracks
                 .iter()
                 .find(|subtitle| !subtitle.cues.is_empty())
-        });
-    chosen
-        .map(|subtitle| subtitle_lrc_from_cues(&subtitle.cues))
+        })
+}
+
+/// 单条音轨对应的播放歌词（LRC + 字幕轨里的逐字 YRC）。
+fn single_track_lyrics(demux: &NbmusicDemux, track: &DemuxAudioTrack) -> Lyrics {
+    single_track_subtitle(demux, track)
+        .map(|subtitle| subtitle_track_lyrics(&subtitle.cues))
+        .unwrap_or_default()
+}
+
+/// 不指定音轨（默认播放）时的歌词：双声道工程取左右混音歌词，否则取默认音轨。
+fn default_playback_lyrics(demux: &NbmusicDemux) -> Lyrics {
+    if dual_audio_tracks(demux).is_some() {
+        let lyrics = dual_mix_lyrics(demux);
+        if !lyrics.lyric.is_empty() || lyrics.yrc.is_some() {
+            return lyrics;
+        }
+    }
+    demux
+        .audio_tracks
+        .iter()
+        .find(|track| track.default)
+        .or_else(|| demux.audio_tracks.first())
+        .map(|track| single_track_lyrics(demux, track))
         .unwrap_or_default()
 }
 
@@ -3121,21 +3137,9 @@ pub fn prepare_track_playback(
             Some(index) => demux
                 .audio_tracks
                 .get(index)
-                .map(|track| single_track_lrc(&demux, track))
+                .map(|track| single_track_lyrics(&demux, track))
                 .unwrap_or_default(),
-            None => {
-                if dual_audio_tracks(&demux).is_some() {
-                    dual_subtitle_lrc(&demux)
-                } else {
-                    demux
-                        .audio_tracks
-                        .iter()
-                        .find(|track| track.default)
-                        .or_else(|| demux.audio_tracks.first())
-                        .map(|track| single_track_lrc(&demux, track))
-                        .unwrap_or_default()
-                }
-            }
+            None => default_playback_lyrics(&demux),
         };
         return Ok(NbmusicTrackPlayback {
             play_path: playable.to_string_lossy().to_string(),
@@ -3166,7 +3170,7 @@ pub fn prepare_track_playback(
             Ok(NbmusicTrackPlayback {
                 play_path: playable.to_string_lossy().to_string(),
                 duration_ms: demux.duration_ms,
-                lyrics: single_track_lrc(&demux, track),
+                lyrics: single_track_lyrics(&demux, track),
                 track_index: Some(index),
             })
         }
@@ -3174,7 +3178,7 @@ pub fn prepare_track_playback(
             let (playable, lyrics) = if dual_audio_tracks(&demux).is_some() {
                 (
                     build_dual_stereo_playable(&demux, cache_dir, cache_key)?,
-                    dual_subtitle_lrc(&demux),
+                    dual_mix_lyrics(&demux),
                 )
             } else {
                 let track = demux
@@ -3185,7 +3189,7 @@ pub fn prepare_track_playback(
                     .ok_or_else(|| ".nbmusic 没有可用音频轨".to_string())?;
                 (
                     write_track_playable(track, demux.duration_ms, cache_dir, cache_key, true)?,
-                    single_track_lrc(&demux, track),
+                    single_track_lyrics(&demux, track),
                 )
             };
             Ok(NbmusicTrackPlayback {
@@ -3606,26 +3610,132 @@ fn dual_subtitle_lrc(demux: &NbmusicDemux) -> String {
     }
 }
 
-pub fn subtitle_lrc_from_path(path: &str) -> Result<String, String> {
-    let demux = demux_nbmusic_subtitles(path)?;
-    if dual_audio_tracks(&demux).is_some() {
-        let lrc = dual_subtitle_lrc(&demux);
-        if !lrc.is_empty() {
-            return Ok(lrc);
+/// 字幕轨是否带逐字时间（任一 Cue 有 chars）。
+fn cues_have_chars(cues: &[Cue]) -> bool {
+    cues.iter()
+        .any(|cue| cue.chars.iter().any(|span| !span.text.is_empty()))
+}
+
+/// 把含逐字时间（chars）的 Cue 转成 YRC 逐字歌词：
+/// `[行开始ms,行时长ms](字开始ms,字时长ms,0)字...`
+///
+/// 没有 chars、或 chars 拼出的正文与 `Cue.text` 对不上的行，退化为整行一个词，
+/// 保证正文原样显示（逐字高亮退化为整行进度）而不会丢行。
+fn subtitle_yrc_from_cues(cues: &[Cue]) -> String {
+    let mut out = String::new();
+    for cue in cues {
+        let line_start = cue.start_ms;
+        let line_dur = cue.end_ms.saturating_sub(cue.start_ms).max(1);
+        let line_text = cue
+            .text
+            .replace('\r', "")
+            .replace('\n', " ");
+        let line_text = line_text.trim();
+        if line_text.is_empty() {
+            continue;
         }
+        let mut body = String::new();
+        let mut joined = String::new();
+        for span in &cue.chars {
+            let text = span.text.replace('\r', "").replace('\n', " ");
+            if text.is_empty() {
+                continue;
+            }
+            let dur = span.end_ms.saturating_sub(span.start_ms).max(1);
+            body.push_str(&format!("({},{},0){}", span.start_ms, dur, text));
+            joined.push_str(&text);
+        }
+        let body = if joined.trim() == line_text {
+            body
+        } else {
+            format!("({},{},0){}", line_start, line_dur, line_text)
+        };
+        out.push_str(&format!("[{},{}]{}\n", line_start, line_dur, body));
     }
-    let audio = demux
-        .audio_tracks
+    out
+}
+
+/// Cue 内联翻译 → 行级 LRC（供 YRC 逐字歌词分支按时间匹配翻译）。
+fn subtitle_translation_lrc_from_cues(cues: &[Cue]) -> Option<String> {
+    let events: Vec<crate::matroska::SubtitleEvent> = cues
         .iter()
-        .find(|track| track.default)
-        .or_else(|| demux.audio_tracks.first());
-    let subtitle = audio
-        .and_then(|audio| pick_subtitle(&demux, audio))
-        .or_else(|| demux.subtitle_tracks.iter().find(|track| !track.cues.is_empty()));
-    let Some(subtitle) = subtitle else {
-        return Ok(String::new());
-    };
-    Ok(subtitle_lrc_from_cues(&subtitle.cues))
+        .filter_map(|cue| {
+            let text = cue
+                .translations
+                .iter()
+                .find(|item| !item.text.trim().is_empty())?
+                .text
+                .trim()
+                .to_string();
+            Some(crate::matroska::SubtitleEvent {
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                text,
+            })
+        })
+        .collect();
+    if events.is_empty() {
+        return None;
+    }
+    let lrc = crate::matroska::subtitle_lrc_from_events(&events);
+    if lrc.trim().is_empty() {
+        None
+    } else {
+        Some(lrc)
+    }
+}
+
+/// 单条字幕轨 Cue → 播放器歌词（LRC 行级 + 有逐字时间时的 YRC）。
+fn subtitle_track_lyrics(cues: &[Cue]) -> Lyrics {
+    let lyric = subtitle_lrc_from_cues(cues);
+    if !cues_have_chars(cues) {
+        return Lyrics {
+            lyric,
+            ..Default::default()
+        };
+    }
+    Lyrics {
+        lyric,
+        translation: subtitle_translation_lrc_from_cues(cues),
+        yrc: Some(subtitle_yrc_from_cues(cues)),
+        ..Default::default()
+    }
+}
+
+/// 双声道工程混音播放的歌词：左右声道字幕同时给出行级 LRC（旧行为）
+/// 与两侧各自的逐字 YRC（左侧 yrc / 右侧 yrcRight）。
+fn dual_mix_lyrics(demux: &NbmusicDemux) -> Lyrics {
+    let tracks = dual_subtitle_tracks(demux);
+    if tracks.len() < 2 {
+        return tracks
+            .first()
+            .map(|track| subtitle_track_lyrics(&track.cues))
+            .unwrap_or_default();
+    }
+    let lyric = dual_subtitle_lrc(demux);
+    if !cues_have_chars(&tracks[0].cues) && !cues_have_chars(&tracks[1].cues) {
+        return Lyrics {
+            lyric,
+            ..Default::default()
+        };
+    }
+    Lyrics {
+        lyric,
+        translation: None,
+        roma: None,
+        yrc: Some(subtitle_yrc_from_cues(&tracks[0].cues)),
+        yrc_right: Some(subtitle_yrc_from_cues(&tracks[1].cues)),
+    }
+}
+
+/// 左侧/右侧（或默认）字幕轨对应的播放歌词。
+pub fn subtitle_lyrics_from_path(path: &str) -> Result<Lyrics, String> {
+    let demux = demux_nbmusic_subtitles(path)?;
+    Ok(default_playback_lyrics(&demux))
+}
+
+pub fn subtitle_lrc_from_path(path: &str) -> Result<String, String> {
+    Ok(subtitle_lyrics_from_path(path)?.lyric)
 }
 
 pub fn extract_cover_to_cache(
@@ -5267,11 +5377,11 @@ mod tests {
         let prepared = prepare_track_playback(&path, &play_dir, "casetrack", None).unwrap();
         assert!(Path::new(&prepared.play_path).is_file());
         assert_eq!(prepared.duration_ms, 1500);
-        assert!(!prepared.lyrics.is_empty());
+        assert!(!prepared.lyrics.lyric.is_empty());
         let track_stamp = std::fs::metadata(&prepared.play_path).unwrap().modified().unwrap();
         let prepared_again = prepare_track_playback(&path, &play_dir, "casetrack", None).unwrap();
         assert_eq!(prepared.play_path, prepared_again.play_path);
-        assert_eq!(prepared.lyrics, prepared_again.lyrics);
+        assert_eq!(prepared.lyrics.lyric, prepared_again.lyrics.lyric);
         assert_eq!(
             track_stamp,
             std::fs::metadata(&prepared_again.play_path)
@@ -5288,5 +5398,46 @@ mod tests {
         assert_eq!(project.audio_tracks[0].path, project_again.audio_tracks[0].path);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_yrc_keeps_char_timings() {
+        let cues = vec![
+            Cue {
+                start_ms: 1000,
+                end_ms: 2000,
+                text: "你好".to_string(),
+                chars: vec![
+                    CharSpan {
+                        text: "你".to_string(),
+                        start_ms: 1100,
+                        end_ms: 1400,
+                        ..Default::default()
+                    },
+                    CharSpan {
+                        text: "好".to_string(),
+                        start_ms: 1400,
+                        end_ms: 1800,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Cue {
+                start_ms: 2100,
+                end_ms: 2600,
+                text: "整行".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert!(cues_have_chars(&cues));
+        let yrc = subtitle_yrc_from_cues(&cues);
+        assert!(yrc.contains("[1000,1000](1100,300,0)你(1400,400,0)好"), "{yrc}");
+        // 没有 chars 的行退化为整行一个词，不能丢行
+        assert!(yrc.contains("[2100,500](2100,500,0)整行"), "{yrc}");
+
+        let lyrics = subtitle_track_lyrics(&cues);
+        assert!(lyrics.yrc.is_some());
+        assert!(lyrics.lyric.contains("你好") && lyrics.lyric.contains("整行"));
     }
 }

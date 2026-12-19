@@ -28,7 +28,9 @@ export function parseYrc(yrcText: string): KaraokeLine[] {
     const body = lineMatch[3] || "";
 
     // 匹配每个词: (startMs,durMs,0)text
-    const wordRegex = /\((\d+),(\d+),\d+\)([^()]*)/g;
+    // 词文本允许包含普通括号（只把形如 (数字,数字,数字) 的元组当作下一个词的开始），
+    // 避免歌词正文含英文括号时被 [^()]* 截断。
+    const wordRegex = /\((\d+),(\d+),\d+\)((?:(?!\(\d+,\d+,\d+\)).)*)/g;
     const words: LyricWord[] = [];
     let fullText = "";
     let wm: RegExpExecArray | null;
@@ -337,8 +339,40 @@ export function buildKaraokeLines(lyrics: Lyrics | null | undefined): KaraokeLin
   if (lyrics.yrc) {
     const yrcLines = parseYrc(lyrics.yrc);
     if (yrcLines.length > 0) {
-      // 尝试合并翻译
-      if (lyrics.translation) {
+      if (lyrics.yrcRight) {
+        // .nbmusic 双声道逐字：左侧 yrc 为主行，右侧 yrcRight 为右声道字幕（translation + rightWords）。
+        // 两侧行起始时间来自同一个 Cue，按时间就近配对；配不上的行退化为单列显示。
+        const rightLines = parseYrc(lyrics.yrcRight);
+        if (rightLines.length > 0) {
+          const used = new Set<number>();
+          for (const line of yrcLines) {
+            let bestIdx = -1;
+            let bestDiff = Infinity;
+            for (let i = 0; i < rightLines.length; i++) {
+              if (used.has(i)) continue;
+              const diff = Math.abs(rightLines[i].time - line.time);
+              if (diff < bestDiff) {
+                bestDiff = diff;
+                bestIdx = i;
+              }
+            }
+            if (bestIdx >= 0 && bestDiff <= 0.05) {
+              used.add(bestIdx);
+              const right = rightLines[bestIdx];
+              line.dual = true;
+              line.translation = right.text;
+              line.rightWords = right.words;
+              if (right.time < line.time) line.time = right.time;
+              if (right.words && right.words.length > 0) {
+                const lastWord = right.words[right.words.length - 1];
+                const rightEnd = lastWord.t + lastWord.d;
+                if (rightEnd > line.time + line.duration) line.duration = rightEnd - line.time;
+              }
+            }
+          }
+        }
+      } else if (lyrics.translation) {
+        // 尝试合并翻译
         const transMap = new Map<number, string>();
         for (const line of lyrics.translation.split("\n")) {
           const match = line.match(/\[(\d+):(\d+(?:\.\d+)?)\]/);

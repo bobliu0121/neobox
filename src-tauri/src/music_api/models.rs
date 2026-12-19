@@ -137,6 +137,9 @@ pub struct Lyrics {
     pub roma: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yrc: Option<String>,
+    /// 双声道工程右声道的逐字歌词（YRC），仅 `.nbmusic` 双声道逐字字幕使用
+    #[serde(rename = "yrcRight", skip_serializing_if = "Option::is_none")]
+    pub yrc_right: Option<String>,
 }
 
 /// 评论

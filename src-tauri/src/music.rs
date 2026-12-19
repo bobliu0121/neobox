@@ -638,12 +638,18 @@ fn extract_container_audio(
     }
 }
 
-/// 从 Matroska 系容器读取内嵌字幕并转为 LRC。
-fn container_lyric_from_path(extension: &str, path: &str) -> Result<String, String> {
+/// 从 Matroska 系容器读取内嵌字幕并转为播放器歌词（LRC + 逐字 YRC）。
+fn container_lyrics_from_path(
+    extension: &str,
+    path: &str,
+) -> Result<crate::music_api::models::Lyrics, String> {
     if extension == "nbmusic" {
-        crate::nbmusic::subtitle_lrc_from_path(path)
+        crate::nbmusic::subtitle_lyrics_from_path(path)
     } else {
-        crate::matroska::subtitle_lrc_from_path(path)
+        Ok(crate::music_api::models::Lyrics {
+            lyric: crate::matroska::subtitle_lrc_from_path(path)?,
+            ..Default::default()
+        })
     }
 }
 
@@ -738,9 +744,10 @@ fn build_local_song_info(
         let effective_play_dir = if is_playlist { None } else { play_cache_dir };
         if let Some(play_dir) = effective_play_dir {
             let cache_key = playback_cache_key(path, &id);
-            // .nbmusic 的双声道字幕带专用标记，使用 v3 缓存避免复用旧版无标记 LRC。
+            // 歌词缓存与播放器读取保持一致：`.nbmusic` 是内含行级 LRC + 逐字 YRC 的
+            // v4 JSON，旧版 v3 LRC 丢掉了逐字时间；`.mka` 仍是行级 v2 LRC。
             let lyric_cache_name = if extension == "nbmusic" {
-                "lyrics-v3.lrc"
+                "lyrics-v4.json"
             } else {
                 "lyrics-v2.lrc"
             };
@@ -828,7 +835,7 @@ fn build_local_song_info(
                 None => match extract_container_audio(&extension, raw_path, play_dir, &cache_key) {
                     Ok((cached_path, container_cover, container_duration)) => {
                         play_path = cached_path;
-                        // 缓存名按格式区分（`.nbmusic` 是 lyrics-v3，双声道字幕带专用标记），
+                        // 缓存名按格式区分（`.nbmusic` 是 lyrics-v4.json，含逐字 YRC），
                         // 这里以前写死 v2，导致新保存的 `.nbmusic` 首次导入被判成「没有歌词」，
                         // 歌词面板要等播放时自愈一轮才出现。
                         if play_dir.join(format!("{cache_key}.{lyric_cache_name}")).is_file() {
@@ -1029,13 +1036,20 @@ fn find_local_lyric_path(audio_path: &Path) -> Option<PathBuf> {
 }
 
 /// 读取本地音频文件的歌词。
-/// 优先级：同目录同名 .lrc → 同名 .txt → MKA 内嵌字幕（转换为 LRC）。
-/// 返回原始歌词文本，若不存在返回空字符串。
+/// 优先级：同目录同名 .lrc → 同名 .txt → MKA/NBMusic 内嵌字幕。
+/// 返回 LRC 行级歌词 + YRC 逐字歌词（`.nbmusic` 字幕轨带 chars 逐字时间时），
+/// 不存在时返回空歌词。
 #[tauri::command]
-pub async fn get_local_lyric(app: AppHandle, path: String) -> Result<String, String> {
+pub async fn get_local_lyric(
+    app: AppHandle,
+    path: String,
+) -> Result<crate::music_api::models::Lyrics, String> {
     let audio_path = std::path::Path::new(&path);
     if let Some(candidate) = find_local_lyric_path(audio_path) {
-        return Ok(std::fs::read_to_string(&candidate).unwrap_or_default());
+        return Ok(crate::music_api::models::Lyrics {
+            lyric: std::fs::read_to_string(&candidate).unwrap_or_default(),
+            ..Default::default()
+        });
     }
 
     let extension = audio_path
@@ -1044,32 +1058,38 @@ pub async fn get_local_lyric(app: AppHandle, path: String) -> Result<String, Str
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
     if extension != "mka" && extension != "nbmusic" {
-        return Ok(String::new());
+        return Ok(crate::music_api::models::Lyrics::default());
     }
 
-    // MKA / NBMusic：优先读取导入时写好的字幕 LRC 缓存，避免每次切歌都解析整个容器
+    // MKA / NBMusic：优先读取导入时写好的歌词缓存，避免每次切歌都解析整个容器。
+    // 缓存改为 v4 JSON：旧版 v3 只存了行级 LRC，会把逐字时间丢掉。
     if let Ok(play_dir) = play_cache_dir(&app) {
         let id = std::fs::canonicalize(audio_path)
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_else(|_| path.clone());
         let cache_key = playback_cache_key(audio_path, &id);
-        let cache_name = if extension == "nbmusic" {
-            format!("{cache_key}.lyrics-v3.lrc")
-        } else {
-            format!("{cache_key}.lyrics-v2.lrc")
-        };
-        let cached_lrc = play_dir.join(cache_name);
-        if cached_lrc.is_file() {
-            return Ok(std::fs::read_to_string(&cached_lrc).unwrap_or_default());
+        let cache_name = format!("{cache_key}.lyrics-v4.json");
+        let cached = play_dir.join(cache_name);
+        if cached.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&cached) {
+                if let Ok(lyrics) =
+                    serde_json::from_str::<crate::music_api::models::Lyrics>(&raw)
+                {
+                    return Ok(lyrics);
+                }
+            }
         }
-        let lrc = container_lyric_from_path(&extension, &path)?;
-        if !lrc.is_empty() {
-            let _ = std::fs::write(&cached_lrc, &lrc);
+        let lyrics = container_lyrics_from_path(&extension, &path)?;
+        if !lyrics.lyric.is_empty() || lyrics.yrc.as_deref().map(|v| !v.is_empty()).unwrap_or(false)
+        {
+            if let Ok(json) = serde_json::to_string(&lyrics) {
+                let _ = std::fs::write(&cached, json);
+            }
         }
-        return Ok(lrc);
+        return Ok(lyrics);
     }
 
-    container_lyric_from_path(&extension, &path)
+    container_lyrics_from_path(&extension, &path)
 }
 
 /// 封面自愈检查请求项：id 为歌曲唯一标识（决定缓存文件名），path 为音频绝对路径，

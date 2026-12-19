@@ -67,7 +67,8 @@ export interface NbmusicAudioTrackOption {
 interface NbmusicTrackPlaybackPayload {
   playPath: string;
   durationMs: number;
-  lyrics: string;
+  /** LRC 行级歌词 + YRC 逐字歌词（来自 .nbmusic 字幕轨的 chars 逐字时间） */
+  lyrics: Lyrics;
   trackIndex: number | null;
 }
 
@@ -3202,7 +3203,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         path: rawPath,
         trackIndex,
       });
-      const trackLyrics: Lyrics | null = result.lyrics.trim() ? { lyric: result.lyrics } : null;
+      const hasTrackLyrics = Boolean(
+        result.lyrics
+        && ((result.lyrics.lyric && result.lyrics.lyric.trim()) || (result.lyrics.yrc && result.lyrics.yrc.trim())),
+      );
+      const trackLyrics: Lyrics | null = hasTrackLyrics ? result.lyrics : null;
       // 只改当前歌曲的播放路径：不写入本地曲库，避免把临时选择持久化成默认音轨
       set((st) => ({
         currentSong:
@@ -4177,10 +4182,12 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       try {
         let hasLyric = false;
         if (localPath) {
-          const lrcText = await invoke<string>("get_local_lyric", { path: localPath });
-          if (lrcText && lrcText.trim()) {
+          // 返回 LRC 行级歌词 + YRC 逐字歌词（.nbmusic 字幕轨带 chars 时），
+          // 播放器 buildKaraokeLines 会优先用 YRC 做逐字高亮
+          const localLyrics = await invoke<Lyrics>("get_local_lyric", { path: localPath });
+          if (localLyrics && ((localLyrics.lyric && localLyrics.lyric.trim()) || (localLyrics.yrc && localLyrics.yrc.trim()))) {
             hasLyric = true;
-            set({ currentLyrics: { lyric: lrcText }, currentLyricsSongId: song.id });
+            set({ currentLyrics: localLyrics, currentLyricsSongId: song.id });
             // 歌词到位后立刻补推（同上：暂停状态无 timeupdate，手机端等不到）
             notifyLyricsAndOverlays();
           }

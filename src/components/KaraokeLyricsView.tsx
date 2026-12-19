@@ -231,9 +231,10 @@ function KaraokeLyricsViewInner({
                   ...line,
                   text: dualRight,
                   translation: undefined,
-                  words: undefined,
+                  // 右侧若带逐字数据（.nbmusic 右声道逐字字幕）同样做逐字高亮
+                  words: line.rightWords,
                   charCount: Math.max(1, dualRight.length),
-                  hasKaraoke: false,
+                  hasKaraoke: Boolean(line.rightWords && line.rightWords.length > 0),
                 }
               : null;
             return (

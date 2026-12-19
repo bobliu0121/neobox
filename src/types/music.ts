@@ -108,6 +108,8 @@ export interface Lyrics {
   translation?: string;
   roma?: string;
   yrc?: string; // YRC 逐字歌词
+  /** 双声道工程右声道字幕的 YRC 逐字歌词（仅 .nbmusic 双声道逐字字幕） */
+  yrcRight?: string;
 }
 
 /** `.nbmusic` 在线链接模式：只记录平台歌曲身份，播放时按平台重新取流 */
@@ -166,6 +168,8 @@ export interface KaraokeLine {
   /** 双声道工程：text 为左声道字幕，translation 为右声道字幕 */
   dual?: boolean;
   words?: LyricWord[];   // 逐词数据（有 YRC 时存在）
+  /** 双声道右声道的逐词数据（与 yrcRight 对应） */
+  rightWords?: LyricWord[];
   charCount: number;     // 字符数
   hasKaraoke: boolean;   // 是否有逐字数据
 }

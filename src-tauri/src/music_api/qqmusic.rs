@@ -1370,6 +1370,7 @@ pub async fn lyric(mid: &str, id: &str, cookie: &str) -> Result<Lyrics, String> 
         translation: if trans_text.is_empty() { None } else { Some(trans_text) },
         roma: if roma_text.is_empty() { None } else { Some(roma_text) },
         yrc: if qrc_text.is_empty() { None } else { Some(qrc_text) },
+        yrc_right: None,
     })
 }
 

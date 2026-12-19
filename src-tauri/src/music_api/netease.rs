@@ -1017,6 +1017,7 @@ pub async fn lyric(id: &str, cookie: &str) -> Result<Lyrics, String> {
         translation,
         roma,
         yrc,
+        yrc_right: None,
     })
 }
 
