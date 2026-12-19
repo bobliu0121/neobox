@@ -17,7 +17,10 @@ import { useDesktopLyricsSync } from "@/hooks/useDesktopLyricsSync";
 import type { ControlAction } from "@/hooks/useDesktopLyricsSync";
 import { LyricsCanvas } from "@/components/desktop-lyrics/LyricsCanvas";
 import { LyricsControlBar } from "@/components/desktop-lyrics/LyricsControlBar";
-import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
+import {
+  isTouchCompatMouseEvent,
+  useTouchDragWindow,
+} from "@/hooks/use-touch-drag-window";
 import {
   startDragging,
   setIgnoreCursorEvents,
@@ -213,6 +216,8 @@ export default function DesktopLyricsPage() {
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
       if (isLockedRef.current) return;
+      // 触摸结束后补发的兼容 mousedown 不应再走原生拖动（触摸由 useTouchDragWindow 接管）
+      if (isTouchCompatMouseEvent(e)) return;
       // 仅在非控制栏区域触发拖动
       // 控制栏内部会 stopPropagation，所以这里收到的都是背景区域
       startDragging();
@@ -249,6 +254,12 @@ export default function DesktopLyricsPage() {
   // 未锁定时由前端跟踪 pointer 位移直接移动窗口。
   const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow({
     enabled: () => !isLockedRef.current,
+    // 鼠标路径由 Rust 侧 WM_MOVING 钩子钳制在工作区内，触摸路径需做同样的钳制
+    clampToWorkArea: true,
+    // 触摸拖动结束后与鼠标路径一致：先钳制回工作区再保存位置
+    onDragEnd: () => {
+      void saveWindowPosition();
+    },
   });
 
   const containerStyle: React.CSSProperties = {

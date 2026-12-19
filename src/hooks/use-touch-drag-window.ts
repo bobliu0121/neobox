@@ -16,8 +16,8 @@
  *
  * 触摸路径不使用系统拖动循环，改为自行跟踪指针位移并直接 `setPosition`：
  *
- *   pointerdown（pointerType === "touch"）→ 记录手指坐标 + 窗口当前坐标
- *   pointermove → setPosition(起始窗口坐标 + 位移)
+ *   pointerdown（pointerType === "touch"）→ 记录手指屏幕坐标 + 窗口当前坐标
+ *   pointermove → setPosition(起始窗口坐标 + 累计位移)
  *   pointerup / pointercancel → 保存最终位置
  *
  * 鼠标路径保持原样（系统拖动循环，手感最佳），两条路互不干扰。
@@ -25,55 +25,165 @@
  * 监听挂在 window 上而不是元素上：手指拖出元素边界后仍要能继续收到事件，
  * 挂在元素上会在移出瞬间丢失 pointermove。
  *
+ * ## 为什么用 screenX/screenY 而不是 clientX/clientY（抽搐的根因）
+ *
+ * `clientX/clientY` 是**相对窗口客户区**的坐标。我们每帧移动窗口后，
+ * 窗口原点跟着变，下一条 pointermove 算出来的 clientX 就会突然变小/变大，
+ * 再拿它和起点 clientX 求差 → 目标位置被算回起点 → 窗口被甩回去；
+ * 紧接着下一条事件又把窗口甩回来……触摸输入在手指停住时仍会持续派发
+ * pointermove，于是形成「窗口原点移动 → client 坐标反向变化 → 位置回弹」
+ * 的负反馈振荡，表现为窗口贴着手指不停抽搐。
+ *
+ * `screenX/screenY` 是**屏幕坐标系**，与窗口自身位置无关，不会形成反馈环。
+ * 再乘 `devicePixelRatio` 换算成物理像素（`outerPosition` / `setPosition`
+ * 都是物理像素），并按事件逐次累加浮点位移，避免每帧取整漂移，
+ * 也兼容跨越不同缩放比例显示器的场景。
+ *
  * 性能：pointermove 频率可达 120Hz，这里用 requestAnimationFrame 合并到每帧
  * 一次 setPosition，避免高频 IPC 卡顿。
  */
 import { useCallback, useEffect, useRef } from "react";
-import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
+import {
+  availableMonitors,
+  getCurrentWindow,
+  PhysicalPosition,
+} from "@tauri-apps/api/window";
 
 export interface TouchDragOptions {
   /** 拖动结束回调最终窗口位置（物理像素），用于持久化 */
   onDragEnd?: (pos: { x: number; y: number }) => void;
   /** 返回 false 时忽略本次拖动（例如歌词锁定状态） */
   enabled?: () => boolean;
+  /**
+   * 是否把窗口限制在显示器工作区（排除任务栏）内。
+   * 桌面歌词窗在鼠标拖动时由 Rust 侧 WM_MOVING 钩子实时钳制，
+   * 触摸路径走 setPosition 绕过了该钩子，需要在这里做同样的钳制。
+   * 主窗口不设此项：允许像鼠标拖动一样把窗口的一部分拖出屏幕。
+   */
+  clampToWorkArea?: boolean;
 }
 
 interface DragState {
   pointerId: number;
-  startClientX: number;
-  startClientY: number;
+  startScreenX: number;
+  startScreenY: number;
+  lastScreenX: number;
+  lastScreenY: number;
   startWinX: number;
   startWinY: number;
-  lastWinX: number;
-  lastWinY: number;
+  /** 已累计的物理像素位移（浮点，避免逐帧取整产生漂移） */
+  offsetX: number;
+  offsetY: number;
+  /** 窗口尺寸（物理像素），仅钳制模式使用 */
+  winW: number;
+  winH: number;
+  /** 显示器工作区（物理像素），仅钳制模式使用 */
+  workAreas: WorkArea[];
   moved: boolean;
   rafId: number | null;
   pendingX: number;
   pendingY: number;
+  /** 最近一次已提交 setPosition 的位置（或起始位置），作为拖动结束时的最终位置 */
+  appliedX: number;
+  appliedY: number;
   /** 窗口初始位置是否已取到（异步 IPC 返回后置位） */
   ready: boolean;
+}
+
+interface WorkArea {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 }
 
 /** 超过这个位移（CSS 像素）才算拖动，用于区分点按 */
 const TOUCH_DRAG_THRESHOLD = 6;
 
+/** 找出包含指定点的工作区；不在任何工作区内时取最近的一个（与 MONITOR_DEFAULTTONEAREST 一致） */
+function workAreaAt(areas: WorkArea[], x: number, y: number): WorkArea | null {
+  let best: WorkArea | null = null;
+  let bestDist = Infinity;
+  for (const wa of areas) {
+    if (x >= wa.left && x < wa.right && y >= wa.top && y < wa.bottom) return wa;
+    const dx = x < wa.left ? wa.left - x : x >= wa.right ? x - wa.right + 1 : 0;
+    const dy = y < wa.top ? wa.top - y : y >= wa.bottom ? y - wa.bottom + 1 : 0;
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) {
+      bestDist = d;
+      best = wa;
+    }
+  }
+  return best;
+}
+
+/**
+ * 与 Rust 侧 `clamp_rect_to_work_area` 相同的跨屏钳制：
+ * 每条边都不得越过该边所在显示器的工作区边界，允许跨屏，保持窗口宽高不变。
+ */
+function clampToWorkAreas(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  areas: WorkArea[]
+): { x: number; y: number } {
+  if (areas.length === 0 || w <= 0 || h <= 0) return { x, y };
+  let left = x;
+  let top = y;
+  const right = x + w;
+  const bottom = y + h;
+  const cx = left + Math.floor(w / 2);
+  const cy = top + Math.floor(h / 2);
+
+  let wa = workAreaAt(areas, left, cy);
+  if (wa && left < wa.left) left = wa.left;
+
+  wa = workAreaAt(areas, right - 1, cy);
+  if (wa && right > wa.right) left = Math.min(left, wa.right - w);
+
+  wa = workAreaAt(areas, cx, top);
+  if (wa && top < wa.top) top = wa.top;
+
+  wa = workAreaAt(areas, cx, bottom - 1);
+  if (wa && bottom > wa.bottom) top = Math.min(top, wa.bottom - h);
+
+  return { x: left, y: top };
+}
+
+/**
+ * 判断某个鼠标事件是否是触摸结束后浏览器补发的「兼容鼠标事件」。
+ * 触摸拖窗走自实现路径；这类补发的 mousedown 若再触发原生拖动逻辑，
+ * 会以鼠标光标位置再拉一次窗口或进入无按键的系统拖动循环。
+ */
+export function isTouchCompatMouseEvent(e: { nativeEvent: Event }): boolean {
+  const caps = (
+    e.nativeEvent as Event & {
+      sourceCapabilities?: { firesTouchEvents?: boolean } | null;
+    }
+  ).sourceCapabilities;
+  return caps?.firesTouchEvents === true;
+}
+
 export function useTouchDragWindow(opts: TouchDragOptions = {}) {
-  const { onDragEnd, enabled } = opts;
+  const { onDragEnd, enabled, clampToWorkArea } = opts;
   const stateRef = useRef<DragState | null>(null);
   /** 当前挂在 window 上的事件处理器，供 detach 精确移除 */
   const handlersRef = useRef<{
     move: (e: Event) => void;
-    up: () => void;
-    cancel: () => void;
+    up: (e: Event) => void;
+    cancel: (e: Event) => void;
   } | null>(null);
   const win = getCurrentWindow();
 
   // 用 ref 保存最新回调，window 级监听器只注册一次即可拿到最新值
   const onDragEndRef = useRef(onDragEnd);
   const enabledRef = useRef(enabled);
+  const clampRef = useRef(clampToWorkArea);
   useEffect(() => {
     onDragEndRef.current = onDragEnd;
     enabledRef.current = enabled;
+    clampRef.current = clampToWorkArea;
   });
 
   /** 合并到每帧一次的窗口移动 */
@@ -84,8 +194,8 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       const s = stateRef.current;
       if (!s) return;
       s.rafId = null;
-      s.lastWinX = s.pendingX;
-      s.lastWinY = s.pendingY;
+      s.appliedX = s.pendingX;
+      s.appliedY = s.pendingY;
       win.setPosition(new PhysicalPosition(s.pendingX, s.pendingY)).catch(() => {});
     });
   }, [win]);
@@ -99,53 +209,114 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
     handlersRef.current = null;
   }, []);
 
+  /** 根据累计位移计算下一帧要设置的目标位置 */
+  const computeTarget = useCallback((st: DragState) => {
+    let x = Math.round(st.startWinX + st.offsetX);
+    let y = Math.round(st.startWinY + st.offsetY);
+    if (clampRef.current) {
+      const clamped = clampToWorkAreas(x, y, st.winW, st.winH, st.workAreas);
+      x = clamped.x;
+      y = clamped.y;
+    }
+    st.pendingX = x;
+    st.pendingY = y;
+  }, []);
+
   const onMove = useCallback(
     (e: PointerEvent) => {
       const st = stateRef.current;
       if (!st || e.pointerId !== st.pointerId) return;
-      // 窗口初始位置还没取到：记录不动，等 ready 后由下一次 pointermove 生效。
-      // 这个窗口通常只有一帧，不影响手感，但能避免用 0 坐标把窗口甩到左上角。
-      if (!st.ready) return;
+
+      // 屏幕坐标增量（CSS 像素）→ 物理像素；与窗口移动完全解耦，不会形成反馈环
+      const dpr = window.devicePixelRatio || 1;
+      const dxCss = e.screenX - st.lastScreenX;
+      const dyCss = e.screenY - st.lastScreenY;
+      st.lastScreenX = e.screenX;
+      st.lastScreenY = e.screenY;
+      if (dxCss === 0 && dyCss === 0) return;
       e.preventDefault();
-      const dx = e.clientX - st.startClientX;
-      const dy = e.clientY - st.startClientY;
+
+      // 窗口初始位置还没取到时也先累计位移，ready 后一并补上，不丢这一段行程
+      st.offsetX += dxCss * dpr;
+      st.offsetY += dyCss * dpr;
+
       if (!st.moved) {
-        if (Math.abs(dx) < TOUCH_DRAG_THRESHOLD && Math.abs(dy) < TOUCH_DRAG_THRESHOLD) return;
+        const totalCssX = e.screenX - st.startScreenX;
+        const totalCssY = e.screenY - st.startScreenY;
+        if (
+          Math.abs(totalCssX) < TOUCH_DRAG_THRESHOLD &&
+          Math.abs(totalCssY) < TOUCH_DRAG_THRESHOLD
+        ) {
+          return;
+        }
         st.moved = true;
       }
-      st.pendingX = Math.round(st.startWinX + dx);
-      st.pendingY = Math.round(st.startWinY + dy);
+      if (!st.ready) return;
+      computeTarget(st);
       scheduleMove();
     },
-    [scheduleMove]
+    [computeTarget, scheduleMove]
   );
 
-  const endDrag = useCallback((cancelled: boolean) => {
-    const st = stateRef.current;
-    if (!st) return;
-    if (st.rafId != null) {
-      cancelAnimationFrame(st.rafId);
-      st.rafId = null;
-    }
-    const moved = st.moved;
-    const finalPos = { x: st.lastWinX, y: st.lastWinY };
-    stateRef.current = null;
-    detach();
-    if (!cancelled && moved && onDragEndRef.current) onDragEndRef.current(finalPos);
+  const endDrag = useCallback(
+    (cancelled: boolean) => {
+      const st = stateRef.current;
+      if (!st) return;
+      if (st.rafId != null) {
+        cancelAnimationFrame(st.rafId);
+        st.rafId = null;
+      }
+      // 松手事件可能早于下一次 rAF：把还没提交的最后一帧补上，避免最终位置落后一帧
+      if (
+        st.moved &&
+        st.ready &&
+        (st.pendingX !== st.appliedX || st.pendingY !== st.appliedY)
+      ) {
+        st.appliedX = st.pendingX;
+        st.appliedY = st.pendingY;
+        win.setPosition(new PhysicalPosition(st.appliedX, st.appliedY)).catch(() => {});
+      }
+      const moved = st.moved;
+      const ready = st.ready;
+      const finalPos = { x: st.appliedX, y: st.appliedY };
+      stateRef.current = null;
+      detach();
+      // 还没拿到起始坐标就松手（ready=false）时窗口根本没动过，
+      // 不能用占位的 (0,0) 去覆盖调用方持久化的位置
+      if (!cancelled && moved && ready && onDragEndRef.current) {
+        onDragEndRef.current(finalPos);
+      }
 
-    // 拖动结束后拦掉紧随的 click，避免松手时误点到下面的按钮
-    if (moved) {
-      const block = (ev: Event) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-      };
-      window.addEventListener("click", block, { capture: true, once: true });
-      setTimeout(() => window.removeEventListener("click", block, { capture: true }), 400);
-    }
-  }, [detach]);
+      // 拖动结束后拦掉紧随的 click，避免松手时误点到下面的按钮
+      if (moved) {
+        const block = (ev: Event) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+        };
+        window.addEventListener("click", block, { capture: true, once: true });
+        setTimeout(() => window.removeEventListener("click", block, { capture: true }), 400);
+      }
+    },
+    [detach, win]
+  );
 
-  const onUp = useCallback(() => endDrag(false), [endDrag]);
-  const onCancel = useCallback(() => endDrag(true), [endDrag]);
+  const onUp = useCallback(
+    (e: PointerEvent) => {
+      const st = stateRef.current;
+      // 只认发起拖动的那根手指：第二根手指抬起不应结束第一根的拖动
+      if (!st || e.pointerId !== st.pointerId) return;
+      endDrag(false);
+    },
+    [endDrag]
+  );
+  const onCancel = useCallback(
+    (e: PointerEvent) => {
+      const st = stateRef.current;
+      if (!st || e.pointerId !== st.pointerId) return;
+      endDrag(true);
+    },
+    [endDrag]
+  );
 
   /** 绑到可拖动元素的 onPointerDown；鼠标事件原样放过，由调用方走系统拖动 */
   const handlePointerDown = useCallback(
@@ -163,31 +334,64 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       const pointerId = e.pointerId;
       const pendingState: DragState = {
         pointerId,
-        startClientX: e.clientX,
-        startClientY: e.clientY,
+        startScreenX: e.screenX,
+        startScreenY: e.screenY,
+        lastScreenX: e.screenX,
+        lastScreenY: e.screenY,
         startWinX: 0,
         startWinY: 0,
-        lastWinX: 0,
-        lastWinY: 0,
+        offsetX: 0,
+        offsetY: 0,
+        winW: 0,
+        winH: 0,
+        workAreas: [],
         moved: false,
         rafId: null,
         pendingX: 0,
         pendingY: 0,
+        appliedX: 0,
+        appliedY: 0,
         ready: false,
       };
       stateRef.current = pendingState;
 
       const move = (ev: Event) => onMove(ev as PointerEvent);
-      const up = () => onUp();
-      const cancel = () => onCancel();
+      const up = (ev: Event) => onUp(ev as PointerEvent);
+      const cancel = (ev: Event) => onCancel(ev as PointerEvent);
       handlersRef.current = { move, up, cancel };
       window.addEventListener("pointermove", move, true);
       window.addEventListener("pointerup", up, true);
       window.addEventListener("pointercancel", cancel, true);
 
       let pos: { x: number; y: number } | null = null;
+      let winW = 0;
+      let winH = 0;
+      let workAreas: WorkArea[] = [];
       try {
-        pos = await win.outerPosition();
+        if (clampRef.current) {
+          const p = await win.outerPosition();
+          pos = p;
+          // 尺寸/工作区拿不到时降级为不钳制，不能让整个拖动直接失效
+          const [s, monitors] = await Promise.all([
+            win.outerSize().catch(() => null),
+            availableMonitors().catch(() => []),
+          ]);
+          if (s) {
+            winW = s.width;
+            winH = s.height;
+          }
+          workAreas = monitors.map((m) => {
+            const wa = m.workArea ?? { position: m.position, size: m.size };
+            return {
+              left: wa.position.x,
+              top: wa.position.y,
+              right: wa.position.x + wa.size.width,
+              bottom: wa.position.y + wa.size.height,
+            };
+          });
+        } else {
+          pos = await win.outerPosition();
+        }
       } catch {
         pos = null;
       }
@@ -202,13 +406,22 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
 
       pendingState.startWinX = pos.x;
       pendingState.startWinY = pos.y;
-      pendingState.lastWinX = pos.x;
-      pendingState.lastWinY = pos.y;
+      pendingState.appliedX = pos.x;
+      pendingState.appliedY = pos.y;
       pendingState.pendingX = pos.x;
       pendingState.pendingY = pos.y;
+      pendingState.winW = winW;
+      pendingState.winH = winH;
+      pendingState.workAreas = workAreas;
       pendingState.ready = true;
+
+      // 等待 IPC 期间手指可能已经移动并越过阈值：把这段时间累计的位移立刻补上
+      if (pendingState.moved) {
+        computeTarget(pendingState);
+        scheduleMove();
+      }
     },
-    [win, onMove, onUp, onCancel, detach]
+    [win, onMove, onUp, onCancel, detach, computeTarget, scheduleMove]
   );
 
   useEffect(() => {

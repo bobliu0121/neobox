@@ -21,46 +21,44 @@ static TRAY_ICON: LazyLock<Mutex<Option<TrayIcon<tauri::Wry>>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// 打开主窗口前确保其落在某个显示器内（避免离屏预热后从托盘打开时仍不可见）。
-/// 仅当窗口当前完全位于所有显示器之外时才居中到主显示器；屏幕内则保持用户位置不动。
+/// 只要窗口矩形还有足够大的一块（与 main_window::is_usable 同口径）落在任一显示器上
+/// 就保持用户位置不动；只有整窗移出屏幕 / 只剩边角时才归位。
+///
+/// 注意不能只看窗口左上角是否在显示器内：用户把窗口向左/向上拖出一部分时，
+/// 左上角已经在屏幕外、窗口主体仍可见，旧判据会误判成「完全离屏」，
+/// 于是在点托盘/重复启动时把窗口强行挪走。
 fn ensure_main_onscreen<R: Runtime>(app: &AppHandle<R>) -> Option<()> {
     let win = app.get_webview_window("main")?;
+    // 最小化时 GetWindowRect 返回 (-32000,-32000) 占位值，不能据此判离屏并挪动窗口；
+    // 紧接着的 unminimize() 会自己恢复到最小化前的位置。
+    if win.is_minimized().unwrap_or(false) {
+        return Some(());
+    }
     let pos = win.outer_position().ok()?;
-    let on_screen = app
-        .available_monitors()
-        .ok()?
-        .iter()
-        .any(|m| {
-            let r = m.position();
-            let s = m.size();
-            let x = pos.x;
-            let y = pos.y;
-            x + 10 >= r.x && x - 10 <= r.x + s.width as i32
-                && y + 10 >= r.y && y - 10 <= r.y + s.height as i32
-        });
-    if !on_screen {
-        // 优先恢复到上次保存的位置（若仍在屏幕内），否则明确居中到主显示器：
-        // 离屏预热位置(-30000,-30000)会导致 MonitorFromWindow(MONITOR_DEFAULTTONEAREST)
-        // 返回副显示器，若改用 win.center() 会让窗口错误地出现在副显示器上。
-        if let Some(saved) = crate::main_window::read_saved_position(app) {
-            if crate::main_window::is_on_any_monitor(app, saved) {
-                let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-                    x: saved.0,
-                    y: saved.1,
-                }));
-                return Some(());
-            }
+    let size = win.outer_size().ok()?;
+    if crate::main_window::is_usable(app, (pos.x, pos.y), (size.width, size.height)) {
+        return Some(());
+    }
+    // 窗口不可见（离屏预热 / 被拖到屏幕外 / 显示器变更）：
+    // 优先恢复到上次保存的位置（若仍在屏幕内），否则明确居中到主显示器：
+    // 离屏预热位置(-30000,-30000)会导致 MonitorFromWindow(MONITOR_DEFAULTTONEAREST)
+    // 返回副显示器，若改用 win.center() 会让窗口错误地出现在副显示器上。
+    if let Some(saved) = crate::main_window::read_saved_position(app) {
+        if crate::main_window::is_on_any_monitor(app, saved) {
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                x: saved.0,
+                y: saved.1,
+            }));
+            return Some(());
         }
-        if let Some(primary) = app.primary_monitor().ok().flatten() {
-            let p = primary.position();
-            let s = primary.size();
-            if let Ok(ws) = win.outer_size() {
-                let x = p.x + (s.width as i32 - ws.width as i32) / 2;
-                let y = p.y + (s.height as i32 - ws.height as i32) / 2;
-                let _ = win.set_position(tauri::Position::Physical(
-                    tauri::PhysicalPosition { x, y },
-                ));
-            }
-        }
+    }
+    if let Some(primary) = app.primary_monitor().ok().flatten() {
+        let p = primary.position();
+        let s = primary.size();
+        let ws = win.outer_size().unwrap_or(size);
+        let x = p.x + (s.width as i32 - ws.width as i32) / 2;
+        let y = p.y + (s.height as i32 - ws.height as i32) / 2;
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
     }
     Some(())
 }

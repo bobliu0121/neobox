@@ -12,7 +12,10 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
+import {
+  isTouchCompatMouseEvent,
+  useTouchDragWindow,
+} from "@/hooks/use-touch-drag-window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -441,6 +444,8 @@ export default function VerticalOverlayPage() {
         // 触摸按下时由 onPointerDown 接管，这里只处理鼠标，
         // 否则手指按下也会调用原生拖动循环（对触摸无效，还会吞掉 pointer 事件）
         if (e.button !== 0) return;
+        // 触摸结束后补发的兼容 mousedown 同样不能进入原生拖动
+        if (isTouchCompatMouseEvent(e)) return;
         // 发起 OS 级拖动（不依赖其返回时机，避免读到拖动前位置）
         win.startDragging().catch(() => {});
         // 拖动结束后（mouseup）保存最终位置

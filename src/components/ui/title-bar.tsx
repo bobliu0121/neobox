@@ -8,7 +8,10 @@ import { useCallback, useState, useEffect, useRef } from "react";
 import { GlobalSearch } from "./global-search";
 import { CloseConfirmDialog } from "../CloseConfirmDialog";
 import { store } from "@/lib/store";
-import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
+import {
+  isTouchCompatMouseEvent,
+  useTouchDragWindow,
+} from "@/hooks/use-touch-drag-window";
 
 export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   const iconColor = useColorModeValue("gray.600", "gray.400");
@@ -147,6 +150,8 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     // 只响应左键：右键/中键不应触发窗口拖动
     if (e.button !== 0) return;
+    // 触摸结束后补发的兼容 mousedown 不应进入系统拖动循环（触摸走 useTouchDragWindow）
+    if (isTouchCompatMouseEvent(e)) return;
     const target = e.target as HTMLElement;
     if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
       return;

@@ -17,21 +17,46 @@ Tauri 的 `startDragging()` 走 Windows 原生标题栏拖动循环
 
 `src/hooks/use-touch-drag-window.ts` 提供触摸拖窗：
 
-- `pointerdown`（`pointerType === "touch"`）→ 记录手指坐标与窗口当前坐标
-- `pointermove` → `setPosition(起始窗口坐标 + 位移)`
-- `pointerup` / `pointercancel` → 保存最终位置
+- `pointerdown`（`pointerType === "touch"`）→ 记录手指**屏幕坐标**（`screenX/screenY`）与窗口当前坐标
+- `pointermove` → `setPosition(起始窗口坐标 + 累计位移 × devicePixelRatio)`
+- `pointerup` / `pointercancel` → 补交最后一帧并保存最终位置
 
 鼠标路径保持原样（系统拖动循环，手感最佳），两条路互不干扰。
 
 要点：
 
+- **必须用 `screenX/screenY`，不能用 `clientX/clientY`**：`clientX` 相对窗口客户区，
+  每帧 `setPosition` 后窗口原点变化，下一条 `pointermove` 的 `clientX` 会反向跳变，
+  再用它和起点求差就把窗口甩回起点 → 形成「移动 → 坐标反向 → 回弹」的负反馈振荡，
+  触摸输入在手指静止时仍持续派发 `pointermove`，表现就是窗口贴着手指不停抽搐。
+  屏幕坐标与窗口自身位置无关，不会形成反馈环。
+- `screenX/screenY` 是 CSS 像素，`outerPosition` / `setPosition` 是物理像素，
+  位移需乘 `devicePixelRatio`；按事件累加浮点位移再取整，避免逐帧舍入漂移，也兼容跨缩放显示器。
 - 监听挂在 `window` 的捕获阶段，手指移出元素边界仍能继续收到事件
 - `pointermove` 用 `requestAnimationFrame` 合并到每帧一次 `setPosition`，
-  避免 120Hz 触摸屏上高频 IPC 卡顿
-- 超过 6px 才算拖动，区分点按与拖动
+  避免 120Hz 触摸屏上高频 IPC 卡顿；松手时若还有未提交的一帧会立即补交
+- 超过 6px 才算拖动，区分点按与拖动；只认发起拖动的那根 `pointerId`，
+  第二根手指按下/抬起不会打断当前拖动
 - 拖动结束后拦掉紧随的 `click`，避免松手误点下方按钮
+- 触摸结束后浏览器会补发兼容鼠标事件（`sourceCapabilities.firesTouchEvents`），
+  各窗口的 `mousedown` 拖动逻辑会忽略它们，避免重复触发原生拖动
+- 桌面歌词窗在鼠标路径由 Rust `WM_MOVING` 钩子钳制在工作区内，
+  触摸路径通过 `clampToWorkArea: true` 在每次 `setPosition` 前做同样的跨屏钳制
 
 已接入：主窗口标题栏、桌面歌词窗、竖排悬浮窗。
+
+## 把窗口的一部分拖出屏幕
+
+- **鼠标**：`startDragging()` 走系统拖动循环，Windows 原生允许窗口部分越出屏幕边缘，
+  松开后由窗口 `Moved` 事件记录几何；无任何钳制，表现与普通窗口一致。
+- **触屏**：抓取点始终跟随手指（屏幕坐标），手指本身只能停在屏幕内，
+  因此标题栏抓取点不会丢失，窗口可像鼠标一样部分越出屏幕并随时拖回；
+  触屏主窗口不做钳制。
+- **位置持久化**：关闭/重启时 `main_window::is_usable` 要求窗口与某块显示器
+  至少相交 120×40 物理像素；部分越出但仍满足该条件的位置会原样恢复，
+  只剩边角或完全离屏则回到上次可用位置/居中。
+- **托盘唤起**：`ensure_main_onscreen` 已改为按窗口矩形交集判断（与 `is_usable` 同口径）。
+  此前只看窗口左上角是否在显示器内，窗口向左/上拖出一部分时会被误判为离屏而强行挪走。
 
 ## 其他修复
 
