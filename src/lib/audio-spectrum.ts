@@ -79,6 +79,8 @@ export async function ensureAudioContextActive(): Promise<boolean> {
 // ⚠️ 同一 <audio> 只能 createMediaElementSource 一次（永久接管输出），WeakMap 缓存永不释放。
 // 媒体需为 CORS 模式（audio.crossOrigin="anonymous"）才有非零输出——全局已设置。
 const analyserCache = new WeakMap<HTMLAudioElement, AnalyserNode>();
+// 源节点同样永久缓存：分析样式需要从同一条链路再分出一路到 ScriptProcessor 取原始 PCM
+const sourceCache = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
 
 /**
  * 为 audio 元素创建（或复用）AnalyserNode（createMediaElementSource 接管）。
@@ -93,7 +95,8 @@ export function getAnalyser(audio: HTMLAudioElement): AnalyserNode | null {
       console.warn("[spectrum] AudioContext not running, 跳过接管:", ctx?.state);
       return null;
     }
-    const source = ctx.createMediaElementSource(audio);
+    const source = sourceCache.get(audio) ?? ctx.createMediaElementSource(audio);
+    sourceCache.set(audio, source);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 1024; // 512 bins
     analyser.smoothingTimeConstant = 0.8;
@@ -106,6 +109,17 @@ export function getAnalyser(audio: HTMLAudioElement): AnalyserNode | null {
     console.warn("[spectrum] 接管失败:", e);
     return null;
   }
+}
+
+/**
+ * 取（或经 getAnalyser 建立）该 audio 元素的 MediaElementAudioSourceNode，
+ * 供音乐分析样式旁路接入 ScriptProcessorNode 读取真实 PCM。未接管返回 null。
+ */
+export function getMediaSource(audio: HTMLAudioElement): MediaElementAudioSourceNode | null {
+  const cached = sourceCache.get(audio);
+  if (cached) return cached;
+  if (!getAnalyser(audio)) return null;
+  return sourceCache.get(audio) ?? null;
 }
 
 /** MediaElementSource 永久接管：不能断开（断开即静音且无法重建），保留导出为 no-op */

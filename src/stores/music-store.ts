@@ -247,7 +247,7 @@ interface MusicState {
   loadingLeftTracks: boolean;
   loadingRightTracks: boolean;
   loadingLyrics: boolean;
-  expandedStyle: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover";
+  expandedStyle: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover" | "analysis";
   dynamicEnabled: boolean;
   coverFilmEffect: boolean;
   // 键盘媒体键控制内置播放器（设置 → 高级 → 媒体键控制）
@@ -346,7 +346,7 @@ interface MusicState {
   setLyricsHighlightColor: (color: string) => Promise<void>;
   setVinylColorMode: (mode: "auto" | "custom") => Promise<void>;
   setVinylCustomColor: (color: string) => Promise<void>;
-  setExpandedStyle: (style: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover") => Promise<void>;
+  setExpandedStyle: (style: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover" | "analysis") => Promise<void>;
   setDynamicEnabled: (enabled: boolean) => Promise<void>;
   setCoverFilmEffect: (enabled: boolean) => Promise<void>;
   // 键盘媒体键控制（仅更新内存态）
@@ -1689,7 +1689,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       if (vinylMode === "auto" || vinylMode === "custom") set({ vinylColorMode: vinylMode });
       if (vinylColor) set({ vinylCustomColor: vinylColor });
       // 恢复播放器样式（modern/glass/immersive/spectrum/vinyl 都需还原，否则切换后重启会退回默认 modern）
-      if (expStyle === "modern" || expStyle === "glass" || expStyle === "immersive" || expStyle === "spectrum" || expStyle === "vinyl" || expStyle === "cover") set({ expandedStyle: expStyle });
+      if (expStyle === "modern" || expStyle === "glass" || expStyle === "immersive" || expStyle === "spectrum" || expStyle === "vinyl" || expStyle === "cover" || expStyle === "analysis") set({ expandedStyle: expStyle });
       const dynamic = await store.get<boolean>("dynamicEnabled");
       if (dynamic) set({ dynamicEnabled: true });
       const filmEffect = await store.get<boolean>("coverFilmEffect");

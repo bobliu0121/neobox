@@ -88,6 +88,7 @@ import {
   GripVertical,
   Waves,
   AudioWaveform,
+  Activity,
   Aperture,
   Image as ImageIcon,
   AlertCircle,
@@ -121,6 +122,7 @@ import { FileDropOverlay } from "@/components/ui/file-drop-overlay";
 import { KaraokeLyricsView } from "@/components/KaraokeLyricsView";
 import { ImmersiveLyricsView, ImmersiveRippleField } from "@/components/ImmersiveLyricsView";
 import SpectrumScene from "@/components/SpectrumScene";
+import MusicAnalysisView from "@/components/MusicAnalysisView";
 import { VinylDisc } from "@/components/VinylDisc";
 import { CustomColorPicker } from "@/components/special/custom-color-picker";
 import { hexToHsv, hsvToHex } from "@/lib/color-utils";
@@ -162,12 +164,13 @@ const tabContentVariants = {
   exit: { opacity: 0, x: -8, transition: { duration: 0.12, ease: "easeIn" } },
 };
 
-// 六个样式的预览图列表（用于点击切换而非单击循环；图片存放在 public/style-previews/）
+// 七个样式的预览图列表（用于点击切换而非单击循环；图片存放在 public/style-previews/）
 const STYLE_PREVIEWS: ReadonlyArray<{
-  key: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover";
+  key: "glass" | "modern" | "immersive" | "spectrum" | "vinyl" | "cover" | "analysis";
   src: string;
   label: string;
 }> = [
+  { key: "analysis",  src: "/style-previews/analysis.webp",  label: "分析" },
   { key: "cover",     src: "/style-previews/cover.webp",     label: "封面渐染" },
   { key: "vinyl",     src: "/style-previews/vinyl.webp",     label: "透明彩胶" },
   { key: "immersive", src: "/style-previews/immersive.webp", label: "沉浸" },
@@ -970,6 +973,14 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const isSpectrum = currentStyle === "spectrum";
   const isVinyl = currentStyle === "vinyl";
   const isCover = currentStyle === "cover";
+  const isAnalysis = currentStyle === "analysis";
+  // 分析视图的歌词行（按行时间显示当前句 + 下一句；YRC-only 时无逐行时间则按 LRC 文本解析）
+  const analysisLyrics = useMemo<LyricLine[]>(() => {
+    const l = currentLyrics;
+    if (!l) return [];
+    if (l.lyric && l.lyric.trim()) return parseLrc(l.lyric, l.translation);
+    return [];
+  }, [currentLyrics]);
   // 封面渐染专用：封面最右缘主导色做右侧背景（与封面右缘相融，网易云做法）；非该样式不加载图片
   const coverEdge = useCoverEdgeColor(isCover && coverUrl ? coverUrl : "");
   const coverTextColor = coverEdge.isLight ? "#1a1a2e" : "#f0f0f0";
@@ -994,9 +1005,9 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const sliderTrackBg = useColorModeValue("rgba(0,0,0,0.1)", "rgba(255,255,255,0.9)");
 
   // 文字颜色覆写（现代/封面渐染/音域回响；封面渐染按封面右缘色判断明暗，音域回响固定亮色，透明彩胶固定深灰）
-  const effectiveTextColor = isModern ? modernTextColor : isCover ? coverTextColor : isSpectrum ? "#f0f0f0" : isVinyl ? "#333338" : textColor;
-  const effectiveSubTextColor = isModern ? modernSubTextColor : isCover ? coverSubTextColor : isSpectrum ? "rgba(255,255,255,0.6)" : isVinyl ? "rgba(51,51,56,0.55)" : subTextColor;
-  const effectiveHoverBg = isModern ? modernHoverBg : isCover ? coverHoverBg : isSpectrum ? "rgba(255,255,255,0.12)" : isVinyl ? "rgba(0,0,0,0.07)" : hoverBg;
+  const effectiveTextColor = isModern ? modernTextColor : isCover ? coverTextColor : isSpectrum || isAnalysis ? "#f0f0f0" : isVinyl ? "#333338" : textColor;
+  const effectiveSubTextColor = isModern ? modernSubTextColor : isCover ? coverSubTextColor : isSpectrum || isAnalysis ? "rgba(255,255,255,0.6)" : isVinyl ? "rgba(51,51,56,0.55)" : subTextColor;
+  const effectiveHoverBg = isModern ? modernHoverBg : isCover ? coverHoverBg : isSpectrum || isAnalysis ? "rgba(255,255,255,0.12)" : isVinyl ? "rgba(0,0,0,0.07)" : hoverBg;
 
   // 下拉菜单配色：白底黑字
   const menuBg = "white";
@@ -1047,12 +1058,14 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           ? (coverUrl ? coverEdge.hex : modernBgFinal)
           : isSpectrum
             ? "#05070c"
-            : isImmersive
-              ? immersiveBgGradient
-              : isVinyl
-                ? "linear-gradient(160deg, #dfdfe2 0%, #d8d8dc 55%, #d1d1d6 100%)"
-                : bgColor}
-      backdropFilter={isModern || isCover || isImmersive || isSpectrum || isVinyl ? "none" : "blur(20px)"}
+            : isAnalysis
+              ? "linear-gradient(160deg, #241b17 0%, #1a1412 55%, #120e0d 100%)"
+              : isImmersive
+                ? immersiveBgGradient
+                : isVinyl
+                  ? "linear-gradient(160deg, #dfdfe2 0%, #d8d8dc 55%, #d1d1d6 100%)"
+                  : bgColor}
+      backdropFilter={isModern || isCover || isImmersive || isSpectrum || isVinyl || isAnalysis ? "none" : "blur(20px)"}
       borderRadius={fillViewport ? 0 : "xl"}
       overflow="hidden"
       boxShadow={fillViewport ? "none" : "xl"}
@@ -1072,7 +1085,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
         },
         display: "flex",
         flexDirection: "column",
-        WebkitBackdropFilter: isModern || isCover || isImmersive || isSpectrum || isVinyl ? "none" : "blur(20px)",
+        WebkitBackdropFilter: isModern || isCover || isImmersive || isSpectrum || isVinyl || isAnalysis ? "none" : "blur(20px)",
         animation: (() => {
           const slide = isClosing
             ? "expandedPlayerSlideDown 0.3s cubic-bezier(0.4, 0, 0.2, 1) forwards"
@@ -1159,7 +1172,25 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           沉浸模式为全屏歌词可视化；否则左（封面+信息）+ 右（歌词）。
           外层 wrapper 同时承载样式预览弹层（以主内容区为基准垂直居中，不含底部控制栏） */}
       <Box flex={1} minH={0} position="relative" overflow="hidden" display="flex" flexDirection="column">
-      {isSpectrum ? null : isImmersive ? (
+      {isSpectrum ? null : isAnalysis ? (
+        <MusicAnalysisView
+          active={isAnalysis}
+          audio={audioRef}
+          songId={currentSong.id}
+          songName={currentSong.name || ""}
+          artistName={currentSong.artist || ""}
+          albumName={typeof currentSong.album === "string" ? currentSong.album : ""}
+          coverUrl={coverUrl}
+          accent={activeColor || "#ff5a4f"}
+          lyrics={analysisLyrics}
+          lyricsLoading={loadingLyrics}
+          qualityLabel={currentQuality || ""}
+          bitrate={currentBitrate || 0}
+          localPath={isLocalSong ? (currentSong._localPlayPath || currentSong._localPath || "") : ""}
+          provider={currentSong.provider || ""}
+          noLyrics={isLocalSong && !hasLocalLyrics}
+        />
+      ) : isImmersive ? (
         <Box flex={1} minH={0} px={6} pb={2} overflow="hidden" display="flex" flexDirection="column">
           <ImmersiveLyricsView
             lines={karaokeLines}
@@ -1720,8 +1751,8 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                 />
               </Tooltip>
             )}
-            {/* 碟片模式按钮：沉浸/音域回响（全屏场景无封面）、透明彩胶（自带胶片）与封面渐染（左侧已是满铺封面）下隐藏 */}
-            {!isImmersive && !isSpectrum && !isVinyl && !isCover && (
+            {/* 碟片模式按钮：沉浸/音域回响（全屏场景无封面）、透明彩胶（自带胶片）、封面渐染（左侧已是满铺封面）与分析（固定布局）下隐藏 */}
+            {!isImmersive && !isSpectrum && !isVinyl && !isCover && !isAnalysis && (
             <Tooltip label={coverFilmEffect ? "关闭碟片模式" : "开启碟片模式"}>
               <IconButton
                 aria-label="Toggle film effect"
@@ -1748,6 +1779,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                     currentStyle === "spectrum" ? <AudioWaveform size={16} /> :
                     currentStyle === "vinyl" ? <Disc3 size={16} /> :
                     currentStyle === "cover" ? <ImageIcon size={16} /> :
+                    currentStyle === "analysis" ? <Activity size={16} /> :
                     <Waves size={16} />
                   }
                   onClick={toggleStyleMenu}
@@ -1755,7 +1787,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                   px={3}
                   sx={{ color: effectiveTextColor, _hover: { bg: effectiveHoverBg } }}
                 >
-                  {currentStyle === "glass" ? "通透" : currentStyle === "modern" ? "现代" : currentStyle === "spectrum" ? "音域回响" : currentStyle === "vinyl" ? "透明彩胶" : currentStyle === "cover" ? "封面渐染" : "沉浸"}
+                  {currentStyle === "glass" ? "通透" : currentStyle === "modern" ? "现代" : currentStyle === "spectrum" ? "音域回响" : currentStyle === "vinyl" ? "透明彩胶" : currentStyle === "cover" ? "封面渐染" : currentStyle === "analysis" ? "分析" : "沉浸"}
                 </Button>
               </Tooltip>
               {/* 样式切换按钮右上角红色 NEW 标签 */}
@@ -1902,10 +1934,10 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           </Box>
         </HStack>
 
-          {/* 歌词高亮颜色 + 歌词字体大小 + 音质选择 - 右侧（音域回响模式隐藏歌词高亮/字号） */}
+          {/* 歌词高亮颜色 + 歌词字体大小 + 音质选择 - 右侧（音域回响/分析模式隐藏歌词高亮/字号） */}
           <Box position="absolute" right={0} top="50%" transform="translateY(-50%)">
             <HStack spacing={2} align="center">
-              {!isSpectrum && (
+              {!isSpectrum && !isAnalysis && (
               <>
               {!playerOnly && !isImmersive && (
               <>
