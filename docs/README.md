@@ -9,7 +9,7 @@
 | [storage-clean.md](storage-clean.md) | 存储清理功能说明 |
 | [overlay-panel.md](overlay-panel.md) | 悬浮窗功能说明 |
 | [hidden-features.md](hidden-features.md) | 隐藏功能（Feature Flags）说明 |
-| [music-player.md](music-player.md) | 音乐中心与播放器说明 |
+| [music-player.md](music-player.md) | 音乐中心与播放器说明（含 cloudy 参考与致谢说明） |
 | [wallpaper.md](wallpaper.md) | 壁纸管理、GIF / HTML 动态壁纸（BETA）实现与限制 |
 | [search.md](search.md) | 文件搜索：MFT 索引、目录遍历回退、范围与格式筛选、空关键词浏览 |
 | [video-converter.md](video-converter.md) | 视频转 GIF / 静态图、音轨提取的实现与限制 |
