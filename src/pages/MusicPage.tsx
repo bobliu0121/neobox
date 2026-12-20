@@ -95,7 +95,11 @@ import {
   History,
   Crown,
   Lock,
+  SlidersHorizontal,
 } from "lucide-react";
+import { MusicEffectsModal } from "@/components/MusicEffectsModal";
+import { useEffectsState, effectPresetLabel } from "@/lib/audio-effects";
+import { useTransitionSettings } from "@/lib/song-transition";
 import { useMusicStore, coverProxyUrl, stopTimeSync } from "@/stores/music-store";
 import {
   addSearchHistory,
@@ -796,6 +800,10 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
   const vinylColorMode = useMusicStore((s) => s.vinylColorMode);
   const vinylCustomColor = useMusicStore((s) => s.vinylCustomColor);
   const expandedStyle = useMusicStore((s) => s.expandedStyle);
+  // 音效 / 歌曲过渡（模块级状态，不放进 zustand 避免每次拖动都写 store）
+  const fxState = useEffectsState();
+  const trSettings = useTransitionSettings();
+  const [fxModalOpen, setFxModalOpen] = useState(false);
   const dynamicEnabled = useMusicStore((s) => s.dynamicEnabled);
   const coverFilmEffect = useMusicStore((s) => s.coverFilmEffect);
   const desktopLyricsVisible = useMusicStore((s) => s.desktopLyricsVisible);
@@ -1937,6 +1945,38 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           {/* 歌词高亮颜色 + 歌词字体大小 + 音质选择 - 右侧（音域回响/分析模式隐藏歌词高亮/字号） */}
           <Box position="absolute" right={0} top="50%" transform="translateY(-50%)">
             <HStack spacing={2} align="center">
+              {/* 音效与歌曲过渡（cloudy 移植）：所有播放样式下都可用 */}
+              <Tooltip
+                label={`音效与歌曲过渡 · 音效：${fxState.on ? effectPresetLabel(fxState.preset) : "关"} · 过渡：${
+                  trSettings.mode === "off" ? "关" : trSettings.mode === "fade" ? `淡入淡出 ${trSettings.fadeSec} 秒` : "智能混音"
+                }`}
+              >
+                <Box position="relative">
+                  <IconButton
+                    aria-label="Sound effects and transition"
+                    icon={<SlidersHorizontal size={17} />}
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setFxModalOpen(true)}
+                    sx={{
+                      color: fxState.on ? activeColor : effectiveTextColor,
+                      _hover: { bg: effectiveHoverBg },
+                    }}
+                  />
+                  {fxState.on && (
+                    <Box
+                      position="absolute"
+                      top="5px"
+                      right="5px"
+                      w="5px"
+                      h="5px"
+                      borderRadius="full"
+                      bg={activeColor}
+                      pointerEvents="none"
+                    />
+                  )}
+                </Box>
+              </Tooltip>
               {!isSpectrum && !isAnalysis && (
               <>
               {!playerOnly && !isImmersive && (
@@ -2163,6 +2203,7 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
           borderColor={menuBorder}
         />
       )}
+      <MusicEffectsModal isOpen={fxModalOpen} onClose={() => setFxModalOpen(false)} />
     </Box>
   );
 

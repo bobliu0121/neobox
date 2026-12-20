@@ -29,6 +29,14 @@ import { buildKaraokeLines } from "@/lib/karaoke-lyrics";
 import { store } from "@/lib/store";
 import { ensureAudioContextActive } from "@/lib/audio-spectrum";
 import { configureLoudnessNormalize, onTrackStarted } from "@/lib/loudness-normalize";
+import { onEffectTrackStarted } from "@/lib/audio-effects";
+import {
+  hasPendingMainFade,
+  interruptTransition,
+  onTransitionSeek,
+  prepareTrackSwitch,
+  setTransitionHost,
+} from "@/lib/song-transition";
 import {
   MAX_PERSIST_HISTORY,
   nbmusicLinkFromSong,
@@ -315,7 +323,11 @@ interface MusicState {
   loadAlbumDetail: (albumId: string) => Promise<void>;
   clearArtistState: () => void;
   searchPlaylists: (keywords: string) => Promise<void>;
-  playSong: (song: Song, queue?: Song[], opts?: { fromHistory?: boolean }) => Promise<void>;
+  playSong: (
+    song: Song,
+    queue?: Song[],
+    opts?: { fromHistory?: boolean; transitionFadeIn?: number; startAt?: number }
+  ) => Promise<void>;
   /** 追加歌曲到播放队列尾部（去重，上限 2000），返回实际新增数量 */
   appendToQueue: (songs: Song[]) => number;
   /** 从播放队列移除指定位置歌曲；移除当前播放歌曲时自动续播下一首，队列空则暂停 */
@@ -687,6 +699,48 @@ function clearAudioSource(audio: HTMLAudioElement | null) {
   // load() 会把 networkState 复位为 NETWORK_EMPTY 并中止进行中的加载，
   // 不带 src 调用是安全的（不会产生 error）。
   audio.load();
+}
+
+/**
+ * 曲目开始播放前的统一接线：
+ * - 音量均衡（整首响度对齐，loudness-normalize.ts 的 onTrackStarted）
+ * - 音效（AudioWorklet 链路挂接与状态复位，audio-effects.ts 的 onEffectTrackStarted）
+ * - 智能过渡/专辑连曲的起播偏移（下一首从前导静音之后开始）
+ * - 交叉淡化切歌时先把主元素音量压到 0，等 playing 事件由 song-transition 按 sin 曲线淡入
+ */
+function afterTrackAudioStarted(
+  audio: HTMLAudioElement,
+  song: Song,
+  url: string | undefined,
+  startAtSec = 0
+) {
+  onTrackStarted(audio, song, url);
+  onEffectTrackStarted(audio);
+  if (startAtSec > 0) {
+    try {
+      audio.currentTime = startAtSec;
+    } catch {
+      /* 元数据未就绪时忽略 */
+    }
+    audio.addEventListener(
+      "loadedmetadata",
+      () => {
+        try {
+          if (audio.currentTime < 0.3) audio.currentTime = startAtSec;
+        } catch {
+          /* ignore */
+        }
+      },
+      { once: true }
+    );
+  }
+  if (hasPendingMainFade()) {
+    try {
+      audio.volume = 0;
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /**
@@ -2344,6 +2398,10 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     if (mySeq !== playSongSeq) return;
     // 取消进行中的音量渐变，防止旧定时器在切歌后拉低新歌音量甚至误暂停
     cancelVolumeFade();
+    // 歌曲过渡：fadeInSec > 0 时保留旧歌尾音并准备淡入；否则结束在途过渡
+    const transitionFadeIn = opts?.transitionFadeIn ?? 0;
+    const startAt = opts?.startAt && opts.startAt > 0 ? opts.startAt : 0;
+    prepareTrackSwitch(transitionFadeIn, audio);
     // 清源必须走 clearAudioSource（内部已 pause）：直接赋空串会立刻派发一次
     // error(code=4)，被 onAudioError 误判成「格式不支持/链接失效」并触发连跳
     clearAudioSource(audio);
@@ -2463,7 +2521,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               // 代理会给平台直链补 Referer/Cookie；汽水的 file:// 由同一函数转成 asset 协议
               audio.src = await getProxyAudioUrl(result.url, state.proxyPort);
               audio.volume = get().volume;
-              onTrackStarted(audio, song, audio.src);
+              afterTrackAudioStarted(audio, song, audio.src, startAt);
               await audio.play();
               if (mySeq !== playSongSeq) return;
               set({
@@ -2528,7 +2586,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         audio.src = audioUrl;
         // 使用 await 后的最新音量：冷启动时音量可能在本次 playSong 等待期间才从磁盘恢复
         audio.volume = get().volume;
-        onTrackStarted(audio, song, audioUrl);
+        afterTrackAudioStarted(audio, song, audioUrl, startAt);
         try {
           await audio.play();
           if (mySeq !== playSongSeq) return;
@@ -2634,7 +2692,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
 
       audio.src = audioUrl;
       audio.volume = get().volume;
-      onTrackStarted(audio, song, audioUrl);
+      afterTrackAudioStarted(audio, song, audioUrl, startAt);
       await audio.play();
 
       if (mySeq !== playSongSeq) return;
@@ -2761,6 +2819,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const { audioRef, isPlaying } = get();
     if (!audioRef) return;
     if (isPlaying) {
+      // 正在交叉淡化的尾音硬停、主音频淡入收尾，再进入暂停渐出
+      interruptTransition(audioRef);
       // 缓出：UI 立即翻转为暂停态，音量渐弱结束后才真正 pause；
       // 渐弱期间再次点播放会取消本次渐变并从当前音量继续渐入
       volumeFadeIsPause = true;
@@ -2806,7 +2866,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             if (localPath) {
               audioRef.src = convertFileSrc(localPath);
               audioRef.currentTime = savedTime;
-              onTrackStarted(audioRef, song, audioRef.src);
+              afterTrackAudioStarted(audioRef, song, audioRef.src);
               try {
                 await audioRef.play();
                 set({ isPlaying: true });
@@ -2858,7 +2918,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
               audioRef.src = audioUrl;
               audioRef.currentTime = savedTime;
-              onTrackStarted(audioRef, song, audioUrl);
+              afterTrackAudioStarted(audioRef, song, audioUrl);
               await audioRef.play();
               set({ isPlaying: true });
               return;
@@ -2877,6 +2937,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const state = get();
     // 取消进行中的音量渐变，防止残留定时器在清空后拉低音量
     cancelVolumeFade();
+    interruptTransition(state.audioRef);
     if (state.audioRef) {
       // 同 playSong：清源用 clearAudioSource，避免空串赋值派发 error(code=4)
       clearAudioSource(state.audioRef);
@@ -2911,6 +2972,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   nextTrack: () => {
     const { playQueue, currentIndex, playMode, audioRef, heartbeatQueue } = get();
     if (playQueue.length === 0) return;
+    // 手动/自然切歌前结束在途过渡（自然播完时无过渡，调用为空操作）
+    interruptTransition(audioRef);
 
     // 单曲循环：重新播放当前歌曲
     if (playMode === "one") {
@@ -2974,6 +3037,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   prevTrack: () => {
+    // 手动上一首：结束在途过渡
+    interruptTransition(get().audioRef);
     // 「上一首」不受随机影响：优先回溯真实播放历史栈，连按可逐级回退
     const history = get().playHistory;
     if (history.length > 0) {
@@ -2996,6 +3061,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   seekTo: (time) => {
     const { audioRef, isPlaying } = get();
     if (audioRef) {
+      onTransitionSeek(audioRef);
       audioRef.currentTime = time;
       set({ currentTime: time });
       pushSmtc(true);
@@ -3177,8 +3243,9 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           const resumeAt = state.audioRef.currentTime;
           const wasPlaying = state.isPlaying;
           const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
+          prepareTrackSwitch(0, state.audioRef);
           state.audioRef.src = audioUrl;
-          onTrackStarted(state.audioRef, state.currentSong, audioUrl);
+          afterTrackAudioStarted(state.audioRef, state.currentSong, audioUrl);
           state.audioRef.currentTime = resumeAt;
           if (wasPlaying) state.audioRef.play().catch(() => {});
           set({ currentQuality: qualityLabel(result.quality), currentBitrate: result.br });
@@ -3245,9 +3312,10 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       notifyLyricsAndOverlays();
 
       if (audio) {
+        prepareTrackSwitch(0, audio);
         audio.src = convertFileSrc(result.playPath);
         audio.volume = get().volume;
-        onTrackStarted(audio, song, audio.src);
+        afterTrackAudioStarted(audio, song, audio.src);
         const resume = () => {
           try {
             audio.currentTime = resumeAt;
@@ -4686,3 +4754,52 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
   },
 }));
+
+// ═══════════════════════════════════════════════════════════
+// 歌曲过渡（song-transition.ts）宿主接线
+// ═══════════════════════════════════════════════════════════
+
+/** 为智能混音预解析下一首的音频地址（与 playSong 相同的取址 + 代理逻辑） */
+async function resolveTransitionUrl(song: Song): Promise<string | null> {
+  const st = useMusicStore.getState();
+  try {
+    if (song.provider === "local") {
+      const p = song._localPlayPath || song._localPath || song.hash;
+      if (!p || /\.nbmusic$/i.test(p)) return null;
+      return convertFileSrc(p);
+    }
+    const result = await requestSongUrl(song, st.playbackQuality);
+    if (result?.playable && result.url) {
+      return result.url.startsWith("file://")
+        ? result.url
+        : await getProxyAudioUrl(result.url, st.proxyPort);
+    }
+  } catch (e) {
+    console.warn("[transition] 解析下一首地址失败:", e);
+  }
+  return null;
+}
+
+setTransitionHost({
+  getAudio: () => useMusicStore.getState().audioRef,
+  getVolume: () => useMusicStore.getState().volume,
+  getPlayback: () => {
+    const s = useMusicStore.getState();
+    return {
+      currentSong: s.currentSong,
+      playQueue: s.playQueue,
+      currentIndex: s.currentIndex,
+      playMode: s.playMode,
+      heartbeatQueue: s.heartbeatQueue,
+      currentLyrics: s.currentLyrics,
+      qishuiFeed: !!(s.qishuiFeedSession && s.playbackSource === "qishui"),
+    };
+  },
+  playNext: (song, fadeInSec, startAtSec) => {
+    void useMusicStore.getState().playSong(song, undefined, {
+      transitionFadeIn: fadeInSec,
+      startAt: startAtSec > 0 ? startAtSec : undefined,
+    });
+  },
+  resolveUrl: resolveTransitionUrl,
+});

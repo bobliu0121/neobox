@@ -84,6 +84,8 @@ const sourceCache = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>()
 // 输出增益节点（音量均衡 / loudness normalization）：source → analyser → outGain → destination。
 // 分析用旁路（ScriptProcessor）直接从 source 取，读到的是均衡前的原始 PCM。
 const outGainCache = new WeakMap<HTMLAudioElement, GainNode>();
+// 音效节点（audio-effects.ts 的 AudioWorklet）：插入后链路为 source → fx → analyser → outGain → destination。
+const fxNodeCache = new WeakMap<HTMLAudioElement, AudioNode>();
 
 /**
  * 为 audio 元素创建（或复用）AnalyserNode（createMediaElementSource 接管）。
@@ -146,6 +148,50 @@ export function getOutputGain(audio: HTMLAudioElement): GainNode | null {
 /** 读取该 audio 元素的输出增益节点缓存（不主动创建） */
 export function peekOutputGain(audio: HTMLAudioElement): GainNode | null {
   return outGainCache.get(audio) ?? null;
+}
+
+/**
+ * 把音效节点插入 audio 的输出链路：source → fx → analyser → outGain → destination。
+ * 只断开 source 与 analyser（或旧 fx）之间那一条边，不动分析样式从 source 接出的旁路。
+ * 前置：getAnalyser(audio) 已建立基础链路。
+ */
+export function attachFxNode(audio: HTMLAudioElement, node: AudioNode): boolean {
+  const source = sourceCache.get(audio);
+  const analyser = analyserCache.get(audio);
+  if (!source || !analyser) return false;
+  try {
+    const prev = fxNodeCache.get(audio);
+    if (prev) {
+      try {
+        source.disconnect(prev);
+      } catch {
+        /* ignore */
+      }
+      try {
+        prev.disconnect(analyser);
+      } catch {
+        /* ignore */
+      }
+    } else {
+      try {
+        source.disconnect(analyser);
+      } catch {
+        /* ignore */
+      }
+    }
+    source.connect(node);
+    node.connect(analyser);
+    fxNodeCache.set(audio, node);
+    return true;
+  } catch (e) {
+    console.warn("[effects] 插入音效节点失败:", e);
+    return false;
+  }
+}
+
+/** 读取该 audio 元素当前挂接的音效节点（没有则 null） */
+export function peekFxNode(audio: HTMLAudioElement): AudioNode | null {
+  return fxNodeCache.get(audio) ?? null;
 }
 
 /** MediaElementSource 永久接管：不能断开（断开即静音且无法重建），保留导出为 no-op */
