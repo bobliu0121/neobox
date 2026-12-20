@@ -237,7 +237,14 @@ function GeneralSettings() {
   const [autoStart, setAutoStart] = useState(false);
   const [autoStartLoading, setAutoStartLoading] = useState(true);
   const [minimizedStart, setMinimizedStart] = useState(false);
-  const { autoUpdateEnabled, setAutoUpdateEnabled, updateSource, setUpdateSource } = useUpdate();
+  const {
+    autoUpdateEnabled,
+    setAutoUpdateEnabled,
+    updateSource,
+    setUpdateSource,
+    updateChannel,
+    setUpdateChannel,
+  } = useUpdate();
   const titleColor = useColorModeValue("gray.800", "#ffffff");
   const labelColor = useColorModeValue("gray.700", "#ffffff");
   const subLabelColor = useColorModeValue("gray.500", "#ffffff");
@@ -794,6 +801,33 @@ function GeneralSettings() {
                     {
                       value: "github",
                       label: t("settings.generalSettings.updateSourceGithub"),
+                    },
+                  ]}
+                  width="240px"
+                />
+              </HStack>
+              <HStack justify="space-between" py={2} spacing={6} align="start">
+                <Box flex={1} minW={0}>
+                  <Text fontSize="sm" color={labelColor} fontWeight="medium">
+                    {t("settings.generalSettings.updateChannel")}
+                  </Text>
+                  <Text fontSize="xs" color={subLabelColor} mt={1}>
+                    {t("settings.generalSettings.updateChannelDesc")}
+                  </Text>
+                </Box>
+                <CustomSelect
+                  value={updateChannel}
+                  onChange={(value) =>
+                    void setUpdateChannel(value === "prerelease" ? "prerelease" : "stable")
+                  }
+                  options={[
+                    {
+                      value: "stable",
+                      label: t("settings.generalSettings.updateChannelStable"),
+                    },
+                    {
+                      value: "prerelease",
+                      label: t("settings.generalSettings.updateChannelPrerelease"),
                     },
                   ]}
                   width="240px"
@@ -2733,7 +2767,7 @@ function AboutSettings() {
       } catch (e) {
         // 拿不到就回退到包版本，至少不会显示空白
         console.error("读取应用版本失败:", e);
-        if (!cancelled) setCurrentVersion("1.5.0");
+        if (!cancelled) setCurrentVersion("1.5.0-pre1");
       }
     })();
     return () => {

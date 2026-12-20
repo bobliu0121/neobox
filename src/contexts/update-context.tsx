@@ -21,15 +21,22 @@ import { useAppStartup } from "@/contexts/app-startup-context";
 import {
   fetchLatestRelease,
   compareVersions,
+  isPrereleaseVersion,
   type ReleaseInfo,
+  type UpdateChannel,
   type UpdateSource,
 } from "@/lib/update-checker";
 import { IS_STORE_BUILD } from "@/lib/build-flags";
 
-const CURRENT_VERSION = "v1.5.0";
+const CURRENT_VERSION = "v1.5.0-pre1";
 const AUTO_UPDATE_KEY = "neobox_auto_update";
 const UPDATE_SOURCE_KEY = "neobox_update_source";
+const UPDATE_CHANNEL_KEY = "neobox_update_channel";
 const DEFAULT_UPDATE_SOURCE: UpdateSource = "gitee";
+/** 当前安装的是预发布版时默认走测试版通道，正式版安装默认只收正式版 */
+const DEFAULT_UPDATE_CHANNEL: UpdateChannel = isPrereleaseVersion(CURRENT_VERSION)
+  ? "prerelease"
+  : "stable";
 /** 灵动岛更新下载岛的固定 id */
 const UPDATE_ISLAND_ID = "update-download";
 
@@ -46,6 +53,9 @@ interface UpdateContextValue {
   setAutoUpdateEnabled: (value: boolean) => Promise<void>;
   updateSource: UpdateSource;
   setUpdateSource: (value: UpdateSource) => Promise<void>;
+  /** 更新通道：stable 仅正式版，prerelease 同时接收测试版（pre-version） */
+  updateChannel: UpdateChannel;
+  setUpdateChannel: (value: UpdateChannel) => Promise<void>;
   openModal: () => void;
   closeModal: () => void;
   toggleModal: () => void;
@@ -79,6 +89,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const [autoUpdateLoaded, setAutoUpdateLoaded] = useState(false);
   const [updateSource, setUpdateSourceState] = useState<UpdateSource>(DEFAULT_UPDATE_SOURCE);
   const [updateSourceLoaded, setUpdateSourceLoaded] = useState(false);
+  const [updateChannel, setUpdateChannelState] = useState<UpdateChannel>(DEFAULT_UPDATE_CHANNEL);
+  const [updateChannelLoaded, setUpdateChannelLoaded] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0); // 目标进度
   const [displayProgress, setDisplayProgress] = useState(0); // 平滑显示的进度
   const [isDownloadComplete, setIsDownloadComplete] = useState(false);
@@ -90,6 +102,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const autoUpdateEnabledRef = useRef(true);
   const updateSourceLoadedRef = useRef(false);
   const updateSourceRef = useRef<UpdateSource>(DEFAULT_UPDATE_SOURCE);
+  const updateChannelLoadedRef = useRef(false);
+  const updateChannelRef = useRef<UpdateChannel>(DEFAULT_UPDATE_CHANNEL);
   const downloadCancelledRef = useRef(false);
   const isDownloadingRef = useRef(false);
   const targetProgressRef = useRef(0);
@@ -170,6 +184,46 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     })();
   }, []);
 
+  // 读取更新通道设置（正式版 / 测试版 pre-version）
+  useEffect(() => {
+    (async () => {
+      let v: UpdateChannel = DEFAULT_UPDATE_CHANNEL;
+      try {
+        const raw = await store.get<unknown>(UPDATE_CHANNEL_KEY);
+        if (raw === "stable" || raw === "prerelease") {
+          v = raw;
+        } else {
+          const ls = localStorage.getItem(UPDATE_CHANNEL_KEY);
+          if (ls === "stable" || ls === "prerelease") {
+            v = ls;
+          }
+        }
+      } catch (error) {
+        console.error("Failed to load update channel setting:", error);
+      } finally {
+        setUpdateChannelState(v);
+        updateChannelRef.current = v;
+        updateChannelLoadedRef.current = true;
+        setUpdateChannelLoaded(true);
+      }
+    })();
+  }, []);
+
+  // 监听更新通道设置变更广播（设置页等同步）
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<UpdateChannel>).detail;
+      if (detail === "stable" || detail === "prerelease") {
+        setUpdateChannelState(detail);
+        updateChannelRef.current = detail;
+      }
+    };
+    window.addEventListener("update-channel-setting-changed", handler as EventListener);
+    return () => {
+      window.removeEventListener("update-channel-setting-changed", handler as EventListener);
+    };
+  }, []);
+
   // 监听更新源设置变更广播（设置页等同步）
   useEffect(() => {
     const handler = (e: Event) => {
@@ -207,6 +261,9 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     updateSourceRef.current = updateSource;
   }, [updateSource]);
+  useEffect(() => {
+    updateChannelRef.current = updateChannel;
+  }, [updateChannel]);
   useEffect(() => {
     isDownloadingRef.current = isDownloading;
   }, [isDownloading]);
@@ -278,6 +335,22 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       await store.save();
     } catch (error) {
       console.error("Failed to save update source setting:", error);
+    }
+  }, []);
+
+  const setUpdateChannel = useCallback(async (value: UpdateChannel) => {
+    setUpdateChannelState(value);
+    updateChannelRef.current = value;
+    localStorage.setItem(UPDATE_CHANNEL_KEY, value);
+    window.dispatchEvent(new CustomEvent("update-channel-setting-changed", { detail: value }));
+    // 切换通道后旧的更新检查结果不再适用，下一次检查/启动按新通道重新判断
+    setHasUpdate(false);
+    setLatestRelease(null);
+    try {
+      await store.set(UPDATE_CHANNEL_KEY, value);
+      await store.save();
+    } catch (error) {
+      console.error("Failed to save update channel setting:", error);
     }
   }, []);
 
@@ -541,11 +614,15 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     if (!isStartupComplete) return;
     if (!autoUpdateLoaded) return;
     if (!updateSourceLoaded) return;
+    if (!updateChannelLoaded) return;
     if (downloadStartedRef.current) return;
 
     (async () => {
       try {
-        const release = await fetchLatestRelease(updateSourceRef.current);
+        const release = await fetchLatestRelease(
+          updateSourceRef.current,
+          updateChannelRef.current,
+        );
         if (release) {
           const found = compareVersions(CURRENT_VERSION, release.tag_name);
           if (found) {
@@ -563,7 +640,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         console.error("[Update] 启动更新检查失败:", error);
       }
     })();
-  }, [isStartupComplete, autoUpdateLoaded, updateSourceLoaded, startDownload]);
+  }, [isStartupComplete, autoUpdateLoaded, updateSourceLoaded, updateChannelLoaded, startDownload]);
 
   // 托盘"检查更新"事件
   useEffect(() => {
@@ -578,7 +655,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 
       setTimeout(async () => {
         // 等待静默更新设置加载完成，避免竞态误用默认值（true）
-        while (!autoUpdateLoadedRef.current || !updateSourceLoadedRef.current) {
+        while (!autoUpdateLoadedRef.current || !updateSourceLoadedRef.current || !updateChannelLoadedRef.current) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
         // 静默更新已关闭：托盘检查不再下载、不再弹窗，仅提示已关闭
@@ -597,7 +674,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           return;
         }
         try {
-          const release = await fetchLatestRelease(updateSourceRef.current);
+          const release = await fetchLatestRelease(
+            updateSourceRef.current,
+            updateChannelRef.current,
+          );
           if (release) {
             const found = compareVersions(CURRENT_VERSION, release.tag_name);
             if (found) {
@@ -645,7 +725,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     }
     setIsChecking(true);
     try {
-      const release = await fetchLatestRelease(updateSourceRef.current);
+      const release = await fetchLatestRelease(
+        updateSourceRef.current,
+        updateChannelRef.current,
+      );
       if (release) {
         const found = compareVersions(CURRENT_VERSION, release.tag_name);
         if (found) {
@@ -690,7 +773,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     if (isDownloading || isDownloadComplete) return;
     let release = latestRelease;
     if (!release) {
-      release = await fetchLatestRelease(updateSourceRef.current);
+      release = await fetchLatestRelease(
+        updateSourceRef.current,
+        updateChannelRef.current,
+      );
     }
     if (!release) {
       toast({
@@ -758,6 +844,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       setAutoUpdateEnabled,
       updateSource,
       setUpdateSource,
+      updateChannel,
+      setUpdateChannel,
       openModal,
       closeModal,
       toggleModal,
@@ -779,6 +867,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       setAutoUpdateEnabled,
       updateSource,
       setUpdateSource,
+      updateChannel,
+      setUpdateChannel,
       openModal,
       closeModal,
       toggleModal,

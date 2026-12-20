@@ -6,6 +6,8 @@ const GITEE_OWNER = "bobliu0121";
 const GITEE_REPO = "neobox";
 
 export type UpdateSource = "github" | "gitee";
+/** 更新通道：stable 只收正式版，prerelease（测试版 / pre-version）同时接收预发布版本 */
+export type UpdateChannel = "stable" | "prerelease";
 
 export interface ReleaseInfo {
   tag_name: string;
@@ -18,6 +20,10 @@ export interface ReleaseInfo {
   }>;
   published_at: string;
   html_url: string;
+  /** GitHub / Gitee 发布标记：预发布版本 */
+  prerelease?: boolean;
+  /** GitHub 草稿（列表接口可能返回，不参与更新） */
+  draft?: boolean;
 }
 
 interface GiteeRelease {
@@ -27,6 +33,7 @@ interface GiteeRelease {
   created_at?: string;
   published_at?: string;
   html_url?: string;
+  prerelease?: boolean;
   assets?: Array<{
     name?: string;
     browser_download_url?: string;
@@ -102,7 +109,46 @@ function normalizeGiteeRelease(raw: GiteeRelease): ReleaseInfo | null {
     html_url:
       raw.html_url ||
       `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${encodeURIComponent(tag)}`,
+    prerelease: !!raw.prerelease || isPrereleaseVersion(tag),
   };
+}
+
+/** 列表接口取更新候选项：草稿不参与；正式版通道过滤预发布版本 */
+function pickBestRelease(list: ReleaseInfo[], channel: UpdateChannel): ReleaseInfo | null {
+  const candidates = list.filter(
+    (r) =>
+      !!r &&
+      typeof r.tag_name === "string" &&
+      r.tag_name.trim().length > 0 &&
+      !r.draft &&
+      (channel === "prerelease" ||
+        (!r.prerelease && !isPrereleaseVersion(r.tag_name))),
+  );
+  if (candidates.length === 0) return null;
+  return candidates.reduce((best, cur) =>
+    compareSemver(cur.tag_name, best.tag_name) > 0 ? cur : best,
+  );
+}
+
+async function fetchGithubList(channel: UpdateChannel): Promise<ReleaseInfo | null> {
+  const raw = await fetchJson<ReleaseInfo[]>(
+    githubBaseUrl("/releases", "?per_page=50"),
+    githubHeaders,
+  );
+  if (!Array.isArray(raw)) return null;
+  return pickBestRelease(raw, channel);
+}
+
+async function fetchGiteeList(channel: UpdateChannel): Promise<ReleaseInfo | null> {
+  const raw = await fetchJson<GiteeRelease[]>(
+    giteeBaseUrl("/releases", "?direction=desc&page=1&per_page=50"),
+    giteeHeaders,
+  );
+  if (!Array.isArray(raw)) return null;
+  const list = raw
+    .map((item) => normalizeGiteeRelease(item))
+    .filter((item): item is ReleaseInfo => item !== null);
+  return pickBestRelease(list, channel);
 }
 
 async function fetchGithubLatest(): Promise<ReleaseInfo | null> {
@@ -165,12 +211,24 @@ async function fetchWithFallback(
 
 export async function fetchLatestRelease(
   preferred: UpdateSource = "gitee",
+  channel: UpdateChannel = "stable",
 ): Promise<ReleaseInfo | null> {
   const secondary = getFallbackSource(preferred);
-  return fetchWithFallback(
-    preferred === "github" ? fetchGithubLatest : fetchGiteeLatest,
-    secondary === "github" ? fetchGithubLatest : fetchGiteeLatest,
-  );
+  const fetchLatestFrom = (source: UpdateSource) =>
+    source === "github" ? fetchGithubLatest : fetchGiteeLatest;
+  const fetchListFrom = (source: UpdateSource) => () =>
+    source === "github" ? fetchGithubList(channel) : fetchGiteeList(channel);
+
+  if (channel === "prerelease") {
+    // 预发布通道：需要看完整发布列表（GitHub/Gitee 的 /latest 只给正式版）
+    const fromList = await fetchWithFallback(
+      fetchListFrom(preferred),
+      fetchListFrom(secondary),
+    );
+    if (fromList) return fromList;
+    // 列表接口不可用时退回 latest 接口（至少还能拿到正式版）
+  }
+  return fetchWithFallback(fetchLatestFrom(preferred), fetchLatestFrom(secondary));
 }
 
 export async function fetchAllReleases(): Promise<ReleaseInfo[]> {
@@ -200,20 +258,84 @@ export async function fetchReleaseByTag(
   );
 }
 
-export function compareVersions(current: string, latest: string): boolean {
-  const cleanCurrent = current.replace(/^v/, "");
-  const cleanLatest = latest.replace(/^v/, "");
+interface ParsedVersion {
+  core: number[];
+  /** 预发布标识（空数组表示正式版） */
+  pre: string[];
+}
 
-  const currentParts = cleanCurrent.split(".").map(Number);
-  const latestParts = cleanLatest.split(".").map(Number);
+function parseVersion(version: string): ParsedVersion {
+  const cleaned = version.trim().replace(/^v/i, "").split("+")[0];
+  const dash = cleaned.indexOf("-");
+  const coreStr = dash >= 0 ? cleaned.slice(0, dash) : cleaned;
+  const preStr = dash >= 0 ? cleaned.slice(dash + 1) : "";
+  const core = coreStr.split(".").map((part) => {
+    const n = parseInt(part, 10);
+    return Number.isFinite(n) ? n : 0;
+  });
+  const pre = preStr ? preStr.split(".").filter((part) => part.length > 0) : [];
+  return { core, pre };
+}
 
-  for (let i = 0; i < Math.max(currentParts.length, latestParts.length); i++) {
-    const currentPart = currentParts[i] || 0;
-    const latestPart = latestParts[i] || 0;
+/** 是否为预发布版本（如 1.5.0-pre1、1.5.0-beta.2） */
+export function isPrereleaseVersion(version: string): boolean {
+  return parseVersion(version).pre.length > 0;
+}
 
-    if (latestPart > currentPart) return true;
-    if (latestPart < currentPart) return false;
+/** 自然比较：pre2 < pre10（纯按 SemVer 字典序会反过来，这里对字母数字混合段逐段比数字） */
+function compareIdentifier(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a);
+  const bNum = /^\d+$/.test(b);
+  if (aNum && bNum) {
+    const d = parseInt(a, 10) - parseInt(b, 10);
+    return d === 0 ? 0 : d > 0 ? 1 : -1;
   }
+  // SemVer：数字标识优先级低于字母标识
+  if (aNum !== bNum) return aNum ? -1 : 1;
+  const aParts = a.match(/\d+|\D+/g) ?? [a];
+  const bParts = b.match(/\d+|\D+/g) ?? [b];
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const x = aParts[i];
+    const y = bParts[i];
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const d = parseInt(x, 10) - parseInt(y, 10);
+      if (d !== 0) return d > 0 ? 1 : -1;
+    } else if (x !== y) {
+      return x > y ? 1 : -1;
+    }
+  }
+  return 0;
+}
 
-  return false;
+/** 比较两个版本，a 比 b 新返回正数，旧返回负数，相同返回 0（支持 v 前缀与 -pre1 预发布） */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const coreLen = Math.max(pa.core.length, pb.core.length);
+  for (let i = 0; i < coreLen; i++) {
+    const d = (pa.core[i] || 0) - (pb.core[i] || 0);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  // 同主版本：正式版 > 预发布版
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    // 前缀相同则标识更少者更旧：1.0.0-alpha < 1.0.0-alpha.1
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const d = compareIdentifier(pa.pre[i], pb.pre[i]);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+export function compareVersions(current: string, latest: string): boolean {
+  return compareSemver(latest, current) > 0;
 }
