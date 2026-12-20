@@ -55,6 +55,7 @@ import {
   LuGitFork,
   LuGitBranch,
   LuMessageCircle,
+  LuCloud,
 } from "react-icons/lu";
 import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -2694,6 +2695,26 @@ function AboutSettings() {
   // 原作者与原始仓库
   const ORIGIN_AUTHOR_NAME = "MuLiuSaMa";
   const ORIGIN_REPO_URL = "https://github.com/MuLiuSaMa/NexBox";
+  // 音乐模块功能参考的项目（独立实现，未使用其源码）
+  const CLOUDY_REPO_URL = "https://github.com/nya-owo/cloudy";
+  const acknowledgements = [
+    {
+      key: "nexbox",
+      title: "NexBox",
+      subtitle: "MuLiuSaMa · github.com/MuLiuSaMa/NexBox",
+      desc: t("settings.aboutSettings.ackNexboxDesc"),
+      url: ORIGIN_REPO_URL,
+      icon: <LuGitFork size={20} />,
+    },
+    {
+      key: "cloudy",
+      title: "cloudy",
+      subtitle: "nya-owo · github.com/nya-owo/cloudy",
+      desc: t("settings.aboutSettings.ackCloudyDesc"),
+      url: CLOUDY_REPO_URL,
+      icon: <LuCloud size={20} />,
+    },
+  ];
 
   // ⚠️ 版本号必须运行时从 Tauri 读取，不能硬编码。
   // 这里曾写死 "1.2.1"，导致「关于」页永远显示 1.2.1，
@@ -2712,7 +2733,7 @@ function AboutSettings() {
       } catch (e) {
         // 拿不到就回退到包版本，至少不会显示空白
         console.error("读取应用版本失败:", e);
-        if (!cancelled) setCurrentVersion("1.4.7");
+        if (!cancelled) setCurrentVersion("1.5.0");
       }
     })();
     return () => {
@@ -3194,6 +3215,62 @@ function AboutSettings() {
         ))}
       </SimpleGrid>
 
+
+      {/* 鸣谢：NexBox 原始项目 + cloudy（音乐增强功能参考） */}
+      <Box mb={4}>
+        <Text fontSize="md" fontWeight="bold" mb={3} color={titleColor}>
+          {t("settings.aboutSettings.acknowledgementsTitle")}
+        </Text>
+        <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
+          {acknowledgements.map((item) => (
+            <LiquidGlassCard
+              key={item.key}
+              className="no-bounce"
+              role="group"
+              p={5}
+              cursor="pointer"
+              onClick={() => handleOpenLink(item.url)}
+              tabIndex={0}
+              transition="border-color 0.2s"
+              _hover={{ borderColor: getActiveColor() }}
+              _focusVisible={{
+                boxShadow: `0 0 0 2px ${getActiveColor()}`,
+                outline: "none",
+              }}
+            >
+              <HStack spacing={4} align="flex-start">
+                <Box
+                  w="42px"
+                  h="42px"
+                  borderRadius="lg"
+                  bg={iconBg}
+                  color={labelColor}
+                  display="flex"
+                  alignItems="center"
+                  justifyContent="center"
+                  flexShrink={0}
+                >
+                  {item.icon}
+                </Box>
+                <VStack spacing={1} align="start" flex={1} minW={0}>
+                  <Text fontSize="md" fontWeight="bold" color={labelColor} noOfLines={1}>
+                    {item.title}
+                  </Text>
+                  <Text fontSize="xs" color={subLabelColor} noOfLines={1}>
+                    {item.subtitle}
+                  </Text>
+                  <Text fontSize="xs" color={subLabelColor} mt={1} lineHeight={1.6} whiteSpace="normal">
+                    {item.desc}
+                  </Text>
+                </VStack>
+                <Box color={arrowColor} _groupHover={{ color: getActiveColor() }} flexShrink={0}>
+                  <Text fontSize="xl" lineHeight="1">›</Text>
+                </Box>
+              </HStack>
+            </LiquidGlassCard>
+          ))}
+        </SimpleGrid>
+      </Box>
 
       <LiquidGlassCard p={6} boxShadow="sm" mb={6}>
         <Text fontSize="lg" fontWeight="bold" mb={4} color={titleColor}>

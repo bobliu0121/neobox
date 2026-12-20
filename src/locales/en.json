@@ -1457,6 +1457,9 @@
       "noUpdateAsset": "No automatic update package for this version",
       "noUpdateAssetHint": "Please try again later, or download manually from Releases",
       "acknowledgments": "Acknowledgments",
+      "acknowledgementsTitle": "Acknowledgements",
+      "ackNexboxDesc": "The original NeoBox project — the foundation for hardware monitoring, system optimization, and desktop tools in this project.",
+      "ackCloudyDesc": "Reference for the design and sound of the music module's Analysis view, loudness normalization, song transitions, and sound effects; these features are independently implemented without using its source code.",
       "specialThanks": {
         "title": "Special Thanks"
       },

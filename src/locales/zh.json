@@ -1283,6 +1283,9 @@
       "noUpdateAsset": "该版本暂未提供自动更新包",
       "noUpdateAssetHint": "请稍后重试，或前往 Releases 手动下载",
       "acknowledgments": "致谢",
+      "acknowledgementsTitle": "鸣谢",
+      "ackNexboxDesc": "NeoBox 原始项目：本项目硬件监控、系统优化与桌面工具的基础。",
+      "ackCloudyDesc": "音乐模块「分析」播放样式、音量均衡、歌曲过渡与音效的功能设计与听感参考；相关功能为独立实现，未使用其源码。",
       "specialThanks": {
         "title": "特别鸣谢"
       },
