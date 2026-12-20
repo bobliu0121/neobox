@@ -219,16 +219,18 @@ export async function fetchLatestRelease(
   const fetchListFrom = (source: UpdateSource) => () =>
     source === "github" ? fetchGithubList(channel) : fetchGiteeList(channel);
 
+  // 两个通道都优先看发布列表：/latest 接口在 Gitee 上不区分预发布，可能把 -pre 当成最新正式版
+  const fromList = await fetchWithFallback(
+    fetchListFrom(preferred),
+    fetchListFrom(secondary),
+  );
+  if (fromList) return fromList;
   if (channel === "prerelease") {
-    // 预发布通道：需要看完整发布列表（GitHub/Gitee 的 /latest 只给正式版）
-    const fromList = await fetchWithFallback(
-      fetchListFrom(preferred),
-      fetchListFrom(secondary),
-    );
-    if (fromList) return fromList;
-    // 列表接口不可用时退回 latest 接口（至少还能拿到正式版）
+    // 列表接口异常时退回 latest 接口（至少还能拿到正式版）
+    return fetchWithFallback(fetchLatestFrom(preferred), fetchLatestFrom(secondary));
   }
-  return fetchWithFallback(fetchLatestFrom(preferred), fetchLatestFrom(secondary));
+  // 正式版通道：列表中没有符合条件的正式版（或接口失败）时不提示更新
+  return null;
 }
 
 export async function fetchAllReleases(): Promise<ReleaseInfo[]> {
