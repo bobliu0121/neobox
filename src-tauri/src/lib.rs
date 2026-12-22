@@ -871,7 +871,6 @@ pub fn run() {
         hardware::get_os_version,
         hardware::get_disk_health_info,
         disk_optimize::optimize_disk,
-        music::get_music_files,
         music::import_local_music,
         music::import_local_music_folder,
         music::get_local_lyric,

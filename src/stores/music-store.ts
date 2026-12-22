@@ -31,6 +31,13 @@ import { ensureAudioContextActive } from "@/lib/audio-spectrum";
 import { configureLoudnessNormalize, onTrackStarted } from "@/lib/loudness-normalize";
 import { onEffectTrackStarted } from "@/lib/audio-effects";
 import {
+  explainPlayFailure,
+  explainMediaError,
+  explainTrialNotice,
+  failureToast,
+  type PlayFailureInfo,
+} from "@/lib/music-failure";
+import {
   hasPendingMainFade,
   interruptTransition,
   onTransitionSeek,
@@ -95,12 +102,56 @@ let qishuiQrPolling = false;
  */
 function notifyQishuiDepsMissing(e: unknown): boolean {
   if (!String(e).includes("QISHUI_DEPS_MISSING")) return false;
+  const fail = explainPlayFailure({ provider: "qishui", error: e });
   useMusicStore.setState((s) => ({
     qishuiDeps: { ...s.qishuiDeps, checked: true, ready: false, downloading: false },
-    musicToast: { type: "warning", message: "汽水音乐需下载 Node 包后才能播放「听歌模式」与 VIP 全曲" },
+    musicToast: failureToast(fail),
   }));
   void useMusicStore.getState().checkQishuiDeps(true);
   return true;
+}
+
+/**
+ * 播放失败统一出口：
+ * - 单曲级受限（会员/登录/版权/平台限制等）→ 展示该类型的独立说明，并按队列自动跳下一首；
+ * - 系统性故障（汽水缺少签名组件）→ 只说明不跳歌，避免整条队列被无意义地刷完。
+ * 说明文案统一来自 `lib/music-failure.ts`，各平台同一类失败口径一致。
+ */
+function reportPlaybackFailure(fail: PlayFailureInfo): void {
+  if (!fail.autoSkip) {
+    isAutoSkipping = false;
+    unplayableSkipCount = 0;
+    useMusicStore.setState({ isPlaying: false, musicToast: failureToast(fail) });
+    return;
+  }
+  useMusicStore.setState({ isPlaying: false });
+  if (unplayableSkipCount < 10) {
+    unplayableSkipCount++;
+    isAutoSkipping = true;
+    useMusicStore.setState({
+      musicToast: { ...failureToast(fail), message: `${fail.label}（已自动切换下一首）` },
+    });
+    // 延迟跳转，让说明可见
+    setTimeout(() => {
+      if (useMusicStore.getState().playQueue.length > 1) {
+        useMusicStore.getState().nextTrack();
+      } else {
+        // 队列只有这一首：停住并清零计数，让下次点击能正常再报一次
+        isAutoSkipping = false;
+        unplayableSkipCount = 0;
+      }
+    }, 1200);
+  } else {
+    // 连续跳过太多，停下
+    isAutoSkipping = false;
+    unplayableSkipCount = 0;
+    useMusicStore.setState({
+      musicToast: {
+        ...failureToast(fail),
+        message: `连续多首无法播放（${fail.label}），已停止自动切换`,
+      },
+    });
+  }
 }
 
 /**
@@ -271,7 +322,7 @@ interface MusicState {
   nbmusicTrackLyrics: Lyrics | null;
 
   // Toast 通知
-  musicToast: { type: "warning" | "success" | "error"; message: string } | null;
+  musicToast: { type: "warning" | "success" | "error" | "info"; message: string; description?: string } | null;
 
   // 看广告解锁 VIP 歌曲：非空时前端显示广告弹窗
   adUnlockSong: Song | null;
@@ -769,38 +820,29 @@ function onAudioError() {
   if (!st.currentSong) return;
 
   const mediaErr = audio?.error;
-  const codeText = mediaErr
-    ? (() => {
-        switch (mediaErr.code) {
-          case 1: return "加载被中止";
-          case 2: return "网络错误";
-          case 3: return "音频解码失败";
-          case 4: return "音频格式不受支持或链接已失效";
-          default: return `错误码 ${mediaErr.code}`;
-        }
-      })()
-    : "未知错误";
+  const fail = explainMediaError(st.currentSong.provider, mediaErr?.code ?? null);
+  const codeText = fail.label;
 
   console.warn("[Music] audio error:", codeText, audio?.src);
   useMusicStore.setState({ isPlaying: false });
 
-  if (unplayableSkipCount < 10) {
+  if (fail.autoSkip && unplayableSkipCount < 10) {
     unplayableSkipCount++;
     isAutoSkipping = true;
     useMusicStore.setState({
-      musicToast: { type: "error", message: `播放失败（${codeText}），已自动切换下一首` },
+      musicToast: { ...failureToast(fail), message: `${fail.label}，已自动切换下一首` },
     });
     setTimeout(() => {
       if (useMusicStore.getState().playQueue.length > 1) {
         useMusicStore.getState().nextTrack();
       }
-    }, 800);
+    }, 1200);
   } else {
     // 连续失败过多：停下，避免无限循环重试
     isAutoSkipping = false;
     unplayableSkipCount = 0;
     useMusicStore.setState({
-      musicToast: { type: "error", message: `连续多首播放失败（${codeText}），已停止自动切换` },
+      musicToast: { ...failureToast(fail), message: `连续多首播放失败（${codeText}），已停止自动切换` },
     });
   }
 }
@@ -2481,17 +2523,20 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           }
           if (link) {
             if (mySeq !== playSongSeq) return;
+            const linkSong = songFromNbmusicLink(song, link);
             try {
-              const linkSong = songFromNbmusicLink(song, link);
               const result = await requestSongUrl(linkSong, get().playbackQuality);
               if (mySeq !== playSongSeq) return;
               if (!result.playable || !result.url) {
                 set({
                   isPlaying: false,
-                  musicToast: {
-                    type: "warning",
-                    message: result.message || "在线链接已失效（可能需要会员或已下架）",
-                  },
+                  musicToast: failureToast(
+                    explainPlayFailure({
+                      provider: linkSong.provider,
+                      reason: result.reason,
+                      message: result.message,
+                    })
+                  ),
                 });
                 return;
               }
@@ -2505,6 +2550,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
                 isPlaying: true,
                 currentQuality: result.quality || "在线链接",
                 currentBitrate: result.br || 0,
+                ...(result.trial ? { musicToast: explainTrialNotice(linkSong.provider) } : {}),
               });
               pushSmtc(true);
               recordPlayHistory(song, !!opts?.fromHistory);
@@ -2513,7 +2559,9 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               console.error("Play link-mode nbmusic failed:", err);
               set({
                 isPlaying: false,
-                musicToast: { type: "warning", message: "在线链接播放失败，请检查网络或歌曲是否下架" },
+                musicToast: failureToast(
+                  explainPlayFailure({ provider: linkSong.provider, error: err })
+                ),
               });
             }
             return;
@@ -2618,44 +2666,15 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       if (mySeq !== playSongSeq) return;
 
       if (!result.playable || !result.url) {
-        console.warn("Cannot play:", result.message);
-        set({ isPlaying: false });
-
-        // 检查是否因版权/会员限制无法播放，自动跳过
-        if (unplayableSkipCount < 10) {
-          unplayableSkipCount++;
-          isAutoSkipping = true;
-          // 判断是否版权相关
-          const msg = result.message || "";
-          const isCopyright = msg.includes("版权") || msg.includes("会员") || msg.includes("copyright") || result.reason === "QQ_URL_UNAVAILABLE";
-          set({
-            musicToast: {
-              type: "warning",
-              message: isCopyright ? "无版权" : (result.message || "无法播放"),
-            },
-          });
-          // 延迟跳转，让 toast 可见
-          setTimeout(() => {
-            if (get().playQueue.length > 1) {
-              get().nextTrack();
-            } else {
-              // 队列只有这一首：本应停住，但用户此时再点同一首歌会命中
-              // 上面的计数上限而永远拿不到提示 —— 重置计数，让下次点击能正常报错
-              isAutoSkipping = false;
-              unplayableSkipCount = 0;
-            }
-          }, 800);
-        } else {
-          // 连续跳过太多，停下
-          isAutoSkipping = false;
-          unplayableSkipCount = 0;
-          set({
-            musicToast: {
-              type: "warning",
-              message: "当前队列中多首歌曲无法播放，已停止自动切换",
-            },
-          });
-        }
+        console.warn("Cannot play:", result.reason, result.message);
+        // 按平台 reason 码 + message 归类出独立的失败说明（会员/登录/版权/平台限制等）
+        reportPlaybackFailure(
+          explainPlayFailure({
+            provider: song.provider,
+            reason: result.reason,
+            message: result.message,
+          })
+        );
         return;
       }
 
@@ -2670,7 +2689,14 @@ export const useMusicStore = create<MusicState>((set, get) => ({
 
       if (mySeq !== playSongSeq) return;
 
-      set({ isPlaying: true, proxyPort: state.proxyPort || get().proxyPort, currentQuality: qualityLabel(result.quality), currentBitrate: result.br });
+      set({
+        isPlaying: true,
+        proxyPort: state.proxyPort || get().proxyPort,
+        currentQuality: qualityLabel(result.quality),
+        currentBitrate: result.br,
+        // 只拿到试听片段时单独说明（如未登录/VIP 歌曲只给 30 秒）
+        ...(result.trial ? { musicToast: explainTrialNotice(song.provider) } : {}),
+      });
       pushSmtc(true);
       recordPlayHistory(song, !!opts?.fromHistory);
       // 推送桌面歌词状态
@@ -2683,37 +2709,15 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     } catch (e) {
       if (mySeq !== playSongSeq) return;
       console.error("Play failed:", e);
-      notifyQishuiDepsMissing(e);
-      // 旧实现只打 console.error 就结束：后端 invoke 抛错（平台返回 403、
-      // 汽水缺少解密依赖、网络中断、URL 失效）时界面**没有任何反馈**，
-      // 用户看到的就是「点了播放但没反应」。
-      // 这里补上可见提示 + 与「无版权」一致的单次自动跳过，避免整条队列卡死。
-      const msg = String(e ?? "");
-      set({ isPlaying: false });
-      if (unplayableSkipCount < 10) {
-        unplayableSkipCount++;
-        isAutoSkipping = true;
-        set({
-          musicToast: {
-            type: "error",
-            message: `播放失败：${msg.slice(0, 120) || "未知错误"}`,
-          },
-        });
-        setTimeout(() => {
-          if (get().playQueue.length > 1) {
-            get().nextTrack();
-          }
-        }, 800);
-      } else {
+      // 汽水签名组件缺失是系统性故障：专属说明 + 不自动跳歌
+      if (notifyQishuiDepsMissing(e)) {
+        set({ isPlaying: false });
         isAutoSkipping = false;
         unplayableSkipCount = 0;
-        set({
-          musicToast: {
-            type: "error",
-            message: `播放失败：${msg.slice(0, 120) || "未知错误"}`,
-          },
-        });
+        return;
       }
+      // 其余异常按平台 + 文本归类后给出独立说明（会员/登录/版权/网络/超时等）
+      reportPlaybackFailure(explainPlayFailure({ provider: song.provider, error: e }));
     }
   },
 
@@ -3222,10 +3226,23 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           state.audioRef.currentTime = resumeAt;
           if (wasPlaying) state.audioRef.play().catch(() => {});
           set({ currentQuality: qualityLabel(result.quality), currentBitrate: result.br });
+        } else {
+          // 切换音质只影响正在播放的这一首：不自动跳歌，只给出该失败类型的说明
+          set({
+            musicToast: failureToast(
+              explainPlayFailure({ provider: song.provider, reason: result.reason, message: result.message })
+            ),
+          });
         }
       } catch (e) {
         console.error("Failed to switch quality:", e);
-        notifyQishuiDepsMissing(e);
+        if (!notifyQishuiDepsMissing(e)) {
+          set({
+            musicToast: failureToast(
+              explainPlayFailure({ provider: get().currentSong?.provider ?? get().playbackSource, error: e })
+            ),
+          });
+        }
       }
     }
   },
@@ -3856,7 +3873,10 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     } catch (e) {
       console.error("playQishuiFeed failed:", e);
       if (!notifyQishuiDepsMissing(e)) {
-        set({ musicToast: { type: "warning", message: "汽水听歌模式加载失败" } });
+        set({
+          isPlaying: false,
+          musicToast: failureToast(explainPlayFailure({ provider: "qishui", error: e })),
+        });
       }
     }
   },

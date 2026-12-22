@@ -4513,8 +4513,9 @@ export default function MusicPage() {
     if (musicToast) {
       toast({
         title: musicToast.message,
+        description: musicToast.description,
         status: musicToast.type,
-        duration: 3000,
+        duration: musicToast.description ? 6000 : 3000,
         isClosable: true,
       });
       useMusicStore.setState({ musicToast: null });

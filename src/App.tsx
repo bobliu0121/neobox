@@ -79,7 +79,6 @@ import { SplashScreen } from "./components/SplashScreen";
 import { StartupAdModal } from "./components/ads/startup-ad-popup";
 import { useAds } from "./hooks/use-ads";
 import { useAppStartup } from "./contexts/app-startup-context";
-import { MusicProvider } from "./contexts/music-context";
 
 import { DynamicIslandHost } from "./components/ui/dynamic-island";
 import { AccelIslandBridge } from "./components/ui/accel-island-bridge";
@@ -303,7 +302,7 @@ function App({ musicOnly = false }: { musicOnly?: boolean }) {
   // 不挂载启动动画、开屏广告、主页、灵动岛桥接及其他模块。
   if (musicOnly) {
     return (
-      <MusicProvider>
+      <>
         <MainWindowEffects musicOnly />
         <MainLayout musicOnly>
           <RouteErrorBoundary key="music-only" area="音乐播放器">
@@ -312,12 +311,12 @@ function App({ musicOnly = false }: { musicOnly?: boolean }) {
             </Suspense>
           </RouteErrorBoundary>
         </MainLayout>
-      </MusicProvider>
+      </>
     );
   }
 
   return (
-    <MusicProvider>
+    <>
       <>
         <MainWindowEffects />
         {/* 启动动画自己决定何时消失：必须「启动完成 && 视频播完」两者都满足。
@@ -656,7 +655,7 @@ function App({ musicOnly = false }: { musicOnly?: boolean }) {
         <AccelIslandBridge />
         <IslandRemoteBridge />
       </>
-    </MusicProvider>
+    </>
   );
 }
 

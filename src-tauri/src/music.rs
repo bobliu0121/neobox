@@ -7,12 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct MusicFile {
-    pub name: String,
-    pub path: String,
-}
-
 /// 本地导入歌曲的元信息（provider 为 "local"）
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct LocalSongInfo {
@@ -549,55 +543,6 @@ fn save_cover_from_file(cache_dir: &Path, cache_key: &str, path: &Path) -> Strin
         }
         _ => String::new(),
     }
-}
-
-#[tauri::command]
-pub async fn get_music_files() -> Result<Vec<MusicFile>, String> {
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let music_dir = cwd.join("public").join("music");
-
-    if !music_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut files = Vec::new();
-
-    let entries = std::fs::read_dir(&music_dir).map_err(|error| error.to_string())?;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| value.to_lowercase())
-            .unwrap_or_default();
-
-        if !is_supported_extension(&extension) {
-            continue;
-        }
-
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-
-        if name.is_empty() {
-            continue;
-        }
-
-        files.push(MusicFile {
-            name: name.clone(),
-            path: format!("music/{name}"),
-        });
-    }
-
-    files.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-    Ok(files)
 }
 
 /// Matroska 系容器（MKA / NBMusic）播放缓存键：路径 + 大小 + 修改时间，文件变化后自动失效。

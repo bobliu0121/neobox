@@ -93,8 +93,6 @@ if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
           return "zh";
         case "get_system_username":
           return "Bobliu";
-        case "get_music_files":
-          return [];
         case "search_get_drives":
           return [
             {
