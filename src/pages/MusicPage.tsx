@@ -2888,7 +2888,6 @@ const PROVIDER_TAG_META: Record<string, { name: string; logo?: string; color: st
   qqmusic: { name: "QQ音乐", logo: "/music-providers/qqmusic.webp", color: "#FEC135" },
   migu: { name: "咪咕", logo: "/music-providers/migu.webp", color: "#FF69B4" },
   qishui: { name: "汽水", logo: "/music-providers/qishui.webp", color: "#22C55E" },
-  spotify: { name: "Spotify", logo: "/music-providers/spotify.svg", color: "#1DB954" },
   local: { name: "本地", color: "#8B5CF6" },
 };
 
@@ -3672,7 +3671,6 @@ const SEARCH_PROVIDERS: { id: MusicProvider; name: string; logo: string }[] = [
   { id: "qqmusic", name: "QQ音乐", logo: "/music-providers/qqmusic.webp" },
   { id: "migu", name: "咪咕", logo: "/music-providers/migu.webp" },
   { id: "qishui", name: "汽水", logo: "/music-providers/qishui.webp" },
-  { id: "spotify", name: "Spotify", logo: "/music-providers/spotify.svg" },
 ];
 
 // ═══════════════════════════════════════════════
@@ -3770,14 +3768,6 @@ const MUSIC_PERMISSION_ROWS: {
     anon: "免费歌曲可完整听",
     login: "登录以解锁完整曲库与更高音质",
     vip: "VIP 歌曲需汽水音乐 VIP",
-  },
-  {
-    id: "spotify",
-    name: "Spotify",
-    logo: "/music-providers/spotify.svg",
-    anon: "配置 API 凭据后可搜索并听 30 秒官方试听",
-    login: "登录 Spotify 账号解锁完整播放（需 Premium + Web SDK）",
-    vip: "完整歌曲需 Spotify Premium 会员",
   },
 ];
 

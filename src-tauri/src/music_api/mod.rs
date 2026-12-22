@@ -7,7 +7,6 @@ pub mod models;
 pub mod netease;
 pub mod qishui;
 pub mod qqmusic;
-pub mod spotify;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -712,8 +711,6 @@ pub async fn music_get_login_statuses(app: AppHandle) -> Result<HashMap<String, 
     if let Some(info) = qq_result { result.insert("qqmusic".into(), info); }
     if let Some(info) = migu_result { result.insert("migu".into(), info); }
     if let Some(info) = qishui_result { result.insert("qishui".into(), info); }
-    // Spotify 试听版：凭据配置即视为已配置（无网络请求，直接读 store）
-    result.insert("spotify".into(), spotify::spotify_status_impl(&app));
     Ok(result)
 }
 
@@ -721,7 +718,7 @@ pub async fn music_get_login_statuses(app: AppHandle) -> Result<HashMap<String, 
 #[tauri::command]
 pub async fn music_switch_provider(app: AppHandle, provider: String) -> Result<(), String> {
     match provider.as_str() {
-        "netease" | "kugou" | "qqmusic" | "migu" | "qishui" | "spotify" => {}
+        "netease" | "kugou" | "qqmusic" | "migu" | "qishui" => {}
         _ => return Err(format!("Unknown provider: {}", provider)),
     }
     let store = app.store("music-cookies.json").map_err(|e| e.to_string())?;

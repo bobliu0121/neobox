@@ -263,9 +263,9 @@ pub struct SubtitleTrackInput {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NbmusicLink {
-    /// netease / kugou / qqmusic / migu / qishui / spotify
+    /// netease / kugou / qqmusic / migu / qishui
     pub provider: String,
-    /// 平台侧主 id（网易云 id、酷狗 hash、QQ mid、咪咕 contentId、汽水 id、Spotify id）
+    /// 平台侧主 id（网易云 id、酷狗 hash、QQ mid、咪咕 contentId、汽水 id）
     pub song_id: String,
     #[serde(default)]
     pub mid: Option<String>,

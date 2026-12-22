@@ -36,8 +36,6 @@ pub mod nbmusic;
 mod media_keys;
 mod music;
 mod network_optimize;
-#[allow(dead_code, unused_imports)]
-mod netease_lyrics;
 mod nvapi;
 mod nvidia_recording;
 mod recorder;
@@ -1005,12 +1003,6 @@ pub fn run() {
         music_api::qishui::qishui_deps_download,
         music_api::qishui::qishui_liked_tracks,
         music_api::qishui::qishui_like_toggle,
-        // === Spotify 试听版 API ===
-        music_api::spotify::spotify_search,
-        music_api::spotify::spotify_song_url,
-        music_api::spotify::spotify_configure,
-        music_api::spotify::spotify_status,
-        music_api::spotify::spotify_logout,
         // === 多平台管理 ===
         music_api::music_get_login_statuses,
         music_api::music_switch_provider,

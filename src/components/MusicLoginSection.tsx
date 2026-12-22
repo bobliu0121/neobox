@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import {
   HStack,
   VStack,
@@ -21,8 +20,6 @@ import {
   MenuList,
   MenuItem,
   Spinner,
-  Input,
-  FormLabel,
   useColorModeValue,
 } from "@chakra-ui/react";
 import { QRCodeSVG } from "qrcode.react";
@@ -86,13 +83,6 @@ const PROVIDERS: ProviderOption[] = [
     desc: "字节曲库 · 视频热门 BGM",
     color: "#22C55E",
     logo: "/music-providers/qishui.webp",
-  },
-  {
-    id: "spotify",
-    name: "Spotify",
-    desc: "国际曲库 · 30 秒试听（需自备 API 凭据）",
-    color: "#1DB954",
-    logo: "/music-providers/spotify.svg",
   },
 ];
 
@@ -195,11 +185,6 @@ export function MusicLoginSection() {
   const { getActiveColor, getContrastTextColor } = useThemeColor();
   const toast = useDynamicIsland("music");
   const [isSelecting, setIsSelecting] = useState(false);
-  // Spotify 凭据配置弹窗（Spotify 无扫码/网页登录，填 Client ID/Secret 即完成配置）
-  const [spotifyConfigOpen, setSpotifyConfigOpen] = useState(false);
-  const [spotifyClientId, setSpotifyClientId] = useState("");
-  const [spotifyClientSecret, setSpotifyClientSecret] = useState("");
-  const [spotifyConfigSaving, setSpotifyConfigSaving] = useState(false);
 
   const activeColor = getActiveColor();
   const contrastText = getContrastTextColor();
@@ -229,55 +214,7 @@ export function MusicLoginSection() {
       return;
     }
     setIsSelecting(false);
-    // Spotify 未配置凭据时先引导填写 Client ID/Secret
-    if (p.id === "spotify" && !loginInfos.spotify?.logged_in) {
-      setSpotifyClientId("");
-      setSpotifyClientSecret("");
-      setSpotifyConfigOpen(true);
-      return;
-    }
     switchPlaybackSource(p.id);
-  };
-
-  // 保存 Spotify 凭据 → 刷新登录态 → 自动切换为当前播放源
-  const saveSpotifyConfig = async () => {
-    if (!spotifyClientId.trim() || !spotifyClientSecret.trim()) {
-      toast({
-        title: "请填写完整的 Client ID 与 Client Secret",
-        status: "warning",
-        duration: 2500,
-        isClosable: true,
-      });
-      return;
-    }
-    setSpotifyConfigSaving(true);
-    try {
-      await invoke("spotify_configure", {
-        clientId: spotifyClientId.trim(),
-        clientSecret: spotifyClientSecret.trim(),
-      });
-      await useMusicStore.getState().loginStatusFor("spotify");
-      setSpotifyConfigOpen(false);
-      await switchPlaybackSource("spotify");
-      toast({
-        title: "Spotify 已配置",
-        description: "已启用搜索与 30 秒试听（完整播放需 Spotify Premium 客户端）",
-        status: "success",
-        duration: 3000,
-        isClosable: true,
-      });
-    } catch (e) {
-      console.error("spotify_configure failed:", e);
-      toast({
-        title: "Spotify 配置失败",
-        description: String(e),
-        status: "error",
-        duration: 4000,
-        isClosable: true,
-      });
-    } finally {
-      setSpotifyConfigSaving(false);
-    }
   };
 
   // 平台选择 Modal (已登录/未登录共用)
@@ -521,13 +458,6 @@ export function MusicLoginSection() {
                         });
                         return;
                       }
-                      if (p.id === "spotify") {
-                        // Spotify 无扫码/网页登录：填写 API 凭据即完成配置
-                        setSpotifyClientId("");
-                        setSpotifyClientSecret("");
-                        setSpotifyConfigOpen(true);
-                        return;
-                      }
                       // 「添加平台」语义 = 登录该平台账号（可选，解锁更高音质）
                       openLoginWindow(p.id);
                     }}
@@ -535,7 +465,7 @@ export function MusicLoginSection() {
                     <HStack spacing={3} w="100%">
                       <ProviderLogo src={p.logo} size={28} rounded="full" />
                       <Text fontSize="sm" color={textColor} flex={1}>
-                        {p.disabled ? p.name : p.id === "spotify" ? `配置${p.name}` : `添加${p.name}`}
+                        {p.disabled ? p.name : `添加${p.name}`}
                       </Text>
                       {p.disabled ? (
                         <Badge
@@ -600,61 +530,6 @@ export function MusicLoginSection() {
       </HStack>
       {platformModal}
       {qishuiQrModal}
-
-      {/* Spotify 凭据配置弹窗：填写官方 API Client ID / Client Secret 即完成配置 */}
-      <Modal isOpen={spotifyConfigOpen} onClose={() => setSpotifyConfigOpen(false)} isCentered>
-        <ModalOverlay />
-        <ModalContent bg={modalBg} border="1px solid" borderColor={modalBorder} maxW="440px" mx={4}>
-          <ModalHeader fontSize="md" pb={2}>
-            <HStack spacing={2}>
-              <ProviderLogo src="/music-providers/spotify.svg" size={24} rounded="full" />
-              <Text>配置 Spotify</Text>
-            </HStack>
-          </ModalHeader>
-          <ModalCloseButton />
-          <ModalBody pb={5}>
-            <VStack spacing={4} align="stretch">
-              <Text fontSize="xs" color={subTextColor} lineHeight="1.6">
-                Spotify 官方 API 需要自备应用凭据（免费）：登录 developer.spotify.com 创建应用后，复制 Client ID 与 Client Secret 填入即可。配置后即可搜索国际曲库并播放 30 秒官方试听片段；完整播放需 Spotify Premium 会员。
-              </Text>
-              <Box>
-                <FormLabel fontSize="xs" mb={1} color={textColor}>Client ID</FormLabel>
-                <Input
-                  value={spotifyClientId}
-                  onChange={(e) => setSpotifyClientId(e.target.value)}
-                  placeholder="32 位字符的 Client ID"
-                  size="sm"
-                  bg={modalBg}
-                  borderColor={modalBorder}
-                  autoFocus
-                />
-              </Box>
-              <Box>
-                <FormLabel fontSize="xs" mb={1} color={textColor}>Client Secret</FormLabel>
-                <Input
-                  value={spotifyClientSecret}
-                  onChange={(e) => setSpotifyClientSecret(e.target.value)}
-                  placeholder="32 位字符的 Client Secret"
-                  size="sm"
-                  bg={modalBg}
-                  borderColor={modalBorder}
-                  type="password"
-                />
-              </Box>
-              <Button
-                size="sm"
-                colorScheme="green"
-                isLoading={spotifyConfigSaving}
-                loadingText="保存中..."
-                onClick={saveSpotifyConfig}
-                w="100%"
-              >
-                保存并启用
-              </Button>
-            </VStack>
-          </ModalBody>
-        </ModalContent>
-      </Modal>
     </>
   );
 }

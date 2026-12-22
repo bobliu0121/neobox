@@ -959,13 +959,10 @@ async function requestSongUrlFromPlatform(song: Song, quality: string): Promise<
   if (song.provider === "qishui") {
     return invoke<SongUrlResult>("qishui_song_url", { id: song.id, quality });
   }
-  if (song.provider === "spotify") {
-    return invoke<SongUrlResult>("spotify_song_url", { id: song.id });
-  }
   return invoke<SongUrlResult>("music_song_url", { id: song.id, quality });
 }
 
-/** 按平台取歌词（保存 `.nbmusic` 用；Spotify 试听无歌词接口） */
+/** 按平台取歌词（保存 `.nbmusic` 用） */
 async function requestSongLyrics(song: Song): Promise<Lyrics> {
   if (song.provider === "kugou") {
     return invoke<Lyrics>("kugou_lyric", {
@@ -985,9 +982,6 @@ async function requestSongLyrics(song: Song): Promise<Lyrics> {
   }
   if (song.provider === "qishui") {
     return invoke<Lyrics>("qishui_lyric", { id: song.id });
-  }
-  if (song.provider === "spotify") {
-    return { lyric: "" };
   }
   return invoke<Lyrics>("music_lyric", { id: song.id });
 }
@@ -1351,7 +1345,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   importingLocal: false,
 
   loginInfo: null,
-  loginInfos: { netease: null, kugou: null, qqmusic: null, migu: null, qishui: null, spotify: null },
+  loginInfos: { netease: null, kugou: null, qqmusic: null, migu: null, qishui: null },
   playbackSource: "netease",
   searchProvider: "netease",
   currentSearchKeyword: "",
@@ -1801,7 +1795,10 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     // 加载播放源 (重启后恢复上次使用的平台)
     try {
       const source = await invoke<MusicProvider>("music_get_playback_source");
-      if (source) set({ playbackSource: source, searchProvider: source });
+      // 旧版本可能持久化过已移除的平台（如 spotify），回退到默认源
+      const validProviders: MusicProvider[] = ["netease", "kugou", "qqmusic", "migu", "qishui"];
+      const resolved = validProviders.includes(source) ? source : "netease";
+      set({ playbackSource: resolved, searchProvider: resolved });
     } catch {}
 
     // 防止 React Strict Mode 双重调用导致重复注册
@@ -2140,7 +2137,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : provider === "qqmusic" ? "qq_search"
         : provider === "migu" ? "migu_search"
         : provider === "qishui" ? "qishui_search"
-        : provider === "spotify" ? "spotify_search"
         : "music_search";
       const results = await invoke<Song[]>(cmd, { keywords, limit: 30 });
       // 仅当搜索平台与关键词均未变化时应用结果，避免切源/改词竞态下旧结果覆盖新结果
@@ -2183,14 +2179,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       }
       const cmd = provider === "kugou" ? "kugou_artist_search"
         : provider === "qqmusic" ? "qq_artist_search"
-        : provider === "spotify" ? "" // Spotify 试听版无歌手搜索
         : "music_artist_search";
-      if (provider === "spotify") {
-        if (get().searchProvider !== provider) return;
-        if (get().currentSearchKeyword !== trimmed) return;
-        set({ artistSearchResults: [] });
-        return;
-      }
       const results = await invoke<Artist[]>(cmd, { keywords, limit: 30 });
       // 仅当搜索平台与关键词均未变化时应用结果，避免切源/改词竞态覆盖
       if (get().searchProvider !== provider) return;
@@ -2234,12 +2223,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       }
       const cmd = provider === "kugou" ? "kugou_artist_songs"
         : provider === "qqmusic" ? "qq_artist_songs"
-        : provider === "spotify" ? "" // Spotify 试听版无歌手歌曲接口
         : "music_artist_songs";
-      if (provider === "spotify") {
-        set({ artistSongs: [] });
-        return;
-      }
       const songs = await invoke<Song[]>(cmd, { artistId, limit: 50, offset });
       set((state) => ({
         artistSongs: offset === 0 ? songs : [...state.artistSongs, ...songs],
@@ -2340,14 +2324,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       const cmd = provider === "kugou" ? "kugou_playlist_search"
         : provider === "qqmusic" ? "qq_playlist_search"
         : provider === "migu" ? "migu_playlist_search"
-        : provider === "spotify" ? "" // Spotify 试听版无歌单搜索
         : "music_playlist_search";
-      if (provider === "spotify") {
-        if (get().searchProvider !== provider) return;
-        if (get().currentSearchKeyword !== trimmed) return;
-        set({ playlistSearchResults: [] });
-        return;
-      }
       const results = await invoke<Playlist[]>(cmd, { keywords, limit: 30 });
       // 仅当搜索平台与关键词均未变化时应用结果，避免切源/改词竞态覆盖
       if (get().searchProvider !== provider) return;
@@ -2631,10 +2608,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         ? await invoke<SongUrlResult>("qishui_song_url", {
             id: song.id,
             quality: state.playbackQuality,
-          })
-        : song.provider === "spotify"
-        ? await invoke<SongUrlResult>("spotify_song_url", {
-            id: song.id,
           })
         : await invoke<SongUrlResult>("music_song_url", {
             id: song.id,
@@ -3534,7 +3507,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : provider === "qqmusic" ? "qq_login_status"
         : provider === "migu" ? "migu_login_status"
         : provider === "qishui" ? "qishui_status"
-        : provider === "spotify" ? "spotify_status"
         : "music_login_status";
       const info = await invoke<LoginInfo>(cmd);
       set((s) => ({
@@ -3559,7 +3531,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         qqmusic: statuses.qqmusic || null,
         migu: statuses.migu || null,
         qishui: statuses.qishui || null,
-        spotify: statuses.spotify || null,
       };
       set({
         loginInfos,
@@ -3797,10 +3768,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     set({ loginInfo: info, userPlaylists: [], userPlaylistsError: "", officialCharts: [], recommendations: [], recommendSongs: [], dailyRecommendPlaylists: [], qishuiFeedSession: null });
     // 重新加载当前平台的歌单
     if (info?.logged_in) {
-      // Spotify 试听版无用户歌单/收藏/推荐，仅搜索 + 试听
-      if (provider !== "spotify") {
-        get().loadUserPlaylists();
-      }
+      get().loadUserPlaylists();
       if (provider === "netease") {
         await get().loadLikedList();
         get().loadOfficialCharts();
@@ -3838,12 +3806,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : provider === "qqmusic" ? "qq_user_playlists"
         : provider === "migu" ? "migu_user_playlists"
         : provider === "qishui" ? "qishui_user_playlists"
-        : provider === "spotify" ? "" // Spotify 试听版无用户歌单
         : "music_user_playlist";
-      if (provider === "spotify") {
-        set({ userPlaylists: [], userPlaylistsError: "" });
-        return;
-      }
       const playlists = await invoke<Playlist[]>(cmd);
       set({ userPlaylists: playlists, userPlaylistsError: "" });
     } catch (e) {
@@ -4152,9 +4115,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         const ids = await invoke<string[]>("qishui_liked_tracks");
         console.log("[Music] qishui liked songs loaded:", ids.length);
         set({ likedSongIds: withFavoriteIds(new Set(ids), favorites) });
-      } else if (provider === "spotify") {
-        // Spotify 试听版无红心收藏
-        set({ likedSongIds: withFavoriteIds(new Set(), favorites) });
       } else {
         const ids = await invoke<string[]>("music_likelist");
         console.log("[Music] liked songs loaded:", ids.length);
@@ -4192,7 +4152,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     await get().toggleFavoriteSong(song, desired);
 
     const loggedIn = !!state.loginInfo?.logged_in;
-    const supportsRemote = !["qqmusic", "migu", "spotify"].includes(provider);
+    const supportsRemote = !["qqmusic", "migu"].includes(provider);
     if (!loggedIn || !supportsRemote) {
       // 本地已保存，无需提示；未登录时红心即为本地收藏
       return;
@@ -4357,9 +4317,6 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           })
         : song.provider === "qishui"
         ? await invoke<Lyrics>("qishui_lyric", { id: song.id })
-        : song.provider === "spotify"
-        // Spotify 试听版无歌词接口：返回空歌词（前端显示「暂无歌词」）
-        ? { lyric: "" }
         : await invoke<Lyrics>("music_lyric", { id: song.id });
       set({ currentLyrics: lyrics });
       // 歌词到位后立刻补推一次 SMTC 状态（暂停时无 timeupdate 事件，必须主动推）

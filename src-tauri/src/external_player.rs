@@ -5,7 +5,7 @@
 //! 发送 播放/暂停/上一曲/下一曲/拖动进度 控制命令。
 //!
 //! 参考 eIsland 的 SMTC 实现思路，但在 Tauri 中直接复用 `windows` crate 的 WinRT 绑定，
-//! 无需自带 C# Native DLL。相关 API 用法与 `netease_lyrics.rs` 保持一致。
+//! 无需自带 C# Native DLL。相关 API 用法与 `smtc.rs` 保持一致。
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
