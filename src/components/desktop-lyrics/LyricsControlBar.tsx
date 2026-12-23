@@ -134,6 +134,10 @@ function LyricsControlBarInner({
         boxShadow: "0 4px 16px rgba(0,0,0,0.3)",
       }}
       onMouseDown={(e) => e.stopPropagation()}
+      // 触屏：控制栏里的按钮/音量与字号滑条必须阻止 pointerdown 冒泡到歌词容器，
+      // 否则会被外层的触摸拖窗链路接管（滑条拖过 6px 后窗口跟着手指跑、pointermove 被取消），
+      // 表现为拖滑条时滑块卡顿/窗口抽动。
+      onPointerDown={(e) => e.stopPropagation()}
     >
       <Tooltip label="上一首">
         <button

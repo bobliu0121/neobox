@@ -167,10 +167,18 @@ export default function DynamicIslandWindowPage() {
     window.addEventListener("mousedown", down);
     window.addEventListener("mouseup", up);
     window.addEventListener("blur", up);
+    // 触屏拖进度条：pointerdown 已 preventDefault，mousedown/up 不会派发；
+    // 若只认鼠标，拖动中手指移出岛体时会被判定为「离开」并开启鼠标穿透，拖拽被中途掐断
+    window.addEventListener("pointerdown", down);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
     return () => {
       window.removeEventListener("mousedown", down);
       window.removeEventListener("mouseup", up);
       window.removeEventListener("blur", up);
+      window.removeEventListener("pointerdown", down);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
     };
   }, []);
 

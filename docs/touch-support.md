@@ -98,6 +98,30 @@ Win10 相关配套修复：
 - `HardwareModelCard` 的 UA 兜底不再把 `NT 10.0` 误标为 Windows 10（Win11 同为 NT 10.0）。
 - 虚拟声卡驱动路径改用 `SystemRoot` 拼接，不再硬编码 `C:\Windows`。
 
+### 拖动「抽搐/抖动」专项复查（跟进修复）
+
+四类根因与处理：
+
+1. **拖窗坐标负反馈振荡（已在 a1fa235 修复，81569b1 保持）**：旧 `use-touch-drag-window` 用相对窗口客户区的 `clientX/clientY` 计算位移，`setPosition` 移动窗口后下一条 pointermove 的 client 坐标反向跳变，位移被抵消又弹回，形成高频振荡。现改为 `screenX/screenY` 累加 + rAF 合帧 + `Math.round`，与窗口位置解耦。
+2. **触摸兼容鼠标事件双流（本轮补修）**：`handlePointerDown` 此前未取消 pointerdown 默认动作，Chromium 仍会派发 compat mousedown/mousemove/mouseup。拖窗时这套坐标随窗口原点变化，可能误触发窗口内鼠标逻辑，或（旧 WebView2 上 `firesTouchEvents` 失效时）同时进入 `startDragging()` 与 `setPosition` 两个拖动循环 → 剧烈抽搐。现接管触摸时立即 `preventDefault()`，只保留 pointer 单流；同时 `pointermove/up/cancel` 增加 `pointerType === "touch"` 校验（鼠标与首个触摸指针 pointerId 可能同为 1）。
+3. **拖窗 IPC 反压与拖动启动延迟（本轮补修）**：`setPosition` 改为单飞（同一时刻仅一个在途，返回后补发最新目标），避免 Win10 慢机 IPC 超过一帧时旧指令积压、松手后再补跳几帧；歌词窗钳制模式取 `outerPosition/outerSize/availableMonitors` 由串行改为并行，减少首帧「不动然后突然弹到位」。
+4. **子控件事件冒泡 / 手势抢占（本轮补修）**：
+   - 桌面歌词控制栏补 `onPointerDown` 阻止冒泡，触屏拖音量/字号滑条不再被外层拖窗链路接管；
+   - `input[type="range"]` 全局 `touch-action: none`，原生滑条拖动不再被浏览器滚动/缩放手势中途抢走；
+   - 灵动岛进度条触摸拖动跟踪起始 `pointerId`、拖动期间暂停宿主「移出即收起」兜底与岛窗口鼠标穿透判定（`pointerdown/up/cancel` 参与拖动锁），避免拖出边缘时胶囊收缩/穿透导致进度跳变；
+   - 录制画布拖拽监听从「每帧随布局变化重挂」改为「一次拖动只挂一次」（通过 ref 读取回调、开始拖动时快照原始布局），避免高速拖动中丢事件顿挫；
+   - 侧边栏导航长按拖动跟踪 `pointerId`、导航按钮 `touch-action: none`；取色器/EQ 旋钮/分析页进度条 pointerdown 取消默认行为。
+
+### 顶部边缘触摸缩放（不能调整大小、被判为移动窗口）
+
+**根因**：主窗口 `decorations: false` + `resizable: true`，左/右/下三边的缩放依赖窗口的非客户区边框（WebView2 子窗口不覆盖那几条边，触摸落在那里由系统原生进入 NC 缩放，所以正常）。但 tao 在 Windows 10 上把**顶部 inset 固定为 0**（顶部一旦保留非客户区，系统会画出原生标题栏），顶边只剩 tao 在 `WM_NCHITTEST` 里用 `SM_CYFRAME`（约 4–8 物理像素）判定的一条极窄热区；手指精度 8–16px 基本点不中，其余顶部 0–48px 全部落在 WebView2 客户区的自定义标题栏上，被 `useTouchDragWindow` 接管成移动窗口。Win11 顶部 inset 只有 1–2px，问题同样存在。
+
+**处理**（`src/hooks/use-touch-edge-resize.ts` + `title-bar.tsx`）：
+
+- 标题栏顶部划出缩放命中带，**优先于标题栏拖窗**：触摸 14 CSS px（左右角 18px）、鼠标 5px（左右角 10px）；按钮 / 输入框 / 搜索框区域仍优先走原点击逻辑，不抢控件。
+- **触摸**：`startDragging` / `startResizeDragging` 都是 `WM_NCLBUTTONDOWN` 原生模态循环，只跟踪鼠标消息，触摸指针在 WebView2 中由 Chromium 持有，原生循环无法稳定跟随（与拖窗无效同因），因此走指针手动缩放：`pointerdown` 同步 `preventDefault`、记录 `screenX/screenY` 与起始外框矩形（`outerPosition` / `outerSize` / `currentMonitor().workArea` 并行取），`pointermove` 累加屏幕位移 × `devicePixelRatio`，rAF 合帧 + 单飞调用 Rust 命令 `set_main_window_outer_rect`（`SetWindowPos` 一次原子完成移动 + 改尺寸，避免 `setSize`+`setPosition` 两段 IPC 的闪跳）；限制最小 640×480（CSS px）并钳制在工作区内；缩放时设置 `ns-resize` / `nwse-resize` / `nesw-resize` 光标；最大化 / 全屏 / 最小化时忽略。
+- **鼠标**：保持原行为——系统 `WM_NCHITTEST` 先接住时 DOM 收不到事件；若 DOM 收到（系统未拦截），窄带内调用 `startResizeDragging(North / NorthWest / NorthEast)` 走原生缩放而不是拖窗（`capabilities/default.json` 补 `core:window:allow-start-resize-dragging`）。
+
 ## 已知但尚未处理
 
 - 大量 `size="xs"` 行内按钮与 12–16px 手柄仍偏小，触屏易误触（本轮仅加宽了自定义滚动条）

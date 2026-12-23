@@ -507,3 +507,58 @@ pub fn save_current_window<R: Runtime>(app: &AppHandle<R>) {
         log::info!("[main-window] 无历史记录可保留，跳过保存");
     }
 }
+
+// ─────────────────────────── 触摸顶部边缘缩放 ───────────────────────────
+
+/// 主窗口顶部边缘触摸缩放：按**外框矩形**（物理像素）一次性完成移动 + 改尺寸。
+///
+/// 为什么需要单独的 Rust 命令：
+/// - 前端 `setSize` / `setPosition` 是两次独立 IPC，先改尺寸再挪位置会出现
+///   一帧「窗口先往下长、再被顶回去」的闪跳；
+/// - `SetWindowPos` 一次调用同时提交位置和尺寸，对用户只呈现最终一帧。
+///
+/// 仅允许 `main` 窗口、仅在非最大化/最小化/全屏时生效，避免把还原几何写坏。
+#[tauri::command]
+pub fn set_main_window_outer_rect(
+    window: tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("set_main_window_outer_rect 仅允许主窗口调用".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsZoomed, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+            SWP_NOZORDER,
+        };
+        let raw = window.hwnd().map_err(|e| e.to_string())?;
+        let hwnd = HWND(raw.0);
+        if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+            return Ok(());
+        }
+        let w = width.max(MIN_VALID_WIDTH) as i32;
+        let h = height.max(MIN_VALID_HEIGHT) as i32;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        }
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, x, y, width, height);
+        Ok(())
+    }
+}

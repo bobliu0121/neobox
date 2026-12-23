@@ -359,6 +359,17 @@ body.jelly-bounce-enabled .jelly-bounce-sidebar-top.jelly-bouncing {
   color: #fff;
 }
 
+/* ============================================================
+   触屏 range 滑条
+   原生 range 在触屏上拖动时若 touch-action 为 auto，浏览器可能把它
+   识别成页面滚动手势并在中途 pointercancel/开始滚动，滑块跟手过程中
+   来回被抢事件，表现为抖动或拖到一半停住。滑条本身只负责横向调节，
+   统一禁用默认触摸手势。
+   ============================================================ */
+input[type="range"] {
+  touch-action: none;
+}
+
 /* 桌面歌词 - 细条主题色音量滑块 */
 input.lyrics-vol-slider {
   -webkit-appearance: none;

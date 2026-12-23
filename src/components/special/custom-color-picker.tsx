@@ -94,6 +94,9 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
   // 只响应起始拖拽的 pointerId，松手或 pointercancel 后复位监听。
   const startDrag = (kind: "sv" | "hue", e: React.PointerEvent) => {
     if (dragPointerId.current !== null) return;
+    // 取消 pointerdown 默认动作：抑制触摸派生的兼容鼠标事件流与文字选择，
+    // 避免拖拽过程中别的 mousemove/mousedown 逻辑（如点击外部关闭、悬停光效）被带起来
+    e.preventDefault();
     dragPointerId.current = e.pointerId;
     isDragging.current = kind;
 

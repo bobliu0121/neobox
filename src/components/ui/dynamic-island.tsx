@@ -976,6 +976,8 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
   // 进度条拖动跟随：用 window 级 mousemove，拖出元素也按鼠标真实位置计算
   const [dragFrac, setDragFrac] = useState<number | null>(null);
   const dragRef = useRef(false);
+  // 触屏进度拖动时记录起始 pointerId，避免第二根手指或笔的 pointermove 抢走进度
+  const dragPointerIdRef = useRef<number | null>(null);
   const dragFracRef = useRef<number | null>(null);
   const dragElRef = useRef<HTMLElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -990,6 +992,7 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
   }, []);
   const startDrag = useCallback((el: HTMLElement, ev: React.MouseEvent) => {
     dragRef.current = true;
+    progressDragActive.current = true;
     dragElRef.current = el;
     applyDrag(ev.nativeEvent);
   }, [applyDrag]);
@@ -1007,6 +1010,8 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
   const endDrag = useCallback(() => {
     if (!dragRef.current) return;
     dragRef.current = false;
+    progressDragActive.current = false;
+    dragPointerIdRef.current = null;
     const f = dragFracRef.current;
     dragFracRef.current = null;
     dragElRef.current = null;
@@ -1029,26 +1034,44 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
     }
   }, [isExternal, externalDurationMs, clearPendingSeek]);
   useEffect(() => {
-    const move = (ev: MouseEvent) => { if (dragRef.current) applyDrag(ev); };
+    const move = (ev: MouseEvent) => {
+      // 触摸拖动由 pointermove 负责，避免残留的兼容 mousemove 重复写入同一帧
+      if (dragRef.current && dragPointerIdRef.current === null) applyDrag(ev);
+    };
     // 触摸拖动只产生 pointermove，不会有 mousemove 流；
     // 两者都监听，鼠标与触摸各走各的，互不影响。
     const pMove = (ev: PointerEvent) => {
-      if (ev.pointerType === "touch" && dragRef.current) applyDrag(ev as unknown as MouseEvent);
+      if (
+        ev.pointerType === "touch" &&
+        dragRef.current &&
+        ev.pointerId === dragPointerIdRef.current
+      ) {
+        applyDrag(ev as unknown as MouseEvent);
+      }
     };
     const up = () => endDrag();
+    const pUp = (ev: PointerEvent) => {
+      if (dragPointerIdRef.current !== null && ev.pointerId !== dragPointerIdRef.current) return;
+      endDrag();
+    };
     window.addEventListener("mousemove", move);
     window.addEventListener("pointermove", pMove, true);
     window.addEventListener("mouseup", up);
-    window.addEventListener("pointerup", up, true);
-    window.addEventListener("pointercancel", up, true);
+    window.addEventListener("pointerup", pUp, true);
+    window.addEventListener("pointercancel", pUp, true);
     window.addEventListener("mouseleave", up);
     return () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("pointermove", pMove, true);
       window.removeEventListener("mouseup", up);
-      window.removeEventListener("pointerup", up, true);
-      window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("pointerup", pUp, true);
+      window.removeEventListener("pointercancel", pUp, true);
       window.removeEventListener("mouseleave", up);
+      // 卸载时若正处于拖动中，复位全局拖拽标记，避免灵动岛悬停兜底永久失效
+      if (dragRef.current) {
+        dragRef.current = false;
+        progressDragActive.current = false;
+      }
     };
   }, [applyDrag, endDrag]);
 
@@ -1209,6 +1232,7 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
             onMouseDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
+              dragPointerIdRef.current = null;
               startDrag(barRef.current as HTMLElement, e); // 用进度条本身的 rect，避免左右空白
             }}
             // 触摸：同样从按下位置开始 seek，后续由 pointermove 驱动
@@ -1216,6 +1240,7 @@ function MusicIslandContent({ expanded, expandedVisible, foldVisible }: { expand
               if (e.pointerType !== "touch") return;
               e.preventDefault();
               e.stopPropagation();
+              dragPointerIdRef.current = e.pointerId;
               startDrag(barRef.current as HTMLElement, e as unknown as React.MouseEvent);
             }}
             onClick={(e) => e.stopPropagation()} // 阻断冒泡，避免点击/拖动触发灵动岛收起
@@ -1406,6 +1431,8 @@ const MUSIC_EXPANDED_HEIGHT = 150;
 
 /** 岛体外层容器 id：桌面岛窗口轮询光标位置时据此算可交互矩形（做鼠标穿透判定） */
 export const ISLAND_HOST_DOM_ID = "neobox-dynamic-island-host";
+/** 进度条正在拖动（含触摸）。宿主兜底收起判定期间据此暂停，避免手指拖出岛体边缘时误收起 */
+const progressDragActive = { current: false };
 
 export function DynamicIslandHost() {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot);
@@ -1695,6 +1722,9 @@ export function DynamicIslandHost() {
     if (!expanded) return;
     const onMove = (e: PointerEvent) => {
       if (!expandedRef.current) return;
+      // 正在拖进度条时不要因手指移出岛体边缘就触发收起：
+      // 收起动画会在拖拽中途改变胶囊/进度条尺寸，进度条 rect 变化会让 seek 值跳动
+      if (progressDragActive.current) return;
       const el = islandRef.current;
       if (!el) return;
       const r = el.getBoundingClientRect();

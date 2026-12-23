@@ -40,7 +40,19 @@
  * 也兼容跨越不同缩放比例显示器的场景。
  *
  * 性能：pointermove 频率可达 120Hz，这里用 requestAnimationFrame 合并到每帧
- * 一次 setPosition，避免高频 IPC 卡顿。
+ * 一次 setPosition，避免高频 IPC 卡顿；同时用「单飞（single-flight）」限制
+ * 同一时刻最多只有一个 setPosition 在途——Win10 机器上 IPC 往返可能超过一帧，
+ * 无限制连发会让旧的移动指令积压、松手后窗口再补跳几帧，表现为拖拽拖尾/抽搐。
+ *
+ * ## 兼容鼠标事件双流
+ *
+ * 触摸 pointerdown 若不取消默认行为，Chromium 会按规范继续派发一套兼容鼠标事件
+ * （compat mousedown / mousemove / mouseup）。拖窗时窗口在移动，这套鼠标事件的
+ * client 坐标会随窗口原点反向变化，既可能误触发窗口内的鼠标 hover/拖拽逻辑，
+ * 也可能在旧 WebView2 上因 `firesTouchEvents` 识别失败而同时进入 `startDragging()`
+ * 原生拖动循环与自定义 setPosition 循环，两个循环抢同一个窗口 → 剧烈抽搐。
+ * 因此接管触摸时立刻 `preventDefault()`（设置 PREVENT MOUSE EVENT 标志），
+ * 只保留一条 pointer 事件流；调用方原有的 `isTouchCompatMouseEvent` 过滤保留作兜底。
  */
 import { useCallback, useEffect, useRef } from "react";
 import {
@@ -86,6 +98,8 @@ interface DragState {
   /** 最近一次已提交 setPosition 的位置（或起始位置），作为拖动结束时的最终位置 */
   appliedX: number;
   appliedY: number;
+  /** 是否已有一次 setPosition IPC 在途（单飞，防止指令积压造成拖尾/抖动） */
+  inFlight: boolean;
   /** 窗口初始位置是否已取到（异步 IPC 返回后置位） */
   ready: boolean;
 }
@@ -186,19 +200,33 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
     clampRef.current = clampToWorkArea;
   });
 
-  /** 合并到每帧一次的窗口移动 */
+  /** 合并到每帧一次的窗口移动（单飞：在途未返回时不继续发，返回后补发最新目标） */
+  const scheduleMoveRef = useRef<() => void>(() => {});
   const scheduleMove = useCallback(() => {
     const st = stateRef.current;
-    if (!st || st.rafId != null) return;
+    if (!st || st.rafId != null || st.inFlight) return;
     st.rafId = requestAnimationFrame(() => {
       const s = stateRef.current;
       if (!s) return;
       s.rafId = null;
+      if (s.inFlight) return;
+      if (s.pendingX === s.appliedX && s.pendingY === s.appliedY) return;
       s.appliedX = s.pendingX;
       s.appliedY = s.pendingY;
-      win.setPosition(new PhysicalPosition(s.pendingX, s.pendingY)).catch(() => {});
+      s.inFlight = true;
+      win
+        .setPosition(new PhysicalPosition(s.appliedX, s.appliedY))
+        .catch(() => {})
+        .finally(() => {
+          s.inFlight = false;
+          const cur = stateRef.current;
+          if (cur === s && (s.pendingX !== s.appliedX || s.pendingY !== s.appliedY)) {
+            scheduleMoveRef.current();
+          }
+        });
     });
   }, [win]);
+  scheduleMoveRef.current = scheduleMove;
 
   const detach = useCallback(() => {
     const h = handlersRef.current;
@@ -225,7 +253,10 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
   const onMove = useCallback(
     (e: PointerEvent) => {
       const st = stateRef.current;
-      if (!st || e.pointerId !== st.pointerId) return;
+      // pointerId 在鼠标与首个触摸指针之间可能同为 1，必须同时校验 pointerType
+      if (!st || e.pointerType !== "touch" || e.pointerId !== st.pointerId) return;
+      // 取消 pointermove 默认动作（兼容 mousemove），双保险压掉残留的兼容鼠标流
+      e.preventDefault();
 
       // 屏幕坐标增量（CSS 像素）→ 物理像素；与窗口移动完全解耦，不会形成反馈环
       const dpr = window.devicePixelRatio || 1;
@@ -234,7 +265,6 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       st.lastScreenX = e.screenX;
       st.lastScreenY = e.screenY;
       if (dxCss === 0 && dyCss === 0) return;
-      e.preventDefault();
 
       // 窗口初始位置还没取到时也先累计位移，ready 后一并补上，不丢这一段行程
       st.offsetX += dxCss * dpr;
@@ -304,7 +334,7 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
     (e: PointerEvent) => {
       const st = stateRef.current;
       // 只认发起拖动的那根手指：第二根手指抬起不应结束第一根的拖动
-      if (!st || e.pointerId !== st.pointerId) return;
+      if (!st || e.pointerType !== "touch" || e.pointerId !== st.pointerId) return;
       endDrag(false);
     },
     [endDrag]
@@ -312,7 +342,7 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
   const onCancel = useCallback(
     (e: PointerEvent) => {
       const st = stateRef.current;
-      if (!st || e.pointerId !== st.pointerId) return;
+      if (!st || e.pointerType !== "touch" || e.pointerId !== st.pointerId) return;
       endDrag(true);
     },
     [endDrag]
@@ -324,6 +354,10 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       if (e.pointerType !== "touch") return;
       if (enabledRef.current && !enabledRef.current()) return;
       if (stateRef.current) return; // 已在拖，忽略第二根手指
+      // 取消 pointerdown 默认动作：按 Pointer Events 规范设置 PREVENT MOUSE EVENT 标志，
+      // 后续不再派发 compat mousedown / mousemove / mouseup / click。
+      // 必须在任何 await 之前同步调用，否则默认动作已经开始派发。
+      e.preventDefault();
 
       // 先挂监听、再取窗口位置。
       //
@@ -351,6 +385,7 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
         pendingY: 0,
         appliedX: 0,
         appliedY: 0,
+        inFlight: false,
         ready: false,
       };
       stateRef.current = pendingState;
@@ -369,13 +404,15 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       let workAreas: WorkArea[] = [];
       try {
         if (clampRef.current) {
-          const p = await win.outerPosition();
-          pos = p;
-          // 尺寸/工作区拿不到时降级为不钳制，不能让整个拖动直接失效
-          const [s, monitors] = await Promise.all([
+          // 三个 IPC 并行发起（此前 outerPosition 与 outerSize/availableMonitors 串行，
+          // 慢机器上首帧要等两轮往返，窗口在手指已移动后才突然弹到位，观感像抽一下）
+          const [p, s, monitors] = await Promise.all([
+            win.outerPosition(),
             win.outerSize().catch(() => null),
             availableMonitors().catch(() => []),
           ]);
+          pos = p;
+          // 尺寸/工作区拿不到时降级为不钳制，不能让整个拖动直接失效
           if (s) {
             winW = s.width;
             winH = s.height;

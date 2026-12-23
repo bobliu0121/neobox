@@ -12,6 +12,11 @@ import {
   isTouchCompatMouseEvent,
   useTouchDragWindow,
 } from "@/hooks/use-touch-drag-window";
+import {
+  hitTestTopResizeEdge,
+  TOP_RESIZE_DIRECTION,
+  useTopEdgeResize,
+} from "@/hooks/use-touch-edge-resize";
 
 export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   const iconColor = useColorModeValue("gray.600", "gray.400");
@@ -146,6 +151,10 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   // 触摸拖窗：Windows 原生拖动循环只认鼠标消息，手指拖不动窗口，
   // 这里改由前端跟踪 pointer 位移并直接 setPosition（详见该 hook 的说明）。
   const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow();
+  // 触摸顶部边缘缩放：Win10 无边框窗口顶部 inset 为 0，系统只剩一条
+  // 4~8px 的极窄热区，手指落在标题栏上会被判成拖窗；这里在顶部留一条
+  // 更厚、优先于拖窗的缩放命中带（触摸走指针手动缩放，鼠标走系统缩放）。
+  const { handleTouchResizePointerDown } = useTopEdgeResize();
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     // 只响应左键：右键/中键不应触发窗口拖动
@@ -156,6 +165,20 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
     if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
       return;
     }
+    // 顶部窄带：系统 WM_NCHITTEST 没先接住时，鼠标走原生缩放循环而不是拖窗
+    // （最大化状态下顶边不缩放，维持原行为）
+    if (!isMaximized) {
+      const topEdge = hitTestTopResizeEdge(e.clientX, e.clientY, window.innerWidth, false);
+      if (topEdge) {
+        e.preventDefault();
+        getCurrentWindow()
+          .startResizeDragging(TOP_RESIZE_DIRECTION[topEdge])
+          .catch(() => {
+            /* 缩放失败（如窗口不可缩放）不应影响后续交互 */
+          });
+        return;
+      }
+    }
     // 已在拖动中（系统循环进行时）不要重复进入
     if (dragStateRef.current?.started) return;
 
@@ -163,9 +186,10 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
     // 捕获阶段监听：即使鼠标移出窗口，只要事件仍派发到文档也能收到
     window.addEventListener("mousemove", handleDragMove, true);
     window.addEventListener("mouseup", handleDragUp, true);
-    // handleDragMove / handleDragUp 是稳定的函数声明，无需列入依赖
+    // handleDragMove / handleDragUp 是稳定的函数声明；isMaximized 变化时需要
+    // 重新生成闭包，否则最大化后仍按「非最大化」去顶边缩放。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopDragTracking]);
+  }, [stopDragTracking, isMaximized]);
 
   useEffect(() => {
     // 组件卸载时务必解绑，避免残留监听器在窗口销毁后继续持有闭包
@@ -280,11 +304,16 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
         h="48px"
         zIndex={999}
         onMouseDown={handleMouseDown}
-        // 触摸按下时走自实现的拖窗（原生拖动循环对触摸无效）
+        // 触摸按下：顶部缩放命中带优先于拖窗（Win10 顶边无系统热区，
+        // 手指落点稍偏上就会落进标题栏 → 此前一律被当成移动窗口）
         onPointerDown={(e) => {
           const target = e.target as HTMLElement;
           if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
             return;
+          }
+          if (e.pointerType === "touch" && !isMaximized) {
+            const edge = hitTestTopResizeEdge(e.clientX, e.clientY, window.innerWidth, true);
+            if (edge && handleTouchResizePointerDown(e, edge)) return;
           }
           void handleTouchDragStart(e);
         }}

@@ -1572,6 +1572,8 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
           </div>
           <div
             onPointerDown={(e) => {
+              // 取消 pointerdown 默认动作：抑制触摸派生的兼容鼠标事件与文本选择
+              e.preventDefault();
               e.currentTarget.setPointerCapture(e.pointerId);
               dragRef.current = scrubPct(e);
             }}

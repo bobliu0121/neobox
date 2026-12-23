@@ -45,6 +45,8 @@ interface DragState {
   path: string;
   from: number;
   vertical: boolean;
+  /** 发起拖动的指针 id（鼠标与首个触摸指针 id 可能相同，触点本身独立即可区分多指） */
+  pointerId: number;
   target: string;
   posX: number;
   posY: number;
@@ -125,7 +127,7 @@ function NavButton({ item, isActive, isDropTarget, hoverBg, iconColor, activeIco
         }
         onNavClick?.(e);
       }}
-      style={{ position: "relative", zIndex: 1, transition: "all 0.4s cubic-bezier(0.4, 0, 0.2, 1)", flexShrink: 0, display: "flex" }}
+      style={{ position: "relative", zIndex: 1, transition: "all 0.4s cubic-bezier(0.4, 0, 0.2, 1)", flexShrink: 0, display: "flex", touchAction: "none" }}
     >
       <ChakraBox position="relative">
         {showText ? (
@@ -451,14 +453,14 @@ export function Sidebar() {
   const [drag, setDrag] = useState<DragState | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const dragMetaRef = useRef<{ paths: string[]; centers: Array<{ x: number; y: number }> } | null>(null);
-  const pressRef = useRef<{ path: string; index: number; startX: number; startY: number; timer: number } | null>(null);
+  const pressRef = useRef<{ path: string; index: number; startX: number; startY: number; timer: number; pointerId: number } | null>(null);
   const suppressClickRef = useRef(false);
   const lastDropRef = useRef(0);
   const visiblePathsRef = useRef<string[]>([]);
 
   visiblePathsRef.current = visibleNavItems.map(i => i.path);
 
-  const beginDrag = (path: string, index: number, startX: number, startY: number) => {
+  const beginDrag = (path: string, index: number, startX: number, startY: number, pointerId = -1) => {
     const paths = visiblePathsRef.current;
     if (paths.length < 2) return;
     const centers = paths.map(p => {
@@ -491,6 +493,7 @@ export function Sidebar() {
       path,
       from: index,
       vertical,
+      pointerId,
       startX,
       startY,
       target: path,
@@ -506,7 +509,7 @@ export function Sidebar() {
     dragRef.current = st;
     setDrag(st);
   };
-  const beginDragRef = useRef<(path: string, index: number, startX: number, startY: number) => void>(() => {});
+  const beginDragRef = useRef<(path: string, index: number, startX: number, startY: number, pointerId?: number) => void>(() => {});
   beginDragRef.current = beginDrag;
 
   const finishDragRef = useRef<() => void>(() => {});
@@ -539,13 +542,14 @@ export function Sidebar() {
     const onMove = (e: PointerEvent) => {
       // 按住后移动超过阈值立即进入拖动（不必等长按计时器）
       const press = pressRef.current;
-      if (press && Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > NAV_DRAG_MOVE_ACTIVATE_PX) {
+      if (press && e.pointerId === press.pointerId && Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > NAV_DRAG_MOVE_ACTIVATE_PX) {
         clearTimeout(press.timer);
         pressRef.current = null;
-        beginDragRef.current(press.path, press.index, press.startX, press.startY);
+        beginDragRef.current(press.path, press.index, press.startX, press.startY, press.pointerId);
       }
       const d = dragRef.current;
       if (!d) return;
+      if (d.pointerId !== -1 && e.pointerId !== d.pointerId) return;
       const meta = dragMetaRef.current;
       if (!meta) return;
       // 滑块只能沿导航栏轨道滑动（左侧栏上下、顶栏左右），垂直于轨道方向的移动忽略；
@@ -572,7 +576,12 @@ export function Sidebar() {
         setDrag(next);
       }
     };
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
+      const pid = e.pointerId;
+      const d = dragRef.current;
+      if (d && d.pointerId !== -1 && typeof pid === "number" && pid !== d.pointerId) return;
+      const press = pressRef.current;
+      if (press && typeof pid === "number" && pid !== press.pointerId) return;
       cancelPress();
       if (dragRef.current) finishDragRef.current();
     };
@@ -593,11 +602,13 @@ export function Sidebar() {
     if (dragRef.current || pressRef.current) return;
     const startX = e.clientX;
     const startY = e.clientY;
+    const pointerId = e.pointerId;
     const timer = window.setTimeout(() => {
+      if (pressRef.current?.timer !== timer) return;
       pressRef.current = null;
-      beginDrag(item.path, index, startX, startY);
+      beginDrag(item.path, index, startX, startY, pointerId);
     }, NAV_DRAG_LONG_PRESS_MS);
-    pressRef.current = { path: item.path, index, startX, startY, timer };
+    pressRef.current = { path: item.path, index, startX, startY, timer, pointerId };
   };
 
   // 拖动激活后拦截由松手派生的 click，避免误导航

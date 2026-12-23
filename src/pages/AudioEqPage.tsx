@@ -333,7 +333,8 @@ function FreqKnob({
       const v = minFreq + t * (maxFreq - minFreq);
       onChange(Math.min(maxFreq, Math.max(minFreq, Math.round(v / step) * step)));
     };
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
+      if (dragPointerId.current !== null && e.pointerId !== dragPointerId.current) return;
       dragPointerId.current = null;
       setIsDragging(false);
     };
@@ -352,6 +353,8 @@ function FreqKnob({
       ref={canvasRef}
       style={{ width: "100%", maxWidth: "36px", height: "36px", cursor: "pointer", display: "block", margin: "0 auto", touchAction: "none" }}
       onPointerDown={(e) => {
+        // 抑制触摸派生的兼容鼠标事件流与文字选择，避免拖动时触发其他 mouse 监听
+        e.preventDefault();
         dragPointerId.current = e.pointerId;
         setIsDragging(true);
       }}

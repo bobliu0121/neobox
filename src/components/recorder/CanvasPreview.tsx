@@ -111,7 +111,14 @@ export default function CanvasPreview({
   const [displayW, setDisplayW] = useState(0);
   const [dragMode, setDragMode] = useState<DragMode>("none");
   const [dragLayer, setDragLayer] = useState<"screen" | "camera" | null>(null);
-  const [dragStart, setDragStart] = useState({ mx: 0, my: 0, x: 0, y: 0, w: 0, pointerId: -1 });
+  const [dragStart, setDragStart] = useState<{ mx: number; my: number; x: number; y: number; w: number; pointerId: number; origin: LayerLayout | null }>({ mx: 0, my: 0, x: 0, y: 0, w: 0, pointerId: -1, origin: null });
+  // 父组件回调放进 ref：拖动过程中每帧都在改布局，若把回调/布局放进 effect 依赖会让
+  // window 监听器每帧「卸载→重装」，恰好落在两次 pointermove 之间时还会丢事件，表现为拖拽顿挫。
+  // 这里只在一次拖动开始时挂一次监听，结束（pointerup/pointercancel）时再卸载。
+  const screenChangeRef = useRef(onScreenLayoutChange);
+  screenChangeRef.current = onScreenLayoutChange;
+  const cameraChangeRef = useRef(onCameraLayoutChange);
+  cameraChangeRef.current = onCameraLayoutChange;
   // 从 MJPEG 流实测到的真实宽高比（0 = 尚未测得）。
   // 这是「源比例」最可靠的事实来源：配置里的 camera_width/height 常为 0。
   const [screenMeasuredAspect, setScreenMeasuredAspect] = useState(0);
@@ -183,6 +190,7 @@ export default function CanvasPreview({
         // 首次 mousemove 就把满屏图层压成 64px 细条（后端也按 64 宽合成，成片近乎全黑）。
         w: layout.w > 0 ? layout.w : canvasW,
         pointerId: e.pointerId,
+        origin: { ...layout },
       });
       onActiveLayerChange(layer);
     },
@@ -197,11 +205,11 @@ export default function CanvasPreview({
       if (dragStart.pointerId !== -1 && e.pointerId !== dragStart.pointerId) return;
       const { dx, dy } = toCanvasDelta(e.clientX - dragStart.mx, e.clientY - dragStart.my);
       const layer = dragLayer;
-      const origin = layer === "screen" ? screenLayout : cameraLayout;
-      const aspect = layer === "screen" ? screenAspect : cameraAspect;
+      const origin = dragStart.origin;
+      if (!origin) return;
       const apply = (next: LayerLayout) => {
-        if (layer === "screen") onScreenLayoutChange(next);
-        else onCameraLayoutChange(next);
+        if (layer === "screen") screenChangeRef.current(next);
+        else cameraChangeRef.current(next);
       };
 
       if (dragMode === "move") {
@@ -227,7 +235,6 @@ export default function CanvasPreview({
         apply({ ...origin, w: nw - (nw % 2) });
       }
       // 高度无需处理：渲染时按 aspect 自动算（heightForWidth）
-      void aspect;
     };
 
     const onUp = () => {
@@ -243,11 +250,7 @@ export default function CanvasPreview({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [
-    dragMode, dragLayer, dragStart, toCanvasDelta,
-    screenLayout, cameraLayout, screenAspect, cameraAspect,
-    onScreenLayoutChange, onCameraLayoutChange,
-  ]);
+  }, [dragMode, dragLayer, dragStart, toCanvasDelta]);
 
   /** 渲染「无画面」占位：有错误原因就显示原因，否则显示「无画面」 */
   const renderNoPicture = (key: "screen" | "camera", error: string) => (
