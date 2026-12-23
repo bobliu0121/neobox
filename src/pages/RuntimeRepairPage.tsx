@@ -62,7 +62,7 @@ const runtimes: Array<{
   {
     id: "dotnet",
     title: ".NET Framework",
-    description: "修复 Microsoft .NET Framework 4.8.1 Runtime",
+    description: "检测并修复 Microsoft .NET Framework 4.8 Runtime",
     detail: "使用微软离线 Runtime 安装包，不安装开发者工具包。",
     logo: dotnetLogo,
     logoSize: 52,

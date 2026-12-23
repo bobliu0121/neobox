@@ -40,12 +40,13 @@ const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 
-/// Velocity 功能配置 API 需要的最低系统版本（Win10 18963）
+/// Velocity 功能配置 API 需要的最低内部 build（门槛常量 18963，对应正式版 Windows 10 2004 / build 19041+）
 const MIN_SUPPORTED_BUILD: u32 = 18963;
 
 // ============ ntdll FFI（对照 ViVe NativeMethods.Ntdll.cs） ============
 //
-// 重要：功能配置（Velocity）API 是 Windows 10 1903（build 18362）才引入 ntdll 的。
+// 重要：功能配置（Velocity）API 在 Windows 10 20H1 前后引入 ntdll。代码门槛常量为
+// 18963（20H1 内部构建），对应正式版 Windows 10 2004（build 19041）及以上。
 // 若用 #[link(name = "ntdll")] 静态导入，exe 在 Win10 1809 等旧系统上加载时，会因
 // 找不到 RtlQueryFeatureConfigurationChangeStamp 等导出点而直接无法启动
 // （Entry Point Not Found）。因此这里全部改为运行时 GetProcAddress 动态解析：
@@ -162,7 +163,7 @@ fn get_api() -> Option<&'static NtdllApi> {
 
 /// 系统不支持功能配置 API 时的错误提示
 fn api_unavailable() -> String {
-    "当前系统不支持功能配置 API（需要 Windows 10 1903 或更高版本）".to_string()
+    "当前系统不支持功能配置 API（需要 Windows 10 2004 / build 19041 及以上；内部门槛 build 18963）".to_string()
 }
 
 // ============ 结构体（对照 ViVe NativeStructs.cs，布局必须完全一致） ============
@@ -549,7 +550,7 @@ pub struct FeatureFlagsStatus {
 pub async fn feature_flags_status(app: AppHandle) -> Result<FeatureFlagsStatus, String> {
     let os_build = get_os_build();
     let api = get_api();
-    // 需要 Win10 1903+ 的 ntdll 且核心功能配置 API 全部解析成功才算可用
+    // 需要 build 18963 及以上（正式版 Windows 10 2004 / 19041+）的 ntdll 且核心功能配置 API 全部解析成功才算可用
     let supported = os_build >= MIN_SUPPORTED_BUILD
         && api.map(|a| a.feature_config_supported()).unwrap_or(false);
     let mut boot_pending = false;

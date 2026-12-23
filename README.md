@@ -83,7 +83,10 @@ NeoBox 是一个基于 **Tauri 2 + React 19** 的 Windows 桌面工具箱。所�
 3. 首次启动会在同目录创建配置与缓存，卸载时直接删除整个目录即可。
 4. 便携版已内置 `resources\ffmpeg.exe`（含 dshow / gdigrab 采集与 libx264、AAC 编码），录制等功能无需另装 FFmpeg。
 
-系统要求：Windows 10 1809+ / Windows 11（x64），已安装 **WebView2 Runtime**（Windows 11 与新版 Windows 10 通常自带）。
+系统要求：Windows 10 1809+ / Windows 11（仅 x64），并满足以下运行库前提：
+
+- **WebView2 Runtime**：Windows 11 与较新的 Windows 10 通常自带；旧版 Windows 10（如 1809 / 1903）若未自带，需先手动安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+- **.NET Framework 4.8**：仅硬件传感器（`NeoBoxMonitor.exe`）需要。Windows 10 1903 及以上已内置；1809 及更早版本需自行安装 .NET Framework 4.8（可在应用内「运行库修复」中补齐）。
 
 ## 技术栈
 

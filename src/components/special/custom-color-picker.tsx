@@ -7,7 +7,7 @@ import {
   Portal,
   useColorModeValue,
 } from "@chakra-ui/react";
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { isValidHexColor, hexToHsv, hsvToHex, colorToHex } from "@/lib/color-utils";
 
 const SV_PANEL_W = 200;
@@ -27,6 +27,8 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
   const svRef = useRef<HTMLDivElement>(null);
   const hueRef = useRef<HTMLDivElement>(null);
   const isDragging = useRef<"sv" | "hue" | null>(null);
+  // 只跟踪起始拖拽的指针（触屏多指 / 鼠标不串扰）
+  const dragPointerId = useRef<number | null>(null);
 
   const hsv = hexToHsv(color);
   const hsvRef = useRef(hsv);
@@ -88,15 +90,43 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
     };
   }, [isOpen]);
 
-  // SV panel: 2D saturation-value picker
-  const handleSvMouseDown = useCallback((e: React.MouseEvent) => {
-    isDragging.current = "sv";
-    updateSvFromMouse(e);
-    const onMove = (ev: MouseEvent) => updateSvFromMouse(ev);
-    const onUp = () => { isDragging.current = null; document.removeEventListener("mousemove", onMove); document.removeEventListener("mouseup", onUp); };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }, [hsv.h]);
+  // SV panel 与色相条共用的拖拽链路：pointer 事件同时覆盖鼠标 / 触摸 / 触控笔，
+  // 只响应起始拖拽的 pointerId，松手或 pointercancel 后复位监听。
+  const startDrag = (kind: "sv" | "hue", e: React.PointerEvent) => {
+    if (dragPointerId.current !== null) return;
+    dragPointerId.current = e.pointerId;
+    isDragging.current = kind;
+
+    const apply = (ev: { clientX: number; clientY: number }) => {
+      if (kind === "sv") updateSvFromMouse(ev);
+      else updateHueFromMouse(ev);
+    };
+
+    apply(e.nativeEvent);
+
+    const onMove = (ev: PointerEvent) => {
+      if (dragPointerId.current !== ev.pointerId) return;
+      apply(ev);
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (dragPointerId.current !== ev.pointerId) return;
+      cleanup();
+    };
+    const cleanup = () => {
+      dragPointerId.current = null;
+      isDragging.current = null;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const handleSvPointerDown = (e: React.PointerEvent) => startDrag("sv", e);
+  const handleHuePointerDown = (e: React.PointerEvent) => startDrag("hue", e);
 
   const updateSvFromMouse = (e: { clientX: number; clientY: number }) => {
     const rect = svRef.current?.getBoundingClientRect();
@@ -122,15 +152,6 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
     const newHex = hsvToHex(x * 360, hsvRef.current.s, hsvRef.current.v);
     onChangeRef.current(newHex);
   };
-
-  const handleHueMouseDown = useCallback((e: React.MouseEvent) => {
-    isDragging.current = "hue";
-    updateHueFromMouse(e);
-    const onMove = (ev: MouseEvent) => updateHueFromMouse(ev);
-    const onUp = () => { isDragging.current = null; document.removeEventListener("mousemove", onMove); document.removeEventListener("mouseup", onUp); };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }, []);
 
   const handleHexInputChange = (value: string) => {
     setHexInput(value);
@@ -197,8 +218,9 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
                 borderRadius="md"
                 position="relative"
                 cursor="crosshair"
-                onMouseDown={handleSvMouseDown}
+                onPointerDown={handleSvPointerDown}
                 sx={{
+                  touchAction: "none",
                   background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(${hsv.h}, 100%, 50%))`,
                 }}
               >
@@ -223,8 +245,9 @@ export function CustomColorPicker({ color, onChange, compact }: { color: string;
                 borderRadius="full"
                 position="relative"
                 cursor="pointer"
-                onMouseDown={handleHueMouseDown}
+                onPointerDown={handleHuePointerDown}
                 sx={{
+                  touchAction: "none",
                   background: "linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%)",
                 }}
               >

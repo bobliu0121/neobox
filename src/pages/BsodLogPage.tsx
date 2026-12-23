@@ -255,7 +255,7 @@ function CrashRow({ c }: { c: CrashRecord }) {
                   <VStack align="stretch" spacing={1}>
                     {c.explains.map((e, i) => (
                       <HStack key={i} spacing={2} fontSize="sm">
-                        <Text fontFamily="mono" color={headingColor} minW="180px">Arg{i + 1} = {e.hex}</Text>
+                        <Text fontFamily="mono" color={headingColor} minW="180px" className="selectable-text">Arg{i + 1} = {e.hex}</Text>
                         <Text color={subTextColor}>{e.meaning}</Text>
                         {e.note && <Badge colorScheme="purple" fontSize="xs">{e.note}</Badge>}
                       </HStack>

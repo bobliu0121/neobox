@@ -497,7 +497,7 @@ export default function NbmusicCombinePage() {
                       <Text fontSize="2xs" w="24px" opacity={0.6}>{index + 1}</Text>
                       <Box flex="1" minW={0}>
                         <Text fontSize="sm" noOfLines={1}>{entry.title}</Text>
-                        <Text fontSize="2xs" opacity={0.55} noOfLines={1} wordBreak="break-all">{entry.path}</Text>
+                        <Text fontSize="2xs" opacity={0.55} noOfLines={1} wordBreak="break-all" className="selectable-text">{entry.path}</Text>
                       </Box>
                       <IconButton aria-label="上移" icon={<ChevronUp size={13} />} size="xs" variant="ghost" onClick={() => movePending(index, -1)} isDisabled={index === 0} />
                       <IconButton aria-label="下移" icon={<ChevronDown size={13} />} size="xs" variant="ghost" onClick={() => movePending(index, 1)} isDisabled={index === pending.length - 1} />

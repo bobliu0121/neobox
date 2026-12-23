@@ -263,6 +263,8 @@ function FreqKnob({
   const bgColor = useColorModeValue("#ddd", "#444");
 
   const [isDragging, setIsDragging] = useState(false);
+  // 只跟踪起始拖拽的指针 id
+  const dragPointerId = useRef<number | null>(null);
 
   const START = Math.PI * 0.75; // 135° bottom-left
   const RANGE = Math.PI * 1.5;  // 270°
@@ -322,28 +324,37 @@ function FreqKnob({
   useEffect(() => {
     if (!isDragging) return;
     const step = (maxFreq - minFreq) / 100;
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
+      if (dragPointerId.current !== null && e.pointerId !== dragPointerId.current) return;
       let a = (getAngle(e.clientX, e.clientY) - START) % (Math.PI * 2);
       if (a < 0) a += Math.PI * 2;
-      if (a > RANGE) return; // gap 区域：不更新，值保持不变
+      if (a > RANGE) return; // gap 区域：不响应，值保持不变
       const t = a / RANGE;
       const v = minFreq + t * (maxFreq - minFreq);
       onChange(Math.min(maxFreq, Math.max(minFreq, Math.round(v / step) * step)));
     };
-    const onUp = () => setIsDragging(false);
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const onUp = () => {
+      dragPointerId.current = null;
+      setIsDragging(false);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, [isDragging, minFreq, maxFreq, START, RANGE]);
 
   return (
     <canvas
       ref={canvasRef}
-      style={{ width: "100%", maxWidth: "36px", height: "36px", cursor: "pointer", display: "block", margin: "0 auto" }}
-      onMouseDown={() => setIsDragging(true)}
+      style={{ width: "100%", maxWidth: "36px", height: "36px", cursor: "pointer", display: "block", margin: "0 auto", touchAction: "none" }}
+      onPointerDown={(e) => {
+        dragPointerId.current = e.pointerId;
+        setIsDragging(true);
+      }}
       onWheel={(e) => {
         e.preventDefault();
         const step = (maxFreq - minFreq) / 100;

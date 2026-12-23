@@ -71,11 +71,38 @@ Tauri 的 `startDragging()` 走 Windows 原生标题栏拖动循环
 | 滚动条全局隐藏，触屏失去唯一可靠的快速定位手段 | `index.css` | `pointer: coarse` 时显示 12px 滚动条 |
 | 滚动到边界会连带拉动整页 | `index.css` | `html, body { overscroll-behavior: none }` |
 
+## 第二轮：Win10 兼容性与遗留触控问题修复
+
+> 本节记录对上述遗留项与 Win10 WebView2 兼容性复查后的处理结果。
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| 音量/字号滑条靠 hover 展开，触屏点不到或卡在展开态 | `MusicPage.tsx`（主播放音量、MV 音量）、`NvidiaRecordingPage.tsx`（录制音量）、`LyricsControlBar.tsx`（桌面歌词音量/字号） | `@media (pointer: coarse)` 下主音量/MV 音量/录制音量常显；桌面歌词粗指针下改为点击按钮 toggle 展开（hover/enter 逻辑在粗指针下不参与，避免 pointerenter 先展开后被 click 立即收起） |
+| 灵动岛 hover 展开/收起，触屏收不回 | `dynamic-island.tsx` | 兜底离开检测同时监听 `pointermove`；粗指针沿用点击展开、再点收起（原 `handleClick`） |
+| 桌面歌词控制栏 pure hover 显隐 | `DesktopLyricsPage.tsx` | `barShown = isHovered \|\| isCoarse`：粗指针下控制栏常显，并补 `onPointerEnter/onPointerLeave` |
+| 全局禁 `user-select` 与 `selectstart`，触屏无法长按复制 | `index.html`、`BsodLogPage.tsx`、`NbmusicCombinePage.tsx` | `input/textarea/pre/code/.selectable-text` 放开选择并放行 `selectstart`；蓝屏参数十六进制、合并列表文件路径加 `.selectable-text`；`contextmenu` 仍全局阻止 |
+| 取色器 SV 面板/色相条、EQ 旋钮、录制画布图层/角点、自定义卡片拖动/缩放、壁纸裁剪框只监听 mousedown | `custom-color-picker.tsx`、`AudioEqPage.tsx`、`CanvasPreview.tsx`、`CustomPage.tsx`、`WallpaperEditor.tsx` | 统一改为 pointer 事件链路：`onPointerDown` → `window pointermove` → `pointerup`/`pointercancel`，只跟踪起始 `pointerId`，拖拽容器/手柄加 `touchAction: none`；鼠标行为不变 |
+| `floating-scrollbar` 6px 滑块触屏难命中 | `floating-scrollbar.tsx` | `pointer: coarse` 下轨道 8→12px、滑块 6→14px |
+| 录制预览控制栏播放中只能 hover 恢复 | `NvidiaRecordingPage.tsx` | `barVisible = !playing \|\| barRevealed \|\| isCoarse`，遮罩点按同时切换播放/暂停与 `barRevealed`；coarse 下常显 |
+| 本地文件夹移除按钮 `opacity: 0` + hover 才显示 | `MusicPage.tsx` | `@media (pointer: coarse)` 下常显可点 |
+| 搜索结果双击才打开（触屏无双击） | `SearchPage.tsx` | `useCoarsePointer()` 为真时单击即打开；鼠标保持单击选中、双击打开 |
+| 旧 WebView2（Chromium < 92）`crypto.randomUUID` 报错 | `OverlayPanelPage.tsx` | 运行时判定后降级为时间戳 + 随机串 |
+
+新增共用工具：`src/hooks/use-coarse-pointer.ts`（`(pointer: coarse)` 媒体查询，鼠标环境恒为 false）、`src/hooks/use-os-build.ts`（读后端 `feature_flags_status.os_build`，未知时放行全部条目）。
+
+Win10 相关配套修复：
+
+- 优化页 11 个 Win11 专属条目（Copilot、Recall×2、WindowsAI 策略组、搜索 WebView2、任务栏结束任务）在 build < 22000 时禁用并标注「仅 Windows 11」，单条切换与批量启用/恢复均跳过（`system-optimizer.ts`、`SystemOptimizerPage.tsx`）。
+- 隐藏功能门槛口径统一为「Windows 10 2004（build 19041）及以上；内部门槛 build 18963」（`feature_flags.rs` 与三语言文案）。
+- 运行库修复的 .NET 检测门槛由 4.8.1（533320）改为 4.8（528040），与传感器子进程 `net48` 对齐；build < 19042 的系统下载 4.8 安装包而不是无法安装的 4.8.1（`runtime_repair.rs`、`RuntimeRepairPage.tsx`）。
+- `HardwareModelCard` 的 UA 兜底不再把 `NT 10.0` 误标为 Windows 10（Win11 同为 NT 10.0）。
+- 虚拟声卡驱动路径改用 `SystemRoot` 拼接，不再硬编码 `C:\Windows`。
+
 ## 已知但尚未处理
 
-- 音量滑条、字号滑条靠 `:hover` 展开，触屏上会卡在展开或收起状态
-- 灵动岛展开/收起由 hover 驱动，触屏点开后可能收不回去
-- 桌面歌词控制栏同样依赖 hover（`isHovered`）
-- 全局禁用了 `user-select` 与 `contextmenu`，触屏无法长按复制日志/路径
-- 取色器 SV 面板、色相条、EQ 旋钮、录制画布图层拖动仍只监听 mousedown
-- 自定义滚动条（`floating-scrollbar.tsx`）仍为 6px，触屏上偏难命中
+- 大量 `size="xs"` 行内按钮与 12–16px 手柄仍偏小，触屏易误触（本轮仅加宽了自定义滚动条）
+- 效果段双击归零（`MusicEffectsModal.tsx`）触屏无双击事件，尚无替代按钮
+- 部分 `_hover` / `onMouseMove` 发光效果（`liquid-glass-menu-item.tsx`、`liquid-glass-tool-card.tsx`）在触屏上可能残留高亮（纯视觉）
+- 右键菜单（壁纸页、自定义页、搜索页）在触屏上没有等价入口
+- 鼠标侧键快捷键录制器（`mouse-hotkey-recorder.tsx`）只认鼠标按键，触屏无对应能力
+- 标题栏双击最大化在触屏不可用（右上角最大化按钮已 44×44，可替代）

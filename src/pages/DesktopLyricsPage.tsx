@@ -14,6 +14,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { Tooltip } from "@chakra-ui/react";
 import { Unlock } from "lucide-react";
 import { useDesktopLyricsSync } from "@/hooks/useDesktopLyricsSync";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import type { ControlAction } from "@/hooks/useDesktopLyricsSync";
 import { LyricsCanvas } from "@/components/desktop-lyrics/LyricsCanvas";
 import { LyricsControlBar } from "@/components/desktop-lyrics/LyricsControlBar";
@@ -94,6 +95,9 @@ export default function DesktopLyricsPage() {
   const [isHovered, setIsHovered] = useState(false);
   const [btnVisible, setBtnVisible] = useState(false);
   const [btnHover, setBtnHover] = useState(false);
+  // 触屏（粗指针）下没有 hover：控制栏常显，鼠标仍走 hover 显隐
+  const isCoarse = useCoarsePointer();
+  const barShown = isHovered || isCoarse;
   const isLockedRef = useRef(isLocked);
   isLockedRef.current = isLocked;
   const hideUnlockBtnRef = useRef(settings.hideUnlockBtn);
@@ -290,6 +294,8 @@ export default function DesktopLyricsPage() {
         style={containerStyle}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
+        onPointerEnter={handleMouseEnter}
+        onPointerLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
         onPointerDown={(e) => void handleTouchDragStart(e)}
       >
@@ -309,7 +315,7 @@ export default function DesktopLyricsPage() {
           ♪ NeoBox 桌面歌词 ♪
         </span>
         {/* 控制栏仅未锁定时显示；锁定态的解锁按钮内嵌于同窗口，由钩子响应点击 */}
-        {isHovered && !isLocked && (
+        {barShown && !isLocked && (
           <LyricsControlBar
             isPlaying={isPlaying}
             playMode={playMode}
@@ -329,6 +335,8 @@ export default function DesktopLyricsPage() {
       style={containerStyle}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
+      onPointerEnter={handleMouseEnter}
+      onPointerLeave={handleMouseLeave}
       onMouseDown={handleMouseDown}
       onPointerDown={(e) => void handleTouchDragStart(e)}
     >
@@ -356,7 +364,7 @@ export default function DesktopLyricsPage() {
       </div>
 
       {/* 控制栏仅未锁定时悬浮显示；锁定态的解锁按钮内嵌于同窗口，由钩子响应点击 */}
-      {isHovered && !isLocked && (
+      {barShown && !isLocked && (
         <LyricsControlBar
           isPlaying={isPlaying}
           playMode={playMode}

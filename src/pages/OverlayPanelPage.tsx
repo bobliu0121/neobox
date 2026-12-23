@@ -604,7 +604,10 @@ export default function OverlayPanelPage() {
 
   const addCustomItem = () => {
     const newItem: CustomOverlayItem = {
-      id: crypto.randomUUID(),
+      id:
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
       text: "",
       color: "#00FF00",
       enabled: true,

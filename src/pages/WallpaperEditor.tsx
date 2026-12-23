@@ -49,7 +49,7 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
   const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number }>({
     x: 10, y: 10, w: 80, h: 80,
   });
-  const dragRef = useRef<{ mode: string; startX: number; startY: number; orig: typeof cropRect } | null>(null);
+  const dragRef = useRef<{ mode: string; startX: number; startY: number; orig: typeof cropRect; pointerId: number } | null>(null);
   const bg = useColorModeValue("gray.800", "#000000");
 
   // 加载图片
@@ -98,8 +98,8 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
     if (!loading) draw();
   }, [draw, loading]);
 
-  // 裁剪框鼠标交互
-  const onCropMouseDown = (e: React.MouseEvent, mode: string) => {
+  // 裁剪框指针交互（鼠标 / 触摸 / 触控笔共用）
+  const onCropPointerDown = (e: React.PointerEvent, mode: string) => {
     e.preventDefault();
     e.stopPropagation();
     dragRef.current = {
@@ -107,14 +107,16 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
       startX: e.clientX,
       startY: e.clientY,
       orig: { ...cropRect },
+      pointerId: e.pointerId,
     };
   };
 
   useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
+    const onPointerMove = (e: PointerEvent) => {
       const drag = dragRef.current;
       const container = containerRef.current;
       if (!drag || !container) return;
+      if (drag.pointerId !== e.pointerId) return;
       const rect = container.getBoundingClientRect();
       const dxPct = ((e.clientX - drag.startX) / rect.width) * 100;
       const dyPct = ((e.clientY - drag.startY) / rect.height) * 100;
@@ -134,14 +136,17 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
         setCropRect({ ...orig, w: nw, h: nh });
       }
     };
-    const onMouseUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
+      if (dragRef.current && dragRef.current.pointerId !== e.pointerId) return;
       dragRef.current = null;
     };
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
     return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
     };
   }, []);
 
@@ -234,7 +239,8 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
                     border="2px solid white"
                     boxShadow="0 0 0 1px rgba(0,0,0,0.3)"
                     cursor="move"
-                    onMouseDown={(e) => onCropMouseDown(e, "move")}
+                    onPointerDown={(e) => onCropPointerDown(e, "move")}
+                    sx={{ touchAction: "none" }}
                   >
                     {/* 右下角调整手柄 */}
                     <Box
@@ -246,7 +252,8 @@ export default function WallpaperEditor({ path, onClose, onSaved }: WallpaperEdi
                       bg="white"
                       border="1px solid gray"
                       cursor="nwse-resize"
-                      onMouseDown={(e) => onCropMouseDown(e, "resize-br")}
+                      onPointerDown={(e) => onCropPointerDown(e, "resize-br")}
+                      sx={{ touchAction: "none" }}
                     />
                   </Box>
                 </>

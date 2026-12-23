@@ -6,6 +6,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useAppStartup } from "@/contexts/app-startup-context";
 import { useAdaptiveTextColor } from "@/hooks/use-adaptive-text-color";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import {
   Box,
   VStack,
@@ -1921,6 +1922,12 @@ export const ExpandedPlayer = memo(function ExpandedPlayer({ onClose, playerOnly
                 ml: "0px",
                 transition: "width 0.25s ease, opacity 0.2s ease, margin-left 0.25s ease",
                 cursor: "pointer",
+                "@media (pointer: coarse)": {
+                  width: "80px",
+                  opacity: 1,
+                  ml: "6px",
+                  pointerEvents: "auto",
+                },
                 "&::-webkit-slider-thumb": {
                   ...rangeSliderSx["&::-webkit-slider-thumb"],
                   background: activeColor,
@@ -4566,6 +4573,9 @@ export default function MusicPage() {
   // MV 音量条展开状态 — 仅悬停音量按钮/音量条本身时展开，移开后自动收缩
   const [mvVolumeOpen, setMvVolumeOpen] = useState(false);
   const mvVolumeCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 触屏（粗指针）下没有 hover，音量条保持常显，不依赖悬停
+  const isCoarse = useCoarsePointer();
+  const mvVolumeExpanded = mvVolumeOpen || isCoarse;
 
   const openMvVolume = useCallback(() => {
     if (mvVolumeCloseTimerRef.current) {
@@ -5965,11 +5975,11 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                         position="absolute"
                         left="50%"
                         bottom="100%"
-                        mb={mvVolumeOpen ? "8px" : "0px"}
+                        mb={mvVolumeExpanded ? "8px" : "0px"}
                         w="90px"
-                        h={mvVolumeOpen ? "90px" : "0px"}
-                        opacity={mvVolumeOpen ? 1 : 0}
-                        pointerEvents={mvVolumeOpen ? "auto" : "none"}
+                        h={mvVolumeExpanded ? "90px" : "0px"}
+                        opacity={mvVolumeExpanded ? 1 : 0}
+                        pointerEvents={mvVolumeExpanded ? "auto" : "none"}
                         onMouseEnter={openMvVolume}
                         onMouseLeave={scheduleCloseMvVolume}
                         sx={{
@@ -7101,7 +7111,12 @@ const chartIsGrid = playbackSource === "kugou" || playbackSource === "qqmusic";
                             event.stopPropagation();
                             handleRemoveLocalFolder(folder);
                           }}
-                          sx={{ color: subTextColor, _hover: { color: "#e53e3e", bg: hoverBg } }}
+                          sx={{
+                            color: subTextColor,
+                            _hover: { color: "#e53e3e", bg: hoverBg },
+                            // 触屏（粗指针）下没有 hover，移除按钮常显，不依赖悬停
+                            "@media (pointer: coarse)": { opacity: 1, pointerEvents: "auto" },
+                          }}
                         />
                       </Tooltip>
                     </HStack>

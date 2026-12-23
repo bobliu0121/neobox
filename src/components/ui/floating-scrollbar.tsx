@@ -3,6 +3,7 @@
 import { Box, useColorModeValue } from "@chakra-ui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useThemeColor } from "@/contexts/theme-color-context";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 
 interface FloatingScrollbarProps {
   /** 目标滚动容器元素 id（默认主内容滚动区） */
@@ -175,6 +176,10 @@ export function FloatingScrollbar({ targetId = "app-main-scroll" }: FloatingScro
   };
 
   const active = hover || dragging;
+  // 触屏（粗指针）下加宽轨道与滑块命中区（视觉仍保持细圆角），便于拇指按住拖拽
+  const isCoarse = useCoarsePointer();
+  const trackW = isCoarse ? 12 : TRACK_W;
+  const thumbW = isCoarse ? 14 : THUMB_W;
   // 轨道背景随明暗模式取中性黑白（浅色模式黑、深色模式白），滑块仍用主题色
   const trackBg = useColorModeValue("rgba(0, 0, 0, 0.16)", "rgba(255, 255, 255, 0.18)");
 
@@ -183,7 +188,7 @@ export function FloatingScrollbar({ targetId = "app-main-scroll" }: FloatingScro
       position="fixed"
       right="16px"
       top={`${geom.trackTop}px`}
-      width={`${TRACK_W}px`}
+      width={`${trackW}px`}
       height={`${geom.trackHeight}px`}
       borderRadius="999px"
       background={trackBg}
@@ -198,7 +203,7 @@ export function FloatingScrollbar({ targetId = "app-main-scroll" }: FloatingScro
         position="absolute"
         top={0}
         left="50%"
-        width={`${THUMB_W}px`}
+        width={`${thumbW}px`}
         height={`${geom.thumbHeight}px`}
         transform={`translate(-50%, ${geom.thumbTop}px)`}
         background={config.primaryColor}

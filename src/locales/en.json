@@ -1004,7 +1004,7 @@
     "failed": "Operation failed",
     "notAdmin": "Not admin",
     "notAdminHint": "Write operations require administrator privileges",
-    "unsupportedBody": "This tool requires the Velocity feature configuration API from Windows 10 build 18963 or later.",
+    "unsupportedBody": "This tool requires the Velocity feature configuration API from Windows 10 2004 (build 19041) or later (internal threshold build 18963).",
     "dictMissing": "Feature dictionary not loaded; only ID search is available",
     "confirm": "Confirm",
     "cancel": "Cancel",
@@ -1964,6 +1964,7 @@
       "medium": "Medium Risk",
       "high": "High Risk"
     },
+    "win11OnlyBadge": "Win11 only",
     "batchEnable": "Optimize All",
     "batchDisable": "Revert All",
     "safeEnable": "Safe Optimize",

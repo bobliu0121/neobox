@@ -251,7 +251,7 @@ function DraggableCard({
   item: SearchItem | undefined;
   onPositionChange: (pos: { x: number; y: number }) => void;
   onDragBegin: () => void;
-  onResizeStart: (e: React.MouseEvent) => void;
+  onResizeStart: (e: React.PointerEvent) => void;
   onRemove: () => void;
   onRadiusChange: (value: number) => void;
   onNavigate: () => void;
@@ -271,9 +271,9 @@ function DraggableCard({
   const { liquidGlassEnabled, liquidGlassBlur } = useBackground();
 
   const name = item ? t(item.nameKey) : "";
-  const dragRef = useRef<{ sx: number; sy: number; mx: number; my: number; moved: boolean } | null>(null);
+  const dragRef = useRef<{ sx: number; sy: number; mx: number; my: number; moved: boolean; pointerId: number } | null>(null);
 
-  const handleMouseDown = (e: React.MouseEvent) => {
+  const handlePointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("[data-card-action]")) return;
     e.preventDefault();
     dragRef.current = {
@@ -282,10 +282,12 @@ function DraggableCard({
       mx: e.clientX,
       my: e.clientY,
       moved: false,
+      pointerId: e.pointerId,
     };
 
-    const onMove = (ev: MouseEvent) => {
+    const onMove = (ev: PointerEvent) => {
       if (!dragRef.current) return;
+      if (dragRef.current.pointerId !== ev.pointerId) return;
       const dx = ev.clientX - dragRef.current.mx;
       const dy = ev.clientY - dragRef.current.my;
       if (!dragRef.current.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
@@ -299,17 +301,20 @@ function DraggableCard({
       });
     };
 
-    const onUp = () => {
+    const onUp = (ev: PointerEvent) => {
+      if (dragRef.current && dragRef.current.pointerId !== ev.pointerId) return;
       if (dragRef.current && !dragRef.current.moved) {
         onNavigate();
       }
       dragRef.current = null;
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
     };
 
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
   };
 
   return (
@@ -324,9 +329,10 @@ function DraggableCard({
       border="1px solid"
       borderColor={liquidGlassEnabled ? glassBorder : borderColor}
       cursor="grab"
-      onMouseDown={handleMouseDown}
+      onPointerDown={handlePointerDown}
       zIndex={zIndexProp ?? 1}
       sx={{
+        touchAction: "none",
         backdropFilter: liquidGlassEnabled ? `blur(${liquidGlassBlur}px)` : "none",
       }}
     >
@@ -418,7 +424,8 @@ function DraggableCard({
         h="16px"
         cursor="nwse-resize"
         zIndex={5}
-        onMouseDown={onResizeStart}
+        onPointerDown={onResizeStart}
+        sx={{ touchAction: "none" }}
       >
         <Box
           position="absolute"
@@ -550,14 +557,16 @@ export default function CustomPage() {
   }, [updateCard]);
 
   // 缩放卡片
-  const handleResizeStart = useCallback((card: CustomCardInstance) => (e: React.MouseEvent) => {
+  const handleResizeStart = useCallback((card: CustomCardInstance) => (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
     const startY = e.clientY;
     const startSize = { ...card.size };
+    const pointerId = e.pointerId;
 
-    const onMove = (ev: MouseEvent) => {
+    const onMove = (ev: PointerEvent) => {
+      if (pointerId !== ev.pointerId) return;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       updateCard(card.instanceId, {
@@ -568,13 +577,16 @@ export default function CustomPage() {
       });
     };
 
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
+    const onUp = (ev: PointerEvent) => {
+      if (pointerId !== ev.pointerId) return;
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
     };
 
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
   }, [updateCard]);
 
   // 卡片点击导航（由 DraggableCard 内部判断非拖拽时触发）

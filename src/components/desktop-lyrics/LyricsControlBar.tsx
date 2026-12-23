@@ -26,6 +26,7 @@ import {
 import { Tooltip } from "@chakra-ui/react";
 import type { PlayMode } from "@/types/music";
 import type { ControlAction } from "@/hooks/useDesktopLyricsSync";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import { useThemeColor } from "@/contexts/theme-color-context";
 
 interface LyricsControlBarProps {
@@ -60,6 +61,8 @@ function LyricsControlBarInner({
 }: LyricsControlBarProps) {
   const { config } = useThemeColor();
   const primary = config.primaryColor;
+  // 触屏（粗指针）下没有 hover：音量/字号滑条由按钮点击 toggle 展开收起，鼠标仍走 hover
+  const isCoarse = useCoarsePointer();
   const [volOpen, setVolOpen] = useState(false);
   // 拖动过程中的本地预览值：避免受控 value 走异步往返被拉回旧值导致“乱跳”
   const [volPreview, setVolPreview] = useState<number | null>(null);
@@ -203,8 +206,11 @@ function LyricsControlBarInner({
           overflow: "hidden",
         }}
         onWheel={handleWheelVolume}
-        onMouseEnter={() => setVolOpen(true)}
+        // 触屏下 pointerenter 会先于 click 触发并置 volOpen=true，若再让 hover 逻辑参与，
+        // 紧接着的 click toggle 会把刚展开的滑条立即收起；粗指针下完全交给点击 toggle。
+        onMouseEnter={() => { if (!isCoarse) setVolOpen(true); }}
         onMouseLeave={() => {
+          if (isCoarse) return;
           setVolOpen(false);
           setVolPreview(null);
         }}
@@ -212,7 +218,13 @@ function LyricsControlBarInner({
         <Tooltip label="音量">
           <button
             style={{ ...btnBase, color: volColor }}
-            onClick={() => onControl("volume", volume > 0 ? 0 : 0.7)}
+            onClick={() => {
+              if (isCoarse) {
+                setVolOpen((o) => !o);
+              } else {
+                onControl("volume", volume > 0 ? 0 : 0.7);
+              }
+            }}
           >
             <VolIcon size={16} />
           </button>
@@ -258,8 +270,9 @@ function LyricsControlBarInner({
           borderRadius: "999px",
           overflow: "hidden",
         }}
-        onMouseEnter={() => setFontOpen(true)}
+        onMouseEnter={() => { if (!isCoarse) setFontOpen(true); }}
         onMouseLeave={() => {
+          if (isCoarse) return;
           setFontOpen(false);
           setFontPreview(null);
         }}

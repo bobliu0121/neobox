@@ -83,6 +83,19 @@ export interface OptimizerItem {
   }[];
   /** select 类型的默认选中值 */
   defaultSelectValue?: string;
+  /** 仅 Windows 11（build >= 22000）可用；Win10 上禁用并跳过批量写入 */
+  win11Only?: boolean;
+}
+
+/** Windows 11 起始 build 号（与后端 os_family_name 的 >= 22000 判定一致） */
+export const WIN11_MIN_BUILD = 22000;
+
+/**
+ * 该条目在给定 build 下是否不可用：
+ * 标记 `win11Only` 且本机 build < 22000 时不可用；build 为 null（未知/获取失败）时视为可用，避免误隐藏 Win11 条目。
+ */
+export function isItemUnavailable(item: OptimizerItem, osBuild: number | null): boolean {
+  return !!item.win11Only && osBuild !== null && osBuild < WIN11_MIN_BUILD;
 }
 
 // 预定义颜色池（固定顺序，避免刷新变化）
@@ -884,6 +897,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableCopilot",
     descKey: "systemOptimizer.ai.disableCopilotDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableRecallSnapshots",
@@ -894,6 +908,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableRecallSnapshots",
     descKey: "systemOptimizer.ai.disableRecallSnapshotsDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "blockRecallEnablement",
@@ -904,6 +919,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.blockRecallEnablement",
     descKey: "systemOptimizer.ai.blockRecallEnablementDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableAiDataAnalysis",
@@ -914,6 +930,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableAiDataAnalysis",
     descKey: "systemOptimizer.ai.disableAiDataAnalysisDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableClickToDo",
@@ -924,6 +941,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableClickToDo",
     descKey: "systemOptimizer.ai.disableClickToDoDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableAiSettingsAgent",
@@ -934,6 +952,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableAiSettingsAgent",
     descKey: "systemOptimizer.ai.disableAiSettingsAgentDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableAgentConnectors",
@@ -944,6 +963,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableAgentConnectors",
     descKey: "systemOptimizer.ai.disableAgentConnectorsDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableAgentWorkspaces",
@@ -954,6 +974,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableAgentWorkspaces",
     descKey: "systemOptimizer.ai.disableAgentWorkspacesDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableRemoteAgentConnectors",
@@ -964,6 +985,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.ai.disableRemoteAgentConnectors",
     descKey: "systemOptimizer.ai.disableRemoteAgentConnectorsDesc",
     risk: "low",
+    win11Only: true,
   },
 
   // ============== 系统服务精简（11 项） ==============
@@ -1230,6 +1252,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.apps.disableSearchWebView2",
     descKey: "systemOptimizer.apps.disableSearchWebView2Desc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "addCopyMoveContextMenu",
@@ -1822,6 +1845,7 @@ export const optimizerItems: OptimizerItem[] = [
     titleKey: "systemOptimizer.yuqi.taskbarEndTask",
     descKey: "systemOptimizer.yuqi.taskbarEndTaskDesc",
     risk: "low",
+    win11Only: true,
   },
   {
     id: "disableSpectreMeltdown",

@@ -28,6 +28,18 @@
         pointer-events: none;
       }
 
+      /* 可复制文本区域：输入框、代码、以及显式标注 .selectable-text 的文本容器放开选择 */
+      input,
+      textarea,
+      pre,
+      code,
+      .selectable-text {
+        -webkit-user-select: text;
+        -moz-user-select: text;
+        -ms-user-select: text;
+        user-select: text;
+      }
+
       /* 桌面灵动岛窗口（/dynamic-island）：必须在首帧之前整窗透明，
          否则 :root 与 Chakra 的不透明底色会在屏幕顶部中央闪出一块深灰矩形，
          并且 WebView2 背景不透明会让鼠标穿透完全失效。 */
@@ -52,6 +64,9 @@
         });
         
         document.addEventListener('selectstart', function(e) {
+          const t = e.target;
+          // 输入框、代码与显式 .selectable-text 的文本允许选择/长按复制
+          if (t && t.closest && t.closest('input, textarea, pre, code, .selectable-text')) return;
           e.preventDefault();
           return false;
         });

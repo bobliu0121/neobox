@@ -30,6 +30,11 @@ const VC_2010_X86_URL: &str = "https://download.microsoft.com/download/1/6/5/165
 const VC_2008_X64_URL: &str = "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe";
 const VC_2008_X86_URL: &str = "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x86.exe";
 const DOTNET_481_URL: &str = "https://go.microsoft.com/fwlink/?linkid=2203305";
+/// .NET Framework 4.8 安装包（Windows 10 20H2 以下无法安装 4.8.1，退回 4.8）
+const DOTNET_48_URL: &str = "https://go.microsoft.com/fwlink/?linkid=2085155";
+/// .NET Framework 4.8 的注册表 Release 号（4.8.1 为 533320）
+#[cfg(target_os = "windows")]
+const DOTNET_48_MIN_RELEASE: u32 = 528_040;
 const DIRECTX_URL: &str = "https://download.microsoft.com/download/1/7/1/1718ccc4-6315-4d8e-9543-8e28a4e18c4c/dxwebsetup.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -60,6 +65,22 @@ fn windows_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// 读取系统真实 build 号（注册表 CurrentBuildNumber，不受兼容层影响）；失败返回 0。
+#[cfg(target_os = "windows")]
+fn os_build_number() -> u32 {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("CurrentBuildNumber").ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_build_number() -> u32 {
+    0
 }
 
 #[cfg(target_os = "windows")]
@@ -229,8 +250,10 @@ fn detect_runtime_statuses_inner() -> Vec<RuntimeStatus> {
         .and_then(|key| key.get_value::<u32, _>("Release").ok())
         .unwrap_or_default();
     let mut dotnet_missing = Vec::new();
-    if net_release < 533_320 {
-        dotnet_missing.push("未检测到 .NET Framework 4.8.1 Runtime".to_string());
+    // 传感器子进程目标框架为 net48，4.8（Release ≥ 528040）即可用；
+    // 此前按 4.8.1（533320）判定会把自带 4.8 的 Win10 22H2 误报为缺失。
+    if net_release < DOTNET_48_MIN_RELEASE {
+        dotnet_missing.push("未检测到 .NET Framework 4.8 Runtime".to_string());
     }
     add_missing_file(
         &mut dotnet_missing,
@@ -275,7 +298,7 @@ fn detect_runtime_statuses_inner() -> Vec<RuntimeStatus> {
         RuntimeStatus {
             id: "dotnet".to_string(),
             installed: dotnet_missing.is_empty(),
-            summary: if dotnet_missing.is_empty() { format!(".NET Framework 4.8.1 Runtime 已安装 (Release {})", net_release) } else { format!("检测到 {} 项缺失", dotnet_missing.len()) },
+            summary: if dotnet_missing.is_empty() { format!(".NET Framework 4.8+ Runtime 已安装 (Release {})", net_release) } else { format!("检测到 {} 项缺失", dotnet_missing.len()) },
             missing_components: dotnet_missing,
         },
         RuntimeStatus {
@@ -333,9 +356,24 @@ fn runtime_packages(runtime_id: &str, missing_components: &[String]) -> Result<V
             if needs_v14_x86 { packages.push(RuntimePackage { file_name: "vc14_x86.exe", url: VC_X86_URL, args: if repair_v14_x86 { &["/repair", "/quiet", "/norestart"] } else { &["/install", "/quiet", "/norestart"] } }); }
             if packages.is_empty() { Err("未找到可修复的 Visual C++ 缺失项".to_string()) } else { Ok(packages) }
         }
-        "dotnet" => Ok(vec![
-            RuntimePackage { file_name: "ndp481-x86-x64-allos-enu.exe", url: DOTNET_481_URL, args: &["/repair", "/quiet", "/norestart"] },
-        ]),
+        "dotnet" => {
+            // .NET Framework 4.8.1 仅支持 Windows 10 20H2（build 19042）及以上；
+            // 旧版 Win10（1809/1903/1909 等）改用 4.8 安装包，4.8 在 1803+ 均可安装。
+            if os_build_number() >= 19042 {
+                Ok(vec![
+                    RuntimePackage { file_name: "ndp481-x86-x64-allos-enu.exe", url: DOTNET_481_URL, args: &["/repair", "/quiet", "/norestart"] },
+                ])
+            } else {
+                let install_only = missing_components.iter().any(|component| component.contains("未检测到 .NET Framework 4.8 Runtime"));
+                Ok(vec![
+                    RuntimePackage {
+                        file_name: "ndp48-web.exe",
+                        url: DOTNET_48_URL,
+                        args: if install_only { &["/install", "/quiet", "/norestart"] } else { &["/repair", "/quiet", "/norestart"] },
+                    },
+                ])
+            }
+        }
         "directx" => Ok(vec![
             RuntimePackage { file_name: "dxwebsetup.exe", url: DIRECTX_URL, args: &["/Q"] },
         ]),

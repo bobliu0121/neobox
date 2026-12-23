@@ -1687,12 +1687,13 @@ export function DynamicIslandHost() {
     extend(id);
   }, [run, playCollapse]);
 
-  // 兜底：展开期间监听全局鼠标移动，光标确实离开灵动岛区域（含一定边距）则自动收起。
+  // 兜底：展开期间监听全局指针移动，指针确实离开灵动岛区域（含一定边距）则自动收起。
   // 解决个别情况下 onMouseLeave/onPointerLeave 未触发导致「移走光标仍保持展开」。
+  // 同时监听 pointermove：触屏拖动后浏览器不补发 mousemove，仅靠 mousemove 兜底收不回。
   const pendingLeaveRef = useRef(false);
   useEffect(() => {
     if (!expanded) return;
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
       if (!expandedRef.current) return;
       const el = islandRef.current;
       if (!el) return;
@@ -1712,7 +1713,11 @@ export function DynamicIslandHost() {
       }
     };
     window.addEventListener("mousemove", onMove);
-    return () => window.removeEventListener("mousemove", onMove);
+    window.addEventListener("pointermove", onMove);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("pointermove", onMove);
+    };
   }, [expanded, handleMouseLeave]);
 
   // 点击：有自定义 onClick 直接触发（如完成态重启安装）；

@@ -111,7 +111,7 @@ export default function CanvasPreview({
   const [displayW, setDisplayW] = useState(0);
   const [dragMode, setDragMode] = useState<DragMode>("none");
   const [dragLayer, setDragLayer] = useState<"screen" | "camera" | null>(null);
-  const [dragStart, setDragStart] = useState({ mx: 0, my: 0, x: 0, y: 0, w: 0 });
+  const [dragStart, setDragStart] = useState({ mx: 0, my: 0, x: 0, y: 0, w: 0, pointerId: -1 });
   // 从 MJPEG 流实测到的真实宽高比（0 = 尚未测得）。
   // 这是「源比例」最可靠的事实来源：配置里的 camera_width/height 常为 0。
   const [screenMeasuredAspect, setScreenMeasuredAspect] = useState(0);
@@ -168,7 +168,7 @@ export default function CanvasPreview({
   );
 
   const startDrag = useCallback(
-    (e: React.MouseEvent, layer: "screen" | "camera", mode: DragMode) => {
+    (e: React.PointerEvent, layer: "screen" | "camera", mode: DragMode) => {
       if (disabled) return;
       e.preventDefault();
       e.stopPropagation();
@@ -182,6 +182,7 @@ export default function CanvasPreview({
         // 渲染时按 canvasW 处理。若这里原样存 0，拖角会以真实宽度 0 计算，
         // 首次 mousemove 就把满屏图层压成 64px 细条（后端也按 64 宽合成，成片近乎全黑）。
         w: layout.w > 0 ? layout.w : canvasW,
+        pointerId: e.pointerId,
       });
       onActiveLayerChange(layer);
     },
@@ -192,7 +193,8 @@ export default function CanvasPreview({
   useEffect(() => {
     if (dragMode === "none" || !dragLayer) return;
 
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
+      if (dragStart.pointerId !== -1 && e.pointerId !== dragStart.pointerId) return;
       const { dx, dy } = toCanvasDelta(e.clientX - dragStart.mx, e.clientY - dragStart.my);
       const layer = dragLayer;
       const origin = layer === "screen" ? screenLayout : cameraLayout;
@@ -233,11 +235,13 @@ export default function CanvasPreview({
       setDragLayer(null);
     };
 
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, [
     dragMode, dragLayer, dragStart, toCanvasDelta,
@@ -342,12 +346,12 @@ export default function CanvasPreview({
         borderRadius="2px"
         opacity={layout.visible ? 1 : 0.35}
         cursor={disabled ? "default" : "move"}
-        onMouseDown={(e) => startDrag(e, key, "move")}
+        onPointerDown={(e) => startDrag(e, key, "move")}
         zIndex={isActive ? 30 : 20}
         // 拖拽时关掉过渡，保证画面紧跟鼠标；非拖拽时给边框一点动画
         transition={dragMode === "none" ? "border-color 0.15s" : "none"}
         _hover={{ borderColor: activeColor }}
-        sx={{ willChange: "left, top, width, height" }}
+        sx={{ willChange: "left, top, width, height", touchAction: "none" }}
       >
         {/* 源画面 */}
         {sourceError ? (
@@ -415,8 +419,9 @@ export default function CanvasPreview({
                 border="1px solid rgba(255,255,255,0.6)"
                 style={pos[corner]}
                 zIndex={40}
-                onMouseDown={(e) => startDrag(e, key, `resize-${corner}` as DragMode)}
+                onPointerDown={(e) => startDrag(e, key, `resize-${corner}` as DragMode)}
                 _hover={{ transform: "scale(1.15)" }}
+                sx={{ touchAction: "none" }}
               />
             );
           })}

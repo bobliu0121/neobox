@@ -1418,7 +1418,7 @@
     "failed": "操作失敗",
     "notAdmin": "非管理員",
     "notAdminHint": "寫入操作需要管理員權限",
-    "unsupportedBody": "此功能需要 Windows 10 版本 18963 或更高版本的 Velocity 功能設定 API。",
+    "unsupportedBody": "此功能需要 Windows 10 2004（build 19041）或更高版本的 Velocity 功能設定 API（內部門檻 build 18963）。",
     "dictMissing": "功能字典未載入，僅能按 ID 搜尋",
     "confirm": "確認",
     "cancel": "取消",
@@ -2209,6 +2209,7 @@
       "medium": "中風險",
       "high": "高風險"
     },
+    "win11OnlyBadge": "僅 Windows 11",
     "batchEnable": "全部最佳化",
     "batchDisable": "全部恢復",
     "safeEnable": "安全最佳化",

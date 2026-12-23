@@ -386,12 +386,17 @@ pub async fn install_virtual_audio_driver(app: AppHandle) -> Result<String, Stri
         }
     }).unwrap_or_default();
 
-    // Step 1: 复制驱动文件到 system32\drivers
-    let sys_dst = "C:\\Windows\\System32\\drivers\\fxvad.sys";
-    if std::path::Path::new(sys_dst).exists() {
+    // Step 1: 复制驱动文件到 system32\drivers（按 SystemRoot 解析，兼容系统盘非 C: 的情况）
+    let drivers_dir = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("drivers");
+    let sys_dst_path = drivers_dir.join("fxvad.sys");
+    if sys_dst_path.exists() {
         log::info!("[install] fxvad.sys already exists in system32\\drivers");
     } else {
-        fs::copy(&sys_path, sys_dst)
+        fs::copy(&sys_path, &sys_dst_path)
             .map_err(|e| format!("复制 fxvad.sys 失败: {}", e))?;
         log::info!("[install] Copied fxvad.sys to system32\\drivers");
     }
@@ -601,7 +606,13 @@ pub async fn uninstall_virtual_audio_driver(_app: AppHandle) -> Result<String, S
 
     // 3. 保险清理：删除服务项、.sys 文件
     run_hidden_command("sc", &["delete", "FXVAD"]);
-    let sys_path = std::path::Path::new(r"C:\Windows\System32\drivers\fxvad.sys");
+    let sys_del_path = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("drivers")
+        .join("fxvad.sys");
+    let sys_path = sys_del_path.as_path();
     if sys_path.exists() {
         if fs::remove_file(sys_path).is_err() {
             schedule_reboot_delete(sys_path);

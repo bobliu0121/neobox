@@ -33,11 +33,13 @@ import {
   optimizerItems,
   categoryLabels,
   categoryOrder,
+  isItemUnavailable,
   type OptimizerItem,
   type OptimizerCategory,
 } from "@/config/system-optimizer";
 import { useAdaptiveTextColor } from "@/hooks/use-adaptive-text-color";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
+import { useOsBuild } from "@/hooks/use-os-build";
 
 const STORE_KEY = "system_optimizer_states";
 const NOTICE_KEY = "system_optimizer_notice_agreed";
@@ -49,6 +51,8 @@ interface OptimizeCardProps {
   item: OptimizerItem;
   state: boolean | string;
   isToggling: boolean;
+  /** 仅 Win11 条目且本机为 Win10：禁用控件并标注 */
+  unavailable: boolean;
   onToggle: (item: OptimizerItem, enable: boolean) => void;
   onSelect: (item: OptimizerItem, value: string) => void;
   headingColor: string;
@@ -64,6 +68,7 @@ const OptimizeCard = memo(function OptimizeCard({
   item,
   state,
   isToggling,
+  unavailable,
   onToggle,
   onSelect,
   headingColor,
@@ -78,6 +83,7 @@ const OptimizeCard = memo(function OptimizeCard({
   const isOptimized = state === true;
   const selectValue = isSelect && typeof state === "string" ? state : (item.defaultSelectValue ?? "");
   const IconComponent = item.icon;
+  const disabled = isToggling || unavailable;
 
   const content = (
     <Flex justify="space-between" align="center" gap={3}>
@@ -118,6 +124,19 @@ const OptimizeCard = memo(function OptimizeCard({
             >
               {t(`systemOptimizer.risk.${item.risk}`)}
             </Badge>
+            {unavailable && (
+              <Badge
+                fontSize="9px"
+                colorScheme="purple"
+                variant="subtle"
+                borderRadius="full"
+                px={1.5}
+                lineHeight="1.2"
+                flexShrink={0}
+              >
+                {t("systemOptimizer.win11OnlyBadge")}
+              </Badge>
+            )}
           </HStack>
           <Text color={subTextColor} fontSize="xs" noOfLines={2} mt={0.5}>
             {t(item.descKey)}
@@ -126,8 +145,8 @@ const OptimizeCard = memo(function OptimizeCard({
       </HStack>
       {isSelect ? (
         <Box
-          pointerEvents={isToggling ? "none" : "auto"}
-          opacity={isToggling ? 0.5 : 1}
+          pointerEvents={disabled ? "none" : "auto"}
+          opacity={disabled ? 0.5 : 1}
           flexShrink={0}
         >
           <CustomSelect
@@ -143,7 +162,7 @@ const OptimizeCard = memo(function OptimizeCard({
       ) : (
         <Switch
           isChecked={isOptimized}
-          isDisabled={isToggling}
+          isDisabled={disabled}
           onChange={() => onToggle(item, !isOptimized)}
           sx={{
             "& .chakra-switch__track[data-checked]": {
@@ -183,6 +202,7 @@ interface CategorySectionProps {
   items: OptimizerItem[];
   savedStates: Record<string, boolean | string>;
   togglingItems: Set<string>;
+  unavailableIds: Set<string>;
   onToggle: (item: OptimizerItem, enable: boolean) => void;
   onSelect: (item: OptimizerItem, value: string) => void;
   headingColor: string;
@@ -199,6 +219,7 @@ const CategorySection = memo(function CategorySection({
   items,
   savedStates,
   togglingItems,
+  unavailableIds,
   onToggle,
   onSelect,
   headingColor,
@@ -249,6 +270,7 @@ const CategorySection = memo(function CategorySection({
               item={item}
               state={state}
               isToggling={togglingItems.has(item.id)}
+              unavailable={unavailableIds.has(item.id)}
               onToggle={onToggle}
               onSelect={onSelect}
               headingColor={headingColor}
@@ -308,6 +330,22 @@ export default function SystemOptimizerPage() {
   const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
 
   const [activeCategory, setActiveCategory] = useState<OptimizerCategory>("gaming");
+
+  // 本机 Windows build（null = 未知/获取失败，此时全部条目按可用放行）
+  const osBuild = useOsBuild();
+  const unavailableIds = useMemo(
+    () =>
+      new Set(
+        optimizerItems
+          .filter((item) => isItemUnavailable(item, osBuild))
+          .map((item) => item.id),
+      ),
+    [osBuild],
+  );
+  const isItemAvailable = useCallback(
+    (item: OptimizerItem) => !unavailableIds.has(item.id),
+    [unavailableIds],
+  );
 
   const [savedStates, setSavedStatesState] = useState<Record<string, boolean | string>>({});
   const [isLoading, setIsLoading] = useState(true);
@@ -476,6 +514,7 @@ export default function SystemOptimizerPage() {
   // 执行单个优化项（乐观更新：立即翻转开关状态以获得流畅动画，后台执行注册表写入）
   const toggleItem = useCallback(
     async (item: OptimizerItem, enable: boolean) => {
+      if (unavailableIds.has(item.id)) return;
       const cmd = enable ? "apply_registry_tweak" : "restore_registry_tweak";
       setTogglingItems((prev) => new Set(prev).add(item.id));
       const prevVal = savedStatesRef.current[item.id];
@@ -513,12 +552,13 @@ export default function SystemOptimizerPage() {
         });
       }
     },
-    [persistStates, setSavedStates, toast, t],
+    [persistStates, setSavedStates, toast, t, unavailableIds],
   );
 
   // 执行 select 类型优化项（下拉切换时应用对应选项的 reg 文件）
   const selectItem = useCallback(
     async (item: OptimizerItem, value: string) => {
+      if (unavailableIds.has(item.id)) return;
       const option = item.options?.find((opt) => opt.value === value);
       if (!option) return;
       setTogglingItems((prev) => new Set(prev).add(item.id));
@@ -553,7 +593,7 @@ export default function SystemOptimizerPage() {
         });
       }
     },
-    [persistStates, setSavedStates, toast, t],
+    [persistStates, setSavedStates, toast, t, unavailableIds],
   );
 
   // 按风险等级批量应用优化（安全=低 / 增强=低+中 / 全部=低+中+高）
@@ -562,7 +602,9 @@ export default function SystemOptimizerPage() {
     async (levels: OptimizerItem["risk"][], labelKey: string) => {
       setIsBatchOptimizing(true);
       try {
-        const targets = optimizerItems.filter((item) => levels.includes(item.risk));
+        const targets = optimizerItems.filter(
+          (item) => levels.includes(item.risk) && isItemAvailable(item),
+        );
         const names = targets.map((item) => {
           // select 类型应用默认选中值对应的 reg 文件
           if (item.type === "select") {
@@ -599,17 +641,18 @@ export default function SystemOptimizerPage() {
         setIsBatchOptimizing(false);
       }
     },
-    [persistStates, setSavedStates, toast, t],
+    [persistStates, setSavedStates, toast, t, isItemAvailable],
   );
 
   // 全部恢复
   const handleBatchDisable = useCallback(async () => {
     setIsBatchOptimizing(true);
     try {
-      const names = optimizerItems.map((item) => item.regName);
+      const available = optimizerItems.filter(isItemAvailable);
+      const names = available.map((item) => item.regName);
       await invoke("batch_restore_registry_tweaks", { names });
       const newSaved: Record<string, boolean | string> = {};
-      for (const item of optimizerItems) {
+      for (const item of available) {
         newSaved[item.id] = item.type === "select"
           ? (item.defaultSelectValue ?? "")
           : false;
@@ -633,7 +676,7 @@ export default function SystemOptimizerPage() {
     } finally {
       setIsBatchOptimizing(false);
     }
-  }, [persistStates, setSavedStates, toast, t]);
+  }, [persistStates, setSavedStates, toast, t, isItemAvailable]);
 
   // 加载中
   if (isLoading) {
@@ -793,6 +836,7 @@ export default function SystemOptimizerPage() {
         items={itemsByCategory[activeCategory]}
         savedStates={savedStates}
         togglingItems={togglingItems}
+        unavailableIds={unavailableIds}
         onToggle={toggleItem}
         onSelect={selectItem}
         headingColor={headingColor}

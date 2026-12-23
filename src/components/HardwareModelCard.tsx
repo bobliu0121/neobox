@@ -56,9 +56,9 @@ export default function HardwareModelCard() {
     } catch {
       try {
         const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-        if (ua.includes("Windows")) {
-          setOsShort(ua.includes("Windows NT 10.0") ? "Windows 10" : "Windows");
-        } else if (ua.includes("Mac")) setOsShort("macOS");
+        // UA 无法区分 Windows 10 / 11（两者均为 NT 10.0），兜底只标 "Windows"，真实系统名以 get_os_version 为准
+        if (ua.includes("Windows")) setOsShort("Windows");
+        else if (ua.includes("Mac")) setOsShort("macOS");
         else if (ua.includes("Linux")) setOsShort("Linux");
         else setOsShort(null);
       } catch {

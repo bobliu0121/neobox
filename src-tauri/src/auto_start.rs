@@ -33,8 +33,9 @@ fn get_startup_folder() -> Result<PathBuf, String> {
 
 /// 创建任务计划：用户登录时以最高权限启动 NeoBox（不弹 UAC）
 /// schtasks /create /tn "NeoBox" /tr "\"exe\" [--autostart]" /sc onlogon /rl highest /f
-/// 必须指定 /rl highest：NeoBox 的 manifest 是 requireAdministrator，
-/// 计划任务以最高权限静默启动，避免开机弹 UAC 导致不自启。
+/// 必须指定 /rl highest：NeoBox 的 manifest 是 asInvoker（取消自动提权以兼容输入法/UIPI），
+/// 需要以提升权限运行的部分功能依赖计划任务以最高权限静默启动，避免开机弹 UAC 导致不自启。
+/// 注意：标准用户账号可能无权创建 /rl highest 的任务（见 create_scheduled_task 的调用方处理）。
 /// minimized_start 为 true 时追加 --autostart，主程序据此隐藏窗口静默启动。
 #[cfg(windows)]
 fn create_scheduled_task(exe_path: &str, minimized_start: bool) -> Result<(), String> {

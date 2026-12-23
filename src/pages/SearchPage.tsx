@@ -45,6 +45,7 @@ import { CustomSelect } from "@/components/special/custom-select";
 import { useDynamicIsland } from "@/components/ui/dynamic-island";
 import { FileDropOverlay } from "@/components/ui/file-drop-overlay";
 import { useFileDrop } from "@/hooks/use-file-drop";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { store } from "@/lib/store";
 import {
@@ -129,6 +130,8 @@ export default function SearchPage() {
   const { t } = useTranslation();
   const toast = useDynamicIsland("search");
   const { getActiveColor, getHoverColor } = useThemeColor();
+  // 触屏（粗指针）下无双击：单击条目即打开，鼠标仍保持单击选中 / 双击打开
+  const isCoarse = useCoarsePointer();
   const titleColor = useColorModeValue("gray.800", "#ffffff");
   const subColor = useColorModeValue("gray.500", "#9ca3af");
   const bodyColor = useColorModeValue("gray.700", "#e5e7eb");
@@ -874,7 +877,10 @@ export default function SearchPage() {
                   borderColor={rowBorder}
                   bg={selected ? getHoverColor(true) : "transparent"}
                   _hover={{ bg: getHoverColor(true) }}
-                  onClick={() => setSelectedIndex(index)}
+                  onClick={() => {
+                    setSelectedIndex(index);
+                    if (isCoarse) void handleOpen(item);
+                  }}
                   onDoubleClick={() => void handleOpen(item)}
                   onContextMenu={(event) => {
                     event.preventDefault();

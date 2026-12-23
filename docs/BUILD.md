@@ -38,6 +38,8 @@ npm run build:monitor
 4. `<exe目录>/monitor/bin/Release/net48/`
 5. 开发环境下向上回溯项目根目录的 `monitor/bin/Release/net48/`
 
+目标机器运行 `NeoBoxMonitor.exe` 需要 **.NET Framework 4.8**：Windows 10 1903 及以上已内置，1809 及更早版本需单独安装（应用内「运行库修复」在 build < 19042 的系统上使用 4.8 安装包，20H2 及以上使用 4.8.1）。缺少运行库时子进程无法启动，主程序的传感器/硬件详情功能会降级为空数据。
+
 ## 4. Rust 后端
 
 ```bash

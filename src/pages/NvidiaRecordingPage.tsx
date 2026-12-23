@@ -32,6 +32,7 @@ import { LiquidGlassButton } from "@/components/special/liquid-glass-button";
 import mediaPlayerImg from "@/assets/windows-media-player.png";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { useAdaptiveTextColor } from "@/hooks/use-adaptive-text-color";
+import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import { useBackground } from "@/contexts/background-context";
 import { useTranslation } from "react-i18next";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -133,6 +134,11 @@ function MvStylePlayer({
   const [volume, setVolume] = useState(1);
   const [volumeOpen, setVolumeOpen] = useState(false);
   const volTimer = useRef<number | null>(null);
+  // 触屏（粗指针）下没有 hover：音量条与控制栏常显；另用 barRevealed 记录触屏点按切换的显隐
+  const isCoarse = useCoarsePointer();
+  const [barRevealed, setBarRevealed] = useState(false);
+  const volumeExpanded = volumeOpen || isCoarse;
+  const barVisible = !playing || barRevealed || isCoarse;
 
   // 切换视频时重置内部状态
   useEffect(() => {
@@ -161,6 +167,12 @@ function MvStylePlayer({
     if (!v) return;
     if (v.paused) v.play();
     else v.pause();
+  };
+
+  // 触屏点按画面：切换播放/暂停，并翻转控制栏显隐（鼠标仍以 hover 为准）
+  const handleOverlayTap = () => {
+    togglePlay();
+    setBarRevealed((r) => !r);
   };
 
   return (
@@ -245,7 +257,7 @@ function MvStylePlayer({
             alignItems="center"
             justifyContent="center"
             cursor="pointer"
-            onClick={togglePlay}
+            onClick={handleOverlayTap}
           >
             {!playing && ready && (
               <Box
@@ -277,8 +289,8 @@ function MvStylePlayer({
             zIndex={1}
             bg="linear-gradient(to top, rgba(0,0,0,0.85), transparent)"
             sx={{
-              opacity: playing ? 0 : 1,
-              pointerEvents: playing ? "none" : "auto",
+              opacity: barVisible ? 1 : 0,
+              pointerEvents: barVisible ? "auto" : "none",
               transition: "opacity 0.3s",
               _groupHover: { opacity: 1, pointerEvents: "auto" },
             }}
@@ -352,11 +364,11 @@ function MvStylePlayer({
                 position="absolute"
                 left="50%"
                 bottom="100%"
-                mb={volumeOpen ? "8px" : "0px"}
+                mb={volumeExpanded ? "8px" : "0px"}
                 w="90px"
-                h={volumeOpen ? "90px" : "0px"}
-                opacity={volumeOpen ? 1 : 0}
-                pointerEvents={volumeOpen ? "auto" : "none"}
+                h={volumeExpanded ? "90px" : "0px"}
+                opacity={volumeExpanded ? 1 : 0}
+                pointerEvents={volumeExpanded ? "auto" : "none"}
                 onMouseEnter={openVolume}
                 onMouseLeave={scheduleCloseVolume}
                 sx={{
