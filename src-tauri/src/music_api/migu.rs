@@ -7,6 +7,19 @@ use serde_json::Value;
 
 use super::models::{Artist, LoginInfo, Lyrics, Playlist, Song, SongUrlResult};
 
+/// UTF-8 安全截断：只取前 max 字节且不切断多字节字符，用于错误/日志预览。
+/// 直接 `&s[..s.len().min(n)]` 在中文/emoji 边界会 panic（byte index is not a char boundary）。
+fn clip_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 const MIGU_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36";
 const BY_HEADER: &str = "22210ca73bf1af2ec2eace74a96ee356";
 const IMG_PREFIX: &str = "https://d.musicapp.migu.cn";
@@ -40,10 +53,10 @@ async fn request_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, Stri
         .await
         .map_err(|e| format!("Migu read response failed: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Migu HTTP {}: {}", status.as_u16(), &text[..text.len().min(200)]));
+        return Err(format!("Migu HTTP {}: {}", status.as_u16(), clip_utf8(&text, 200)));
     }
     serde_json::from_str(&text)
-        .map_err(|e| format!("Migu parse JSON failed: {e}, body: {}", &text[..text.len().min(200)]))
+        .map_err(|e| format!("Migu parse JSON failed: {e}, body: {}", clip_utf8(&text, 200)))
 }
 
 /// 发送 GET 请求并返回原始字节 (listen 接口响应体是混淆流，不能按文本读)
@@ -111,8 +124,10 @@ fn quality_for_tone_flag(flag: &str) -> &'static str {
     }
 }
 
+/// 降级链：按实际音质从高到低排列（ZQ 臻品 > SQ 无损 > HQ 高品质 > PQ 标准），
+/// 目标档位在调用处优先。旧顺序 ["PQ","SQ","HQ","ZQ"] 会让 SQ 受限时先降到最低的 PQ。
 fn tone_flag_degrade_order() -> [&'static str; 4] {
-    ["PQ", "SQ", "HQ", "ZQ"]
+    ["ZQ", "SQ", "HQ", "PQ"]
 }
 
 /// 咪咕接口的 id 字段可能是字符串或数字，统一取成 String
@@ -810,7 +825,7 @@ fn decode_listen_body(body: &[u8]) -> Result<Value, String> {
         .collect();
     let text = String::from_utf8_lossy(&decoded).to_string();
     serde_json::from_str(&text)
-        .map_err(|e| format!("Migu decode listen body failed: {e}, text: {}", &text[..text.len().min(120)]))
+        .map_err(|e| format!("Migu decode listen body failed: {e}, text: {}", clip_utf8(&text, 120)))
 }
 
 /// 调用 listen 接口取播放 URL (对照 musiche listenUrl)
@@ -893,6 +908,9 @@ pub async fn song_url(
     let results = futures_util::future::join_all(futs).await;
 
     let mut last_err = String::new();
+    // 所有档位已并发请求完毕，先按优先级找第一个成功结果；单个档位的网络/接口错误
+    // 不应让其它已成功的档位作废（旧实现遇非 MiguUrlBlocked 错误立即 return Err）。
+    let mut first_other_err: Option<String> = None;
     for (flag, res) in try_flags.iter().zip(results.into_iter()) {
         match res {
             Ok(data) => {
@@ -914,10 +932,8 @@ pub async fn song_url(
                 });
             }
             Err(e) => {
-                // 非版权受限错误（例如需要登录、参数错误）直接返回，
-                // 降档重试也解决不了，没必要继续等其它档位。
-                if !e.contains("MiguUrlBlocked") {
-                    return Err(e);
+                if !e.contains("MiguUrlBlocked") && first_other_err.is_none() {
+                    first_other_err = Some(e.clone());
                 }
                 if last_err.is_empty() {
                     last_err = e;
@@ -925,6 +941,9 @@ pub async fn song_url(
             }
         }
         let _ = flag;
+    }
+    if let Some(e) = first_other_err {
+        return Err(e);
     }
 
     Ok(SongUrlResult {

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import {
   Box,
   Text,
@@ -156,6 +156,11 @@ export default function BilibiliDownloadPage() {
   const [qr, setQr] = useState<BiliQrData | null>(null);
   const [loginMsg, setLoginMsg] = useState<string>("");
   const [loggingIn, setLoggingIn] = useState(false);
+  // 登录轮询代次：每次 startLogin/doLogout/卸载都递增，使旧的轮询循环尽快退出；
+  // 旧实现 `const alive = true` 恒真，离开页面或退出登录后仍会每 2s 调一次
+  // bilibili_login_poll 最多 3 分钟，还可能把已登出的状态改回已登录。
+  const loginPollSeqRef = useRef(0);
+  useEffect(() => () => { loginPollSeqRef.current++; }, []);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<BiliProgress | null>(null);
   const [results, setResults] = useState<BiliItemResult[]>([]);
@@ -210,13 +215,15 @@ export default function BilibiliDownloadPage() {
     setLoggingIn(true);
     setLoginMsg("");
     try {
+      const mySeq = ++loginPollSeqRef.current;
       const d = await invoke<BiliQrData>("bilibili_login_qrcode");
+      if (mySeq !== loginPollSeqRef.current) return;
       setQr(d);
-      // 轮询扫码状态，直到成功/过期/用户离开
-      const alive = true;
+      // 轮询扫码状态，直到成功/过期/用户离开/退出登录（代次变化即退出）
       const started = Date.now();
-      while (alive && Date.now() - started < 180_000) {
+      while (mySeq === loginPollSeqRef.current && Date.now() - started < 180_000) {
         await new Promise((r) => setTimeout(r, 2000));
+        if (mySeq !== loginPollSeqRef.current) return;
         try {
           const r = await invoke<{
             code: number;
@@ -226,6 +233,8 @@ export default function BilibiliDownloadPage() {
             uname?: string;
             face?: string;
           }>("bilibili_login_poll", { qrcodeKey: d.qrcode_key });
+          // 轮询 IPC 期间用户可能已退出登录/离开页面：丢弃过期响应，不能把状态改回已登录。
+          if (mySeq !== loginPollSeqRef.current) return;
           if (r.logged_in) {
             setLogin({ logged_in: true, mid: r.mid, uname: r.uname, face: r.face });
             setQr(null);
@@ -257,6 +266,9 @@ export default function BilibiliDownloadPage() {
   }, [toast]);
 
   const doLogout = useCallback(async () => {
+    // 使在途的扫码轮询立即失效，避免登出后旧轮询又写回已登录。
+    loginPollSeqRef.current++;
+    setQr(null);
     try {
       await invoke("bilibili_logout");
       setLogin({ logged_in: false });

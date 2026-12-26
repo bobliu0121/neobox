@@ -559,16 +559,20 @@ export default function WallpaperPage() {
 
   // 设置壁纸并记录历史（GIF / HTML 走动态壁纸窗口，其他格式走系统 API）
   const applyWallpaper = useCallback(
-    async (path: string, index: number, showToast = true) => {
+    async (path: string, index: number, showToast = true, shouldAbort?: () => boolean) => {
       setSettingIndex(index);
       try {
         const kind = dynamicWallpaperKind(path);
         if (kind) {
+          // 轮换被关闭/重排后（shouldAbort 为真）不再继续应用壁纸，避免停用轮换后仍被切走一次。
+          if (shouldAbort?.()) return;
           const info = await setDynamicWallpaper(path);
+          if (shouldAbort?.()) return;
           setDynamic(info);
           persistDynamic(info);
         } else {
           await stopDynamicWallpaper();
+          if (shouldAbort?.()) return;
           setDynamic(null);
           persistDynamic(null);
           await invoke("set_wallpaper", { path });
@@ -645,12 +649,15 @@ export default function WallpaperPage() {
     if (playlist.length === 0) return;
 
     let timer: ReturnType<typeof setTimeout> | null = null;
+    // 本次轮换的取消标记：关闭轮换/列表变化/卸载时置 true，正在进行的 applyWallpaper 不再落地。
+    let cancelled = false;
     const item = playlist[playlistIndex % playlist.length];
     if (item) {
-      void applyWallpaper(item.path, -1, false);
+      void applyWallpaper(item.path, -1, false, () => cancelled);
       timer = setTimeout(() => setPlaylistIndex((i) => (i + 1) % playlist.length), (item.durationMinutes || 10) * 60 * 1000);
     }
     return () => {
+      cancelled = true;
       if (timer) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

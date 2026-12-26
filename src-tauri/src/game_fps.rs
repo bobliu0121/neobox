@@ -38,6 +38,11 @@ static OVERLAY_HWND: AtomicU64 = AtomicU64::new(0);
 static CURRENT_FG_PID: AtomicU32 = AtomicU32::new(0);
 /// 当前前台目标进程名（小写 exe 文件名，如 "game.exe"）— RwLock 读多写少
 static TARGET_PROCESS: RwLock<String> = parking_lot::RwLock::new(String::new());
+/// 当前前台目标进程 PID（与 TARGET_PROCESS 同时写入）。
+/// ETW 是全局捕获所有进程的 Present 事件：只按 exe 文件名过滤时，同名多实例
+/// （如多个 javaw.exe / 浏览器子进程 / 启动器与游戏同名）会被合并进同一份帧统计，
+/// FPS 被叠加抬高、1% Low 被污染。用前台 PID 精确过滤。0 表示未锁定（退化为按名匹配）。
+static TARGET_PID: AtomicU32 = AtomicU32::new(0);
 /// 上次匹配到目标帧数据的时间戳（ms），用于检测 FPS 过期归零
 static LAST_FRAME_TIME: AtomicU64 = AtomicU64::new(0);
 /// 目标切换代次（每次切换 +1），ETW 回调检测到变化后清空缓冲区
@@ -675,10 +680,16 @@ mod etw {
             return;
         }
 
-        // 消费端过滤：仅统计当前前台目标进程
+        // 消费端过滤：仅统计当前前台目标进程（名字匹配 + 前台 PID 精确匹配）
         {
             let target = TARGET_PROCESS.read();
             if !process_name_matches(&name, &target) {
+                return;
+            }
+            let target_pid = TARGET_PID.load(Ordering::Relaxed);
+            // 同名多实例（多个 javaw.exe 等）只统计前台那个进程的帧；
+            // TARGET_PID==0 时（旧路径/尚未锁定）退化为按名匹配。
+            if target_pid != 0 && pid != target_pid {
                 return;
             }
         }
@@ -1046,6 +1057,7 @@ fn process_tracker_loop() {
                         {
                             let mut target = TARGET_PROCESS.write();
                             *target = if is_foreground { pending.clone() } else { String::new() };
+                            TARGET_PID.store(if is_foreground { pid } else { 0 }, Ordering::Relaxed);
                         }
 
                         if !is_foreground {
@@ -1129,6 +1141,7 @@ pub fn stop_fps_monitor() {
     LAST_FRAME_TIME.store(0, Ordering::Relaxed);
     TARGET_GENERATION.store(0, Ordering::Relaxed);
     *TARGET_PROCESS.write() = String::new();
+    TARGET_PID.store(0, Ordering::Relaxed);
     CURRENT_FG_PID.store(0, Ordering::Relaxed);
 
     log::info!("FPS监控: 已停止");

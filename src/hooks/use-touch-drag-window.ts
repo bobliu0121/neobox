@@ -312,8 +312,10 @@ export function useTouchDragWindow(opts: TouchDragOptions = {}) {
       stateRef.current = null;
       detach();
       // 还没拿到起始坐标就松手（ready=false）时窗口根本没动过，
-      // 不能用占位的 (0,0) 去覆盖调用方持久化的位置
-      if (!cancelled && moved && ready && onDragEndRef.current) {
+      // 不能用占位的 (0,0) 去覆盖调用方持久化的位置。
+      // pointercancel（系统手势打断等）时窗口已被移动到 finalPos，也必须通知调用方
+      // 保存位置，否则持久化位置会落后于实际窗口位置；cancelled 只用于拦截后续 click。
+      if (moved && ready && onDragEndRef.current) {
         onDragEndRef.current(finalPos);
       }
 

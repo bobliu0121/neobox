@@ -88,23 +88,33 @@ export function TodayPopularity() {
       return;
     }
 
+    // 在第一个 await 之前同步占位：旧实现在 await 之后才置 generatedRef，
+    // 当天首次点击时快速双击会同时通过检查、各自生成随机数并写盘，后写覆盖前者。
+    generatedRef.current = true;
+
     // 异步检查 store 兜底（跨存储一致性）
     const savedDate = await store.get<string>("neobox_today_popularity_date");
     if (savedDate === todayKey) {
-      generatedRef.current = true;
       const savedValue = await store.get<string>("neobox_today_popularity_value");
       if (savedValue !== null) setValue(Number(savedValue));
       return;
     }
 
-    generatedRef.current = true;
     const randomValue = Math.floor(Math.random() * 101);
     setValue(randomValue);
     setAnimating(true);
     localStorage.setItem("neobox_today_popularity_date", todayKey);
     localStorage.setItem("neobox_today_popularity_value", String(randomValue));
-    store.set("neobox_today_popularity_date", todayKey).then(() => store.save());
-    store.set("neobox_today_popularity_value", String(randomValue)).then(() => store.save());
+    // 两个键都写完后再只保存一次，避免两次并发 store.save() 互相竞争
+    void (async () => {
+      try {
+        await store.set("neobox_today_popularity_date", todayKey);
+        await store.set("neobox_today_popularity_value", String(randomValue));
+        await store.save();
+      } catch (e) {
+        console.error("[TodayPopularity] persist failed:", e);
+      }
+    })();
     setTimeout(() => setAnimating(false), 600);
   }, []);
 

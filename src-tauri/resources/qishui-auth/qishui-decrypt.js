@@ -240,7 +240,16 @@ async function main() {
     outBuf = dec.buffer; ext = dec.extension;
   }
   const outPath = path.join(payload.outDir, prefix + ext);
-  fs.writeFileSync(outPath, outBuf);
+  // 先写唯一临时文件再原子改名：并发解密同一首或进程中途退出时，不会留下
+  // 半截/交错的最终文件被后续 >1KB 的缓存命中条件永久复用。
+  const partPath = outPath + '.part-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+  try {
+    fs.writeFileSync(partPath, outBuf);
+    fs.renameSync(partPath, outPath);
+  } catch (e) {
+    try { fs.unlinkSync(partPath); } catch {}
+    throw e;
+  }
   process.stdout.write(JSON.stringify({
     ok: true,
     path: outPath,

@@ -432,7 +432,12 @@ pub async fn song_url(id: &str, preferred_quality: &str, cookie: &str) -> Result
             .unwrap_or(Value::Null);
 
         let url = data.get("url").and_then(|u| u.as_str()).unwrap_or("");
-        let free_trial = data.get("freeTrialInfo").is_some();
+        // 响应里普通歌曲也常带 `"freeTrialInfo": null`：Value::get 对 null 返回 Some(Value::Null)，
+        // 必须判断“非 null 且存在”才算试听，否则所有正常歌曲都会被误标为仅试听片段。
+        let free_trial = data
+            .get("freeTrialInfo")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
         let br = data.get("br").and_then(|b| b.as_u64()).unwrap_or(0);
         let fee = data.get("fee").and_then(|f| f.as_i64()).map(|n| n as i32);
 

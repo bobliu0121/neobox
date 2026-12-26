@@ -241,20 +241,25 @@ export default function CpuSchedulerPage() {
 
   // ── Process Selection ───────────────────────────────────
 
+  // 进程选择请求序号：快速切换进程时先选进程的慢响应不能覆盖后选进程的亲和性显示。
+  const selectProcessSeqRef = useRef(0);
   const handleSelectProcess = useCallback(async (proc: ProcessInfo) => {
+    const mySeq = ++selectProcessSeqRef.current;
     setSelectedProcess(proc);
     setSelectedCores(new Set());
     setCurrentPreset("custom");
     setIsLoadingAffinity(true);
     try {
       const info = await invoke<ProcessAffinityInfo>("get_process_affinity", { pid: proc.pid });
+      if (mySeq !== selectProcessSeqRef.current) return;
       setAffinityInfo(info);
       setSelectedCores(new Set(info.assigned_logical_processors));
     } catch (error) {
+      if (mySeq !== selectProcessSeqRef.current) return;
       toast({ title: t("optimization.cpuScheduler.error"), description: String(error), status: "error", duration: 3000, isClosable: true });
       setAffinityInfo(null);
     } finally {
-      setIsLoadingAffinity(false);
+      if (mySeq === selectProcessSeqRef.current) setIsLoadingAffinity(false);
     }
   }, [t, toast]);
 

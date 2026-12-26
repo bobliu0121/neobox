@@ -163,7 +163,8 @@ fn get_memory_info() -> MemoryInfo {
 
     let total = sys.total_memory() / 1024 / 1024;
     let available = sys.available_memory() / 1024 / 1024;
-    let used = total - available;
+    // available 偶发大于 total（系统读数抖动/虚拟化环境）：直接相减会下溢 panic（debug）或回绕成极大值。
+    let used = total.saturating_sub(available);
     let usage_percent = if total > 0 {
         (used as f32 / total as f32) * 100.0
     } else {
@@ -887,7 +888,7 @@ pub async fn get_detailed_memory_status() -> Result<DetailedMemoryInfo, String> 
 
     let physical_total = sys.total_memory() / 1024 / 1024;
     let physical_available = sys.available_memory() / 1024 / 1024;
-    let physical_used = physical_total - physical_available;
+    let physical_used = physical_total.saturating_sub(physical_available);
 
     if !cfg!(target_os = "windows") {
         return Err("此功能仅支持 Windows 系统".to_string());
@@ -2513,8 +2514,10 @@ fn rename_critical_update_dlls() -> (Vec<String>, Vec<String>) {
                 .args(["/f", &backup_path])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
+            // 只授予管理员组（SID S-1-5-32-544），不再给 Everyone（S-1-1-0）完全控制：
+            // 对系统 DLL 授予 Everyone:F 会允许任何本地用户替换/篡改 WaaSMedicSvc.dll 等文件。
             let _ = std::process::Command::new("icacls")
-                .args([&backup_path, "/grant", "*S-1-1-0:F"])
+                .args([&backup_path, "/grant", "*S-1-5-32-544:F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             let _ = fs::remove_file(&backup_path);
@@ -2525,8 +2528,10 @@ fn rename_critical_update_dlls() -> (Vec<String>, Vec<String>) {
             .args(["/f", &dll_path])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+        // 仅授予管理员组（而非 Everyone）取得重命名所需权限；
+        // 恢复时由 restore_critical_update_dlls 用 icacls /reset 还原继承 ACL。
         let _ = std::process::Command::new("icacls")
-            .args([&dll_path, "/grant", "*S-1-1-0:F"])
+            .args([&dll_path, "/grant", "*S-1-5-32-544:F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
@@ -2561,7 +2566,7 @@ fn restore_critical_update_dlls() {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = std::process::Command::new("icacls")
-            .args([&backup_path, "/grant", "*S-1-1-0:F"])
+            .args([&backup_path, "/grant", "*S-1-5-32-544:F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
@@ -2574,6 +2579,12 @@ fn restore_critical_update_dlls() {
         } else {
             log::info!("已恢复 {}", dll);
         }
+        // 无论走哪条分支，都对恢复后的系统 DLL 重置 ACL：去掉此前为改名校验而加的显式授权，
+        // 还原为从 System32 继承的默认 DACL（旧实现从不撤销授权，留下 Everyone/管理员组:F）。
+        let _ = std::process::Command::new("icacls")
+            .args([&dll_path, "/reset"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 }
 
@@ -3364,11 +3375,27 @@ fn merge_reg_files(paths: &[PathBuf]) -> Result<PathBuf, String> {
             out.push_str("\r\n");
         }
     }
-    let tmp = env::temp_dir().join("neobox_batch_import.reg");
+    // 临时合并文件必须唯一：固定名在并发批量操作时会被互相覆盖（先写的 reg.exe 可能导入
+    // 后一次的内容），且可被低权限进程预占/替换。用 pid + 纳秒时间戳 + 进程内序号。
+    static REG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = REG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = env::temp_dir().join(format!("neobox_batch_import_{}_{}_{}.reg", std::process::id(), stamp, nonce));
     let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
     bytes.extend(out.encode_utf16().flat_map(|u| u.to_le_bytes()));
     fs::write(&tmp, bytes).map_err(|e| format!("写入临时合并文件失败: {}", e))?;
     Ok(tmp)
+}
+
+/// 合并多个 .reg 并提权导入，无论成功失败都清理临时合并文件。
+fn merge_and_elevated_import(paths: Vec<PathBuf>) -> Result<(), String> {
+    let merged = merge_reg_files(&paths)?;
+    let result = elevated_reg_import(&merged);
+    let _ = fs::remove_file(&merged);
+    result
 }
 
 /// 应用单个注册表优化（读取 aq_registry/<name>.reg 并通过 winreg 写入）
@@ -3484,7 +3511,7 @@ pub async fn batch_apply_registry_tweaks(names: Vec<String>) -> Result<PerfTweak
                 .iter()
                 .map(|(n, _)| resolve_reg_path(n, false))
                 .collect();
-            match paths.and_then(|paths| merge_reg_files(&paths)).and_then(|p| elevated_reg_import(&p)) {
+            match paths.and_then(|paths| merge_and_elevated_import(paths)) {
                 Ok(()) => {
                     return Ok(PerfTweakResult {
                         success: true,
@@ -3549,7 +3576,7 @@ pub async fn batch_restore_registry_tweaks(names: Vec<String>) -> Result<PerfTwe
                 .iter()
                 .map(|(n, _)| resolve_reg_path(n, true))
                 .collect();
-            match paths.and_then(|paths| merge_reg_files(&paths)).and_then(|p| elevated_reg_import(&p)) {
+            match paths.and_then(|paths| merge_and_elevated_import(paths)) {
                 Ok(()) => {
                     return Ok(PerfTweakResult {
                         success: true,
@@ -3710,7 +3737,26 @@ pub fn restart_graphics_driver() -> Result<PerfTweakResult, String> {
         }
         Ok(())
     })();
-    unsafe { SetupDiDestroyDeviceInfoList(devs).ok(); }
+    // 任何一步失败都必须回滚：若在禁用后某步失败（如启用第一台失败），
+    // 旧实现直接 `?` 返回，已禁用的显示适配器停留在禁用状态 → 屏幕黑屏/无显示输出。
+    // 这里对所有已成功禁用的设备尽力重新启用，并把回滚情况并入错误信息。
+    let step_result = match step_result {
+        Ok(()) => Ok(()),
+        Err(original_err) => {
+            let mut rollback_failures: Vec<String> = Vec::new();
+            for dev in devices.iter().take(disabled) {
+                if let Err(e) = set_device_state(devs, dev, true) {
+                    rollback_failures.push(e);
+                }
+            }
+            if rollback_failures.is_empty() {
+                Err(format!("{original_err}（已回滚：重新启用了已禁用的 {disabled} 台显示适配器）"))
+            } else {
+                Err(format!("{original_err}；回滚时仍有 {} 台显示适配器未能重新启用，请立即在设备管理器中手动启用或重启电脑: {}", rollback_failures.len(), rollback_failures.join("; ")))
+            }
+        }
+    };
+    unsafe { SetupDiDestroyDeviceInfoList(devs).ok(); };
     step_result?;
 
     Ok(PerfTweakResult {

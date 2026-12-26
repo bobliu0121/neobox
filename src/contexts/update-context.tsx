@@ -490,8 +490,19 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           accelTaskIdRef.current = task.id;
           // 轮询等待下载完成
           const filePath = await new Promise<string>((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error("更新下载超时")), 10 * 60 * 1000);
-            const checkCompleted = setInterval(async () => {
+            // 统一收尾：无论完成、失败还是超时，都清掉超时器与轮询器，
+            // 旧实现超时 reject 后 setInterval 仍在后台每 500ms 调 accel_list。
+            let settled = false;
+            let checkCompleted: ReturnType<typeof setInterval> | null = null;
+            const finish = (fn: () => void) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              if (checkCompleted !== null) clearInterval(checkCompleted);
+              fn();
+            };
+            const timeout = setTimeout(() => finish(() => reject(new Error("更新下载超时"))), 10 * 60 * 1000);
+            checkCompleted = setInterval(async () => {
               try {
                 const list = await invoke<Array<{
                   id: string;
@@ -514,13 +525,9 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
                     toast.updatePersistent(UPDATE_ISLAND_ID, { progress: next }, false);
                   }
                   if (cur.status === 3) {
-                    clearTimeout(timeout);
-                    clearInterval(checkCompleted);
-                    resolve(`${cur.saveDir}/${cur.fileName}`);
+                    finish(() => resolve(`${cur.saveDir}/${cur.fileName}`));
                   } else if (cur.status === 4) {
-                    clearTimeout(timeout);
-                    clearInterval(checkCompleted);
-                    reject(new Error(cur.errorMessage || "下载失败"));
+                    finish(() => reject(new Error(cur.errorMessage || "下载失败")));
                   }
                 }
               } catch {}
@@ -598,6 +605,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         toast.closePersistent(UPDATE_ISLAND_ID);
         setIsDownloading(false);
         downloadStartedRef.current = false;
+        // 失败/超时后复位完成态：否则重试失败时弹窗仍残留上一轮的“点击重启”路径。
+        isDownloadCompleteRef.current = false;
+        setIsDownloadComplete(false);
+        setDownloadedFilePath("");
       }
     },
     [t, toast, handleInstall],

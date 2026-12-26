@@ -54,6 +54,9 @@ pub async fn start_vertical_overlay(
 
     // 按需创建竖排悬浮框窗口（不常驻，启用时创建、关闭时销毁）
     let Some(window) = crate::ensure_vertical_overlay(&app_handle) else {
+        // 窗口创建失败必须把刚置上的 ACTIVE 复位：否则后续所有 start 都会在入口
+        // 判定“已处于启用状态”直接返回成功，而窗口实际不存在，只能重启应用才能恢复。
+        VERTICAL_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
         return Err("创建 vertical-overlay 窗口失败".to_string());
     };
 

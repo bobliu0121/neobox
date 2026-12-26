@@ -159,7 +159,8 @@ pub async fn optimize_disk(
     }
 
     let letter = drive_letter.trim().trim_end_matches(':').to_string();
-    if letter.is_empty() {
+    // 必须是单个 ASCII 字母：否则 "C: /?" 之类会被拼成 defrag 的额外参数/无效目标。
+    if letter.len() != 1 || !letter.as_bytes()[0].is_ascii_alphabetic() {
         return Err("无效的盘符".to_string());
     }
 

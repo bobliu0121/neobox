@@ -13,6 +13,19 @@ use serde_json::{json, Value};
 
 use super::models::*;
 
+/// UTF-8 安全截断：只取前 max 字节且不切断多字节字符，用于错误/日志预览。
+/// 直接 `&s[..s.len().min(n)]` 在中文/emoji 边界会 panic（byte index is not a char boundary）。
+fn clip_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // ============================================================
 //  常量 (对照 kugou-api.js)
 // ============================================================
@@ -517,11 +530,11 @@ async fn request_json(
         .map_err(|e| format!("Failed to read response: {e}"))?;
 
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), &text[..text.len().min(200)]));
+        return Err(format!("HTTP {}: {}", status.as_u16(), clip_utf8(&text, 200)));
     }
 
     serde_json::from_str(&text)
-        .map_err(|e| format!("Failed to parse JSON: {e}, body: {}", &text[..text.len().min(200)]))
+        .map_err(|e| format!("Failed to parse JSON: {e}, body: {}", clip_utf8(&text, 200)))
 }
 
 /// H5 Gateway 请求 (对照 kugouH5GatewayRequest)
@@ -581,7 +594,7 @@ async fn h5_gateway_request(
     let resp = req_builder.send().await.map_err(|e| format!("H5 Gateway request failed: {e}"))?;
     let text = resp.text().await.map_err(|e| format!("Failed to read response: {e}"))?;
     let json: Value = serde_json::from_str(&text).map_err(|e| {
-        log::warn!("[KugouH5] JSON parse failed, path={}, body preview: {}", path, &text[..text.len().min(300)]);
+        log::warn!("[KugouH5] JSON parse failed, path={}, body preview: {}", path, clip_utf8(&text, 300));
         format!("Failed to parse JSON: {e}")
     })?;
 
@@ -603,7 +616,7 @@ async fn h5_gateway_request(
             .or_else(|| json.get("message"))
             .and_then(|v| v.as_str())
             .unwrap_or("KUGOU_GATEWAY_FAILED");
-        log::warn!("[KugouH5] {} status=0, err={}, response preview: {}", path, msg, &text[..text.len().min(300)]);
+        log::warn!("[KugouH5] {} status=0, err={}, response preview: {}", path, msg, clip_utf8(&text, 300));
         return Err(msg.to_string());
     }
 
@@ -649,7 +662,7 @@ async fn gateway_request_full(
     if !skip_signature {
         let sig = signature_android(&params, &body_text);
         log::info!("[KugouGateway] {} body_text={}, sig={}",
-            path, &body_text[..body_text.len().min(200)], &sig[..sig.len().min(16)]);
+            path, clip_utf8(&body_text, 200), clip_utf8(&sig, 16));
         params.push(("signature".into(), sig));
     }
 
@@ -694,7 +707,7 @@ async fn gateway_request_full(
     let resp = req_builder.send().await.map_err(|e| format!("Gateway request failed: {e}"))?;
     let text = resp.text().await.map_err(|e| format!("Failed to read response: {e}"))?;
     let json: Value = serde_json::from_str(&text).map_err(|e| {
-        log::warn!("[KugouGateway] JSON parse failed, path={}, body preview: {}", path, &text[..text.len().min(300)]);
+        log::warn!("[KugouGateway] JSON parse failed, path={}, body preview: {}", path, clip_utf8(&text, 300));
         format!("Failed to parse JSON: {e}")
     })?;
 
@@ -705,7 +718,7 @@ async fn gateway_request_full(
             .or_else(|| json.get("message"))
             .and_then(|v| v.as_str())
             .unwrap_or("KUGOU_GATEWAY_FAILED");
-        log::warn!("[KugouGateway] {} status=0, err={}, response preview: {}", path, msg, &text[..text.len().min(300)]);
+        log::warn!("[KugouGateway] {} status=0, err={}, response preview: {}", path, msg, clip_utf8(&text, 300));
         return Err(msg.to_string());
     }
 
@@ -1958,7 +1971,7 @@ pub async fn song_url(
         .collect();
     let all = futures_util::future::join_all(tasks).await;
 
-    for (level, h5_res, mobile_res, web_res, gw_res) in all {
+    for (_level, h5_res, mobile_res, web_res, gw_res) in all {
         // 1. H5
         if let Ok(Some(h5)) = h5_res {
             if !h5.url.is_empty() {
@@ -1980,12 +1993,14 @@ pub async fn song_url(
         // 2. Mobile
         if let Ok(Some(mobile)) = mobile_res {
             if !mobile.url.is_empty() {
+                // play_via_mobile 实际拿到的是标准音质，必须回填它自己的 level/quality，
+                // 不能沿用外层候选档位（否则无损/Hi-Res 标签与实际音频不符）。
                 return Ok(SongUrlResult {
                     url: Some(mobile.url),
                     playable: true,
                     trial: false,
-                    level: level.clone(),
-                    quality: level.clone(),
+                    level: mobile.level.clone(),
+                    quality: mobile.quality.clone(),
                     br: 0,
                     ..Default::default()
                 });

@@ -61,6 +61,15 @@ struct PreviewStream {
     /// 一路 MJPEG 流只能有一个消费者。用这个标志拒绝第二个并发请求，
     /// 避免「新请求 kill 掉正在供流的进程」导致画面闪断与进程反复重建。
     in_use: bool,
+    /// 该路流的代次：每次重建/重启自增。读线程收尾时只清理与自己代次相同的条目，
+    /// 避免旧连接的收尾把新请求刚建立的新进程误杀（或被后写者覆盖成孤儿）。
+    generation: u64,
+}
+
+/// 预览流代次发号器（进程级单调递增）。
+static STREAM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn next_stream_gen() -> u64 {
+    STREAM_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 屏幕流与摄像头流各自独立
@@ -367,6 +376,7 @@ pub async fn start_preview_server(
                             stdout: None,
                             stderr_tail: tail,
                             in_use: false,
+                            generation: next_stream_gen(),
                         });
                         *SCREEN_PARAMS.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((ffmpeg_path.clone(), params.clone()));
@@ -399,6 +409,7 @@ pub async fn start_preview_server(
                             stdout: None,
                             stderr_tail: tail,
                             in_use: false,
+                            generation: next_stream_gen(),
                         });
                         *CAMERA_PARAMS.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((ffmpeg_path.clone(), params.clone()));
@@ -520,26 +531,36 @@ async fn stream_response(kind: StreamKind) -> axum::response::Response {
         StreamKind::Camera => (&CAMERA_STREAM, &CAMERA_PARAMS, build_camera_stream),
     };
 
-    // 先尝试直接取已有进程的 stdout
+    // 先尝试直接取已有进程的 stdout；若 stdout 已被取走/正在重建，则只允许一个请求
+    // 通过“占位”方式认领重建权（在锁内把旧条目的 generation 换成新值并置 in_use=true）。
+    // 旧实现把“检查 + 重建 + 写回 slot”拆成三段、中间释放锁：两个并发首请求都会走重建，
+    // 后写者覆盖前一个 child 成孤儿；且前一个读线程收尾时 g.take() 会误杀新进程。
     let mut got: Option<ChildStdout> = None;
     let mut busy = false;
+    let mut claimed_gen: u64 = 0;
     {
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             if s.in_use {
-                // 已有客户端正在消费这路流。
-                //
-                // 早先这里会 kill 掉正在供流的进程再重建，于是前一个客户端立即 EOF
-                // 变空白（预览闪断），重建的进程又可能被下一个请求杀掉，
-                // 形成「重建 → 被杀 → 再重建」的循环，CPU 与设备占用反复抖动。
-                // 正确做法是让新请求稍后重试，而不是抢走别人的流。
+                // 已有客户端正在消费这路流，或另一个请求已认领重建。
+                // 让新请求稍后重试，而不是抢走别人的流。
                 busy = true;
             } else {
                 got = s.stdout.take();
                 if got.is_some() {
                     s.in_use = true;
+                    // 复用已有进程时也要记录本条目的代次，读线程收尾才能匹配并清理。
+                    claimed_gen = s.generation;
+                } else {
+                    // 旧条目无 stdout 且无人使用：由本请求认领重建，先换代次并占位。
+                    s.in_use = true;
+                    claimed_gen = next_stream_gen();
+                    s.generation = claimed_gen;
                 }
             }
+        } else {
+            // 无任何条目：首次请求，认领重建。
+            claimed_gen = next_stream_gen();
         }
     }
     if busy {
@@ -551,7 +572,7 @@ async fn stream_response(kind: StreamKind) -> axum::response::Response {
     let stdout = match got {
         Some(s) => s,
         None => {
-            // 清掉旧进程（此时已确认没有活跃消费者）
+            // 清掉旧进程（此时已确认没有活跃消费者，或由本请求独占认领重建权）
             kill_stream(slot);
             let params = params_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some((ffmpeg_path, params)) = params else {
@@ -571,6 +592,7 @@ async fn stream_response(kind: StreamKind) -> axum::response::Response {
                                     stdout: None,
                                     stderr_tail: tail,
                                     in_use: true,
+                                    generation: claimed_gen,
                                 });
                             }
                             s
@@ -619,9 +641,14 @@ async fn stream_response(kind: StreamKind) -> axum::response::Response {
         // 之后的请求全部被 503 拒绝，预览从此不再出画面。
         // 这里把该进程收掉并清空 in_use，让下一次请求能重新拉起一路干净的流。
         {
+            // 只清理属于自己代次的条目：若期间已有新请求重建并写入了新代次，
+            // 旧读线程绝不能把新进程 take 掉误杀。
             let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(s) = g.as_mut() {
-                s.in_use = false;
+            let owned = g
+                .as_ref()
+                .map(|s| s.generation == claimed_gen)
+                .unwrap_or(false);
+            if owned {
                 if let Some(mut child) = g.take().map(|st| st.child) {
                     let _ = child.kill();
                     let _ = child.wait();

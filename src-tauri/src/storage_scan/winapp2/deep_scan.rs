@@ -157,10 +157,22 @@ fn scan_file_key(
     let category = result.category.clone();
 
     if file_key.flag == FileKeyFlag::RemoveSelf {
-        // REMOVESELF:匹配目录整体作为删除目标,删除阶段 remove_dir_all 自带空目录修剪
+        // REMOVESELF:匹配目录整体作为删除目标,删除阶段 remove_dir_all 自带空目录修剪。
+        //
+        // 安全约束：整目录删除会连同目录内所有文件一起删，无法只保留其中某些文件。
+        // 规则库里有条目（如 OBS Studio、Farming Simulator Old AutoSaves）同时写了
+        // REMOVESELF 和 FILE/PATH 类型的 ExcludeKey，要求保留该目录内的个别文件/子树
+        // （例如 obs-browser\LocalPrefs.json、savegame1）。旧实现只看 root_excluded
+        // （仅“无模式”的整目录排除），带模式的排除规则被完全忽略 → 受保护文件被误删。
+        // 处理：若该目录子树内有任何带模式的排除规则命中，则放弃整目录删除，
+        // 改为逐文件收集“未被排除的文件”作为删除目标，让排除规则真正生效。
         for dir in expander.resolve_paths(&file_key.path) {
             let path = Path::new(&dir);
             if !path.is_dir() || root_excluded(&dir, exclusions) || protected_by_scan(path) {
+                continue;
+            }
+            if has_file_level_exclusion(&dir, exclusions) {
+                walk_files_unfiltered(path, exclusions, &category, result);
                 continue;
             }
             let size = dir_size(path);
@@ -288,6 +300,74 @@ fn root_excluded(dir: &str, exclusions: &[ExclusionRule]) -> bool {
     exclusions
         .iter()
         .any(|rule| rule.pattern.is_none() && normalized.starts_with(&rule.dir_prefix_lower()))
+}
+
+/// 该目录子树内是否存在“带模式”的排除规则（FILE/PATH 指定个别文件或通配）。
+/// 只要存在，就不能把整目录作为删除目标，必须逐文件过滤后再删。
+fn has_file_level_exclusion(dir: &str, exclusions: &[ExclusionRule]) -> bool {
+    let normalized = format!("{}{}", dir.trim_end_matches(['\\', '/']), "\\").to_ascii_lowercase();
+    exclusions.iter().any(|rule| {
+        // 排除规则的目录前缀落在该目录之下（含相等）
+        rule.pattern.is_some()
+            && (normalized.starts_with(&rule.dir_prefix_lower())
+                || rule.dir_prefix_lower().starts_with(&normalized))
+    })
+}
+
+/// 逐文件收集目录内所有“未被排除”的普通文件（用于带 ExcludeKey 的 REMOVESELF 规则）。
+/// 不按文件名模式过滤（REMOVESELF 的 `*` 表示目录内全部），只跳过被排除的文件与受保护路径。
+fn walk_files_unfiltered(
+    dir: &Path,
+    exclusions: &[ExclusionRule],
+    category: &JunkCategory,
+    result: &mut CategoryScanResult,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            if protected_by_scan(&path) || is_excluded(&path, exclusions) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            result.add_file(FileInfo::new(
+                path.to_string_lossy().to_string(),
+                name,
+                metadata.len(),
+                modified_from_meta(&metadata).unwrap_or(0),
+                false,
+                category.clone(),
+            ));
+        } else if file_type.is_dir() {
+            if protected_by_scan(&path) {
+                continue;
+            }
+            // 整目录排除（无模式或目录前缀命中）：跳过整个子树
+            let sub_str = path.to_string_lossy();
+            if root_excluded(&sub_str, exclusions) {
+                continue;
+            }
+            // 注意：不能因为某条排除规则的前缀覆盖了该子目录就整棵跳过——
+            // FILE 类型排除只针对个别文件（如 ...\obs-browser\LocalPrefs.json），
+            // 同目录下的其它子目录仍应正常清理。PATH/通配类排除由下方逐文件
+            // is_excluded 匹配覆盖（前缀命中 + 通配文件名），无需在此特判。
+            walk_files_unfiltered(&path, exclusions, category, result);
+        }
+    }
 }
 
 /// 扫描期保护:系统路径 / WebView 持久化数据 / 浏览器扩展 IndexedDB
@@ -421,5 +501,37 @@ mod tests {
         };
         assert!(dir_rule.matches(r"c:\cache\sub\a.db"), "通配模式覆盖整个子树");
         assert!(!dir_rule.matches(r"c:\cache\sub\a.log"));
+    }
+
+    #[test]
+    fn removeself_with_file_exclusion_does_not_ignore_exclude_key() {
+        // OBS Studio 式规则：REMOVESELF 目录 + FILE 排除个别文件。
+        // 存在带模式的排除规则时不得再把整目录作为删除目标。
+        let exclusions = vec![ExclusionRule {
+            dir_prefix: r"c:\users\u\appdata\roaming\obs-studio\plugin_config\obs-browser\".to_string(),
+            pattern: Some("LocalPrefs.json".to_string()),
+        }];
+        assert!(has_file_level_exclusion(
+            r"c:\users\u\appdata\roaming\obs-studio\plugin_config\obs-browser",
+            &exclusions
+        ));
+        // 排除规则与该目录无关时不触发降级，保持整目录删除。
+        let unrelated = vec![ExclusionRule {
+            dir_prefix: r"c:\users\u\appdata\roaming\obs-studio\logs\".to_string(),
+            pattern: Some("*.log".to_string()),
+        }];
+        assert!(!has_file_level_exclusion(
+            r"c:\users\u\appdata\roaming\obs-studio\plugin_config\obs-browser",
+            &unrelated
+        ));
+        // 字面 FILE 排除确实命中被保护文件，而不是命中其它文件
+        assert!(is_excluded(
+            std::path::Path::new(r"c:\users\u\appdata\roaming\obs-studio\plugin_config\obs-browser\LocalPrefs.json"),
+            &exclusions
+        ));
+        assert!(!is_excluded(
+            std::path::Path::new(r"c:\users\u\appdata\roaming\obs-studio\plugin_config\obs-browser\Cache\data.bin"),
+            &exclusions
+        ));
     }
 }

@@ -193,8 +193,12 @@ export function FontProvider({ children }: { children: ReactNode }) {
       }
       const base64Data = btoa(binary);
 
-      // 注册到 document.fonts
-      await registerFontFace(value, base64Data, format);
+      // 注册到 document.fonts：损坏/不受支持的字体文件必须报错且不能加入自定义列表，
+      // 否则列表里会出现不可用字体并被持久化。
+      const registered = await registerFontFace(value, base64Data, format);
+      if (!registered) {
+        throw new Error("FONT_LOAD_FAILED");
+      }
 
       // 添加到自定义字体列表
       setCustomFonts(prev => [...prev, { value, label, data: base64Data, format }]);

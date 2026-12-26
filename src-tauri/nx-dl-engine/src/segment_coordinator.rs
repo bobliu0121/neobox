@@ -4651,7 +4651,14 @@ async fn do_segment(
         && !resp_etag_str.is_empty()
         && resp_etag_str != expected_etag
     {
-        return Err(DownloadError::Other(format!(
+        // 与下方 hint 路径的跨段 validator 漂移保持一致：这是版本变化而非瞬时错误，
+        // 必须立即返回 VersionChanged，让 coordinator 走 Path B 清空旧数据后重下新版本；
+        // 若报 Other 会被当普通瞬时错误退避重试，最终任务失败且留下新旧混合的临时文件。
+        log::info!(
+            "[coordinator] seg {} ETag 漂移（probe=\"{}\"，本段=\"{}\"）——文件被替换，清盘重下",
+            seg_idx, expected_etag, resp_etag_str
+        );
+        return Err(DownloadError::VersionChanged(format!(
             "segment {}: ETag mismatch — probe=\"{}\", segment=\"{}\". \
              The file may have changed on the server during download.",
             seg_idx, expected_etag, resp_etag_str
@@ -4663,7 +4670,11 @@ async fn do_segment(
         && !resp_lm_str.is_empty()
         && resp_lm_str != expected_last_modified
     {
-        return Err(DownloadError::Other(format!(
+        log::info!(
+            "[coordinator] seg {} Last-Modified 漂移（probe=\"{}\"，本段=\"{}\"）——文件被替换，清盘重下",
+            seg_idx, expected_last_modified, resp_lm_str
+        );
+        return Err(DownloadError::VersionChanged(format!(
             "segment {}: Last-Modified mismatch — probe=\"{}\", segment=\"{}\". \
              The file may have changed on the server during download.",
             seg_idx, expected_last_modified, resp_lm_str

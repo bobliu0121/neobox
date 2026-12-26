@@ -723,10 +723,15 @@ fn build_index(app: &AppHandle, roots: &[String]) -> Result<SearchIndex, String>
         let message = format!("正在索引 {} ...", root);
         emit_progress(app, true, scanned, message, false, None);
 
+        // 本 root 的根节点 id 是 dirs 追加前的长度；多盘/多目录索引时只有第一个 root
+        // 是 0，后续 root 的父链若仍写死 0 会把整棵子树挂到第一个盘上。
+        let base_id = dirs.len() as u32;
         let drive_letter = drive_root_letter(root);
         let mut indexed = false;
+        // 只有整卷根（X:\ 或 X:）才走整卷 MFT 枚举；X:\子目录 形态一律目录遍历，
+        // 否则用户只选一个文件夹却会索引整块盘，且根节点名不含子目录。
         if let Some(letter) = drive_letter {
-            if is_ntfs_volume(letter) {
+            if is_volume_root(root) && is_ntfs_volume(letter) {
                 match enumerate_ntfs(
                     &letter,
                     app,
@@ -734,16 +739,20 @@ fn build_index(app: &AppHandle, roots: &[String]) -> Result<SearchIndex, String>
                     &mut files,
                     &mut scanned,
                     &mut last_emit,
+                    base_id,
                 ) {
                     Ok(()) => indexed = true,
                     Err(error) => {
+                        // 失败的枚举可能已向 dirs/files 追加了半截数据；回滚到本 root 起点，
+                        // 避免回退 walk_directory 后出现孤立/重复节点。
+                        dirs.truncate(base_id as usize);
                         eprintln!("[Search] USN 枚举 {} 失败，回退到目录遍历：{}", letter, error);
                     }
                 }
             }
         }
         if !indexed {
-            walk_directory(root, &mut dirs, &mut files, &mut scanned, &mut last_emit, app)?;
+            walk_directory(root, &mut dirs, &mut files, &mut scanned, &mut last_emit, app, base_id)?;
         }
     }
 
@@ -763,6 +772,20 @@ fn drive_root_letter(root: &str) -> Option<char> {
         Some(bytes[0] as char)
     } else {
         None
+    }
+}
+
+/// 判断 root 是否为整卷根：`X:\`、`X:/` 或 `X:`；`X:\子目录` 返回 false。
+fn is_volume_root(root: &str) -> bool {
+    let trimmed = root.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    match &bytes[2..] {
+        [] => true,
+        [b'\\'] | [b'/'] => true,
+        _ => false,
     }
 }
 
@@ -811,6 +834,7 @@ fn enumerate_ntfs(
     files: &mut Vec<FileNode>,
     scanned: &mut u64,
     last_emit: &mut Instant,
+    root_id: u32,
 ) -> Result<(), String> {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -1000,12 +1024,13 @@ fn enumerate_ntfs(
     close(handle);
 
     let mut dir_map: HashMap<u64, u32> = HashMap::with_capacity(raw_dirs.len() + 1);
+    debug_assert_eq!(dirs.len() as u32, root_id, "root_id 必须是本 root 追加前的 dirs 长度");
     dirs.push(DirNode {
         name: format!("{}:", letter),
         parent: None,
         hidden: false,
     });
-    dir_map.insert(5, 0);
+    dir_map.insert(5, root_id);
     for (frn, _, name, hidden) in raw_dirs.iter() {
         let id = dirs.len() as u32;
         dirs.push(DirNode {
@@ -1017,14 +1042,14 @@ fn enumerate_ntfs(
     }
     for (frn, parent, _, _) in raw_dirs.iter() {
         if let Some(id) = dir_map.get(frn).copied() {
-            let parent_id = dir_map.get(parent).copied().unwrap_or(0);
+            let parent_id = dir_map.get(parent).copied().unwrap_or(root_id);
             if parent_id != id {
                 dirs[id as usize].parent = Some(parent_id);
             }
         }
     }
     for (parent, name, hidden) in raw_files {
-        let parent_id = dir_map.get(&parent).copied().unwrap_or(0);
+        let parent_id = dir_map.get(&parent).copied().unwrap_or(root_id);
         files.push(FileNode {
             name,
             dir: parent_id,
@@ -1051,6 +1076,7 @@ fn enumerate_ntfs(
     _files: &mut Vec<FileNode>,
     _scanned: &mut u64,
     _last_emit: &mut Instant,
+    _root_id: u32,
 ) -> Result<(), String> {
     Err("仅支持 Windows".to_string())
 }
@@ -1064,17 +1090,19 @@ fn walk_directory(
     scanned: &mut u64,
     last_emit: &mut Instant,
     app: &AppHandle,
+    root_id: u32,
 ) -> Result<(), String> {
     let root = root.trim_end_matches(['\\', '/']);
     let root_name = if root.is_empty() { "\\" } else { root };
 
+    debug_assert_eq!(dirs.len() as u32, root_id, "root_id 必须是本 root 追加前的 dirs 长度");
     dirs.push(DirNode {
         name: root_name.to_string(),
         parent: None,
         hidden: false,
     });
     let mut dir_map: HashMap<PathBuf, u32> = HashMap::new();
-    dir_map.insert(PathBuf::from(root_name), 0);
+    dir_map.insert(PathBuf::from(root_name), root_id);
 
     for entry in walkdir::WalkDir::new(root_name)
         .follow_links(false)
@@ -1092,7 +1120,7 @@ fn walk_directory(
             Some(parent) => parent,
             None => continue,
         };
-        let parent_id = dir_map.get(parent_path).copied().unwrap_or(0);
+        let parent_id = dir_map.get(parent_path).copied().unwrap_or(root_id);
         let name = entry.file_name().to_string_lossy().to_string();
         let hidden = is_hidden_path(path);
         let file_type = entry.file_type();

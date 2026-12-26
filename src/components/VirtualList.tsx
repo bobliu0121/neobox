@@ -103,17 +103,34 @@ function VirtualListInner<T>({
     setScrollTop(0);
   }, [resetKey]);
 
-  // 挂载时定位到指定项（居中），用于播放队列跳到当前曲目
+  // 首次拿到有效视口高度后定位到指定项（居中），用于播放队列跳到当前曲目。
+  // 旧实现是 [] 仅挂载执行一次：自适应高度时首帧 measuredHeight=0，
+  // viewportHeight===0 直接 return，之后 ResizeObserver 测到高度也不会再执行定位。
+  const didInitialScrollRef = useRef(false);
   useLayoutEffect(() => {
+    if (didInitialScrollRef.current) return;
     const el = scrollRef.current;
     if (!el || scrollToIndex == null || scrollToIndex < 0 || viewportHeight === 0) return;
+    didInitialScrollRef.current = true;
     const centered = scrollToIndex * itemHeight - viewportHeight / 2 + itemHeight / 2;
     const target = Math.max(0, Math.min(centered, Math.max(0, totalHeight - viewportHeight)));
     el.scrollTop = target;
     setScrollTop(target);
-    // 仅挂载时定位一次，避免打断用户手动滚动
+    // 只在首次有效定位时执行，避免打断用户手动滚动
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [viewportHeight]);
+
+  // 加载结束但列表长度没有增长（请求失败/返回空）：复位触底记录，
+  // 让用户再次滚到底时可以重试 onEndReached，而不是被 lastLoadLenRef 永久拦住。
+  const prevLoadingRef = useRef(loading);
+  const prevTotalRef = useRef(total);
+  useEffect(() => {
+    if (prevLoadingRef.current && !loading && total <= prevTotalRef.current) {
+      lastLoadLenRef.current = 0;
+    }
+    prevLoadingRef.current = loading;
+    prevTotalRef.current = total;
+  }, [loading, total]);
 
   // 滚动处理：rAF 节流 + 仅在可见区间跨越项边界时才重渲染
   // 播放时主线程更繁忙，减少无效重渲染是滚动保持流畅的关键

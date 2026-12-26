@@ -816,6 +816,12 @@ export default function NvidiaRecordingPage() {
   };
 
   const handlePreview = (v: RecordingVideo) => {
+    // 取消可能仍在等待的关闭定时器，否则关闭后 280ms 内重开会立刻被旧定时器关掉。
+    if (previewCloseTimer.current) {
+      window.clearTimeout(previewCloseTimer.current);
+      previewCloseTimer.current = null;
+    }
+    setPreviewClosing(false);
     setPreviewVideo(v);
   };
 
@@ -837,9 +843,16 @@ export default function NvidiaRecordingPage() {
     setDetailVideo(null);
   };
 
+  // 关闭动画定时器：保存句柄以便重开/卸载时清理，避免旧定时器误关刚打开的预览。
+  const previewCloseTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (previewCloseTimer.current) window.clearTimeout(previewCloseTimer.current);
+  }, []);
   const closePreview = useCallback(() => {
     setPreviewClosing(true);
-    window.setTimeout(() => {
+    if (previewCloseTimer.current) window.clearTimeout(previewCloseTimer.current);
+    previewCloseTimer.current = window.setTimeout(() => {
+      previewCloseTimer.current = null;
       setPreviewVideo(null);
       setPreviewClosing(false);
     }, 280);

@@ -665,6 +665,10 @@
     "adminRestartCard": {
       "title": "管理員重啟",
       "subtitle": "以管理員權限重新啟動（整盤搜尋、磁碟健康等功能需要）"
+    },
+    "hardwareModel": {
+      "loading": "載入中...",
+      "unknown": "未知型號"
     }
   },
   "hardware": {
@@ -2938,5 +2942,13 @@
     "write": "寫入歌單",
     "target": "歌單檔案（.nbmusic）",
     "playlistTitle": "歌單標題"
+  },
+  "audioReverse": {
+    "title": "音影片倒放",
+    "desc": "倒放音訊或影片檔案"
+  },
+  "audioSpeed": {
+    "title": "音影片加速/減速",
+    "desc": "調整音訊或影片的播放速度（0.05x-100x）"
   }
 }

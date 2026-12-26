@@ -813,15 +813,17 @@ function filterAndAggregate(rangeKey) {
     var buckets = {};
     filtered.forEach(function(s) {
         var bucketKey = Math.floor(s.elapsed_sec / bucketSize) * bucketSize;
-        if (!buckets[bucketKey]) buckets[bucketKey] = { count: 0, sum: {}, first: null };
+        if (!buckets[bucketKey]) buckets[bucketKey] = { count: 0, sum: {}, counts: {}, first: null };
         var b = buckets[bucketKey];
         b.count++;
         b.first = s;
-        // 对所有数值字段累加
+        // 对所有数值字段累加；缺失字段为 null/undefined 会被跳过，
+        // 因此必须按字段独立计数，否则均值会被总样本数放大/拉低。
         Object.keys(s).forEach(function(k) {
             if (typeof s[k] === 'number' && k !== 'elapsed_sec') {
                 if (!b.sum[k]) b.sum[k] = 0;
                 b.sum[k] += s[k];
+                b.counts[k] = (b.counts[k] || 0) + 1;
             }
         });
     });
@@ -832,7 +834,8 @@ function filterAndAggregate(rangeKey) {
         var b = buckets[key];
         var point = { timestamp: b.first.timestamp, elapsed_sec: parseInt(key) };
         Object.keys(b.sum).forEach(function(k) {
-            point[k] = b.sum[k] / b.count;
+            var cnt = b.counts[k] || 0;
+            if (cnt > 0) point[k] = b.sum[k] / cnt;
         });
         result.push(point);
     });

@@ -570,6 +570,13 @@ pub fn read_text_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {e}"))
 }
 
+/// 读取二进制文件原始字节（设置页拖入字体文件时用）。
+/// 前端 SettingsPage 的字体拖入分支调用 `read_binary_file`，此前后端未实现导致必失败。
+#[tauri::command]
+pub fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
+    std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))
+}
+
 /// 把本地图片读成 data URL，供「拖入设置背景」复用现有上传逻辑
 #[tauri::command]
 pub fn read_image_as_data_url(path: String) -> Result<String, String> {
@@ -1026,6 +1033,11 @@ fn change_audio_speed_mf(input: &str, output: &str, speed: f64) -> Result<Option
             // 计算目标采样点数量
             // speed = 2.0 表示 2 倍速度，即播放时间减半，采样点数量减半
             let target_frame_count = (original_frame_count as f64 / speed) as usize;
+            // 极速（如 100x 处理不到 10ms 的音频）会算出 0 帧：继续编码只会写出无轨道的
+            // 空 MP4 并报成功，必须在编码前拦截。
+            if target_frame_count == 0 {
+                return Err("倍速过高：输出帧数为 0，请降低倍速后重试。".to_string());
+            }
 
             // 数据量较大时仅提示，不中断处理
             let target_bytes = target_frame_count
@@ -1353,6 +1365,11 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                     (total_video_frames as f64 / s) as usize
                 }
             };
+            // 倍速过高（输出帧数向下取整为 0）时下面的编码循环一帧都不会执行，
+            // 但仍会 mux.finish() 写出无样本的空 MP4 并返回成功；提前报错。
+            if out_frame_count == 0 {
+                return Err("倍速过高：输出帧数为 0，请降低倍速后重试。".to_string());
+            }
             let total_frames = total_video_frames;
             let pick_frame = |i: usize| -> usize {
                 match op {
@@ -1669,6 +1686,9 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                 }
             }
             eprintln!("[media-debug] video drain done: total out frames = {video_out_frames}");
+            if video_out_frames == 0 {
+                return Err("视频编码未产生任何帧，无法生成有效文件。".to_string());
+            }
 
             // 12. 音频编码循环（系统 AAC 编码器，每块 1024 帧）
             if let Some(aenc) = aac_enc.as_ref() {
