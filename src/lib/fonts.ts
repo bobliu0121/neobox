@@ -20,8 +20,11 @@ interface CustomFontRecord {
   format: string;
 }
 
-/** 用 FontFace API 注册一个字体 */
-export async function registerFontFace(name: string, base64Data: string, format: string) {
+/**
+ * 用 FontFace API 注册一个字体。返回是否注册成功：损坏/不受支持的字体文件
+ * FontFace.load() 会 reject；调用方（importCustomFont）据此拒绝把无效字体入列持久化。
+ */
+export async function registerFontFace(name: string, base64Data: string, format: string): Promise<boolean> {
   try {
     const fontFace = new FontFace(
       name,
@@ -29,8 +32,10 @@ export async function registerFontFace(name: string, base64Data: string, format:
     );
     await fontFace.load();
     document.fonts.add(fontFace);
+    return true;
   } catch (error) {
     console.error(`Failed to register font "${name}":`, error);
+    return false;
   }
 }
 

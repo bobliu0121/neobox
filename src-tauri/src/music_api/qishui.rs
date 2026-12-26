@@ -2327,7 +2327,11 @@ async fn qishui_decrypt_track(
         "outDir": out_dir.to_string_lossy(),
     });
     let script_path = std::env::temp_dir().join("qishui-decrypt.cjs");
-    let payload_path = std::env::temp_dir().join(format!("qishui-decrypt-payload-{}.json", std::process::id()));
+    // 载荷文件名必须带请求序号：快速切歌/队列预取/重试会并发进入本函数，
+    // 仅按 pid 命名会让后一次 write 截断前一次的载荷，先启动的 Node 解到别的歌，
+    // 先完成的调用还会删掉别人正在读的载荷。与 qishui_signed_post 使用同一序号源。
+    let seq = SIGN_PAYLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let payload_path = std::env::temp_dir().join(format!("qishui-decrypt-payload-{}-{seq}.json", std::process::id()));
     std::fs::write(&script_path, QISHUI_DECRYPT_JS).map_err(|e| e.to_string())?;
     std::fs::write(&payload_path, payload.to_string()).map_err(|e| e.to_string())?;
 

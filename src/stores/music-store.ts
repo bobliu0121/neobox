@@ -1161,6 +1161,17 @@ async function pushSmtc(force = false) {
 const MAX_PLAY_QUEUE = 2000;
 
 let playSongSeq = 0;
+// 歌词请求序号：每次加载歌词自增；await 返回后若序号已变（切歌/再次加载）则丢弃结果，
+// 避免慢请求把旧歌歌词写到新歌上，或旧请求失败清空新歌歌词。
+let lyricsReqSeq = 0;
+// 评论请求序号：每次 loadComments/clearComments 自增；await 返回后序号已变（切歌/清空）
+// 则丢弃结果，避免旧歌的后续页被合并进新歌评论。
+let commentsReqSeq = 0;
+// 收藏落盘串行链：连续收藏/取消时按调用顺序依次写盘，且每次写入都取最新的
+// favoriteSongs，避免两次调用各自基于旧快照落盘导致后写覆盖前写。
+let favoritePersistChain: Promise<void> = Promise.resolve();
+// 启动加载收藏期间用户取消过的歌曲 id：loadFavoriteSongs 合并磁盘列表时不得把它们复活。
+const pendingFavoriteRemovals = new Set<string>();
 // 持久化音量是否已读入内存。冷启动时 openAudioFile 可能早于 init() 开始播放，
 // 若此时直接使用默认 0.7，会把用户上次保存的静音/低音量覆盖掉。
 let persistedVolumeLoaded = false;
@@ -1544,10 +1555,34 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           ? { ...song, cover: convertFileSrc(song._localCoverPath) }
           : song
       );
-      set((state) => ({
-        favoriteSongs: restored,
-        likedSongIds: withFavoriteIds(state.likedSongIds, restored),
-      }));
+      set((state) => {
+        // 启动加载是异步的：若用户在磁盘列表返回前已经收藏/取消了歌曲，
+        // 直接用磁盘快照覆盖会把刚才的操作抹掉。这里保留内存里用户刚改过的项：
+        // 内存中比磁盘多出的（新收藏）放到最前，磁盘独有的（上次会话）保留；
+        // 已被用户取消（磁盘有但内存记录为取消）的不复活。
+        const restoredIds = new Set(restored.map((song) => song.id));
+        const memOnly = state.favoriteSongs.filter((song) => !restoredIds.has(song.id));
+        // 本次加载前内存里已有收藏且被用户移除的：记录在 pendingFavoriteRemovals 里
+        const merged = [...memOnly, ...restored.filter((song) => !pendingFavoriteRemovals.has(song.id))];
+        return {
+          favoriteSongs: merged,
+          likedSongIds: withFavoriteIds(state.likedSongIds, merged),
+        };
+      });
+      // 若内存中有磁盘没有的改动，回写一次，避免下次启动丢失。
+      const latest = get().favoriteSongs;
+      if (latest.length !== restored.length || latest.some((song, i) => restored[i]?.id !== song.id)) {
+        favoritePersistChain = favoritePersistChain.then(async () => {
+          try {
+            const st = await getStore();
+            await st.set("favoriteSongs", get().favoriteSongs.map(serializeFavoriteSong));
+            await st.save();
+          } catch (e) {
+            console.error("[Music] persist merged favorite songs failed:", e);
+          }
+        });
+        await favoritePersistChain;
+      }
     } catch (e) {
       console.error("[Music] loadFavoriteSongs failed:", e);
     }
@@ -1559,6 +1594,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     if (nextLiked === exists) {
       return nextLiked;
     }
+    if (nextLiked) pendingFavoriteRemovals.delete(song.id);
+    else pendingFavoriteRemovals.add(song.id);
     const next = nextLiked
       ? [song, ...get().favoriteSongs]
       : get().favoriteSongs.filter((item) => item.id !== song.id);
@@ -1568,13 +1605,19 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       else ids.delete(song.id);
       return { favoriteSongs: next, likedSongIds: ids };
     });
-    try {
-      const s = await getStore();
-      await s.set("favoriteSongs", next.map(serializeFavoriteSong));
-      await s.save();
-    } catch (e) {
-      console.error("[Music] persist favorite songs failed:", e);
-    }
+    // 串行落盘并取最新列表：await 期间若又有新的收藏/取消，前一次写入不会把
+    // 后一次的内存结果覆盖成旧快照。
+    favoritePersistChain = favoritePersistChain.then(async () => {
+      try {
+        const s = await getStore();
+        const latest = get().favoriteSongs;
+        await s.set("favoriteSongs", latest.map(serializeFavoriteSong));
+        await s.save();
+      } catch (e) {
+        console.error("[Music] persist favorite songs failed:", e);
+      }
+    });
+    await favoritePersistChain;
     return nextLiked;
   },
 
@@ -2835,6 +2878,12 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         audioRef.volume = get().volume;
         const state = get();
         const song = state.currentSong;
+        // 重试期间用户可能已切歌、暂停或关闭播放器：每个 await 之后都要确认
+        // 仍是发起重试的同一首歌且未被新播放/关闭操作取代，否则直接放弃。
+        const retrySeq = playSongSeq;
+        const retrySongId = song?.id ?? null;
+        const stillWanted = () =>
+          retrySeq === playSongSeq && get().currentSong?.id === retrySongId;
         if (song) {
           const savedTime = audioRef.currentTime;
           // 本地歌曲：直接重设 src 重试
@@ -2846,6 +2895,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               afterTrackAudioStarted(audioRef, song, audioRef.src);
               try {
                 await audioRef.play();
+                if (!stillWanted()) return;
                 set({ isPlaying: true });
                 if (get().desktopLyricsVisible) {
                   emit("desktop-lyrics:state", { isPlaying: true, playMode: get().playMode, volume: get().volume });
@@ -2853,6 +2903,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
                 return;
               } catch {}
             }
+            if (!stillWanted()) return;
             set({ isPlaying: false });
             if (get().desktopLyricsVisible) {
               emit("desktop-lyrics:state", { isPlaying: false, playMode: get().playMode, volume: get().volume });
@@ -2891,17 +2942,21 @@ export const useMusicStore = create<MusicState>((set, get) => ({
                   id: song.id,
                   quality: state.playbackQuality,
                 });
+            if (!stillWanted()) return;
             if (result.playable && result.url) {
               const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
+              if (!stillWanted()) return;
               audioRef.src = audioUrl;
               audioRef.currentTime = savedTime;
               afterTrackAudioStarted(audioRef, song, audioUrl);
               await audioRef.play();
+              if (!stillWanted()) return;
               set({ isPlaying: true });
               return;
             }
           } catch {}
         }
+        if (!stillWanted()) return;
         set({ isPlaying: false });
         if (get().desktopLyricsVisible) {
           emit("desktop-lyrics:state", { isPlaying: false, playMode: get().playMode, volume: get().volume });
@@ -2911,6 +2966,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   closePlayback: () => {
+    // 使在途 playSong 失效：其取址 await 返回后发现序号已变会直接放弃，
+    // 否则关闭播放器后旧请求仍会写 audio.src 并 play()，出现“幽灵起播”。
+    playSongSeq++;
+    // 同样让在途歌词请求失效，避免关闭后又把歌词写回状态。
+    lyricsReqSeq++;
     const state = get();
     // 取消进行中的音量渐变，防止残留定时器在清空后拉低音量
     cancelVolumeFade();
@@ -3183,8 +3243,13 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     getStore().then((s) => s.set("quality", quality).then(() => s.save()));
 
     if (state.currentSong && state.audioRef && state.audioRef.src) {
+      // 取址/取代理地址是异步的：期间用户可能已切到别的歌或关闭播放器，
+      // 返回后必须确认仍是同一首歌且播放序号未变，否则不能改写共享的 audio.src。
+      const song = state.currentSong;
+      const mySeq = playSongSeq;
+      const stillSameSong = () =>
+        mySeq === playSongSeq && get().currentSong?.id === song.id;
       try {
-        const song = state.currentSong;
         const result = song.provider === "kugou"
           ? await invoke<SongUrlResult>("kugou_song_url", {
               hash: song.hash || song.id,
@@ -3216,10 +3281,12 @@ export const useMusicStore = create<MusicState>((set, get) => ({
               id: song.id,
               quality,
             });
+        if (!stillSameSong()) return;
         if (result.playable && result.url) {
+          const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
+          if (!stillSameSong()) return;
           const resumeAt = state.audioRef.currentTime;
           const wasPlaying = state.isPlaying;
-          const audioUrl = await getProxyAudioUrl(result.url, state.proxyPort);
           prepareTrackSwitch(0, state.audioRef);
           state.audioRef.src = audioUrl;
           afterTrackAudioStarted(state.audioRef, state.currentSong, audioUrl);
@@ -3235,6 +3302,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           });
         }
       } catch (e) {
+        if (!stillSameSong()) return;
         console.error("Failed to switch quality:", e);
         if (!notifyQishuiDepsMissing(e)) {
           set({
@@ -3277,11 +3345,16 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const resumeAt = audio?.currentTime ?? state.currentTime ?? 0;
     const wasPlaying = !!audio && !audio.paused;
 
+    const mySeq = playSongSeq;
+    const stillSameSong = () =>
+      mySeq === playSongSeq && get().currentSong?.id === song.id;
     try {
       const result = await invoke<NbmusicTrackPlaybackPayload>("nbmusic_select_audio_track", {
         path: rawPath,
         trackIndex,
       });
+      // 音轨选择 IPC 期间可能已切歌/关闭播放器：旧结果不能覆盖新歌的 audio.src 与歌词。
+      if (!stillSameSong()) return;
       const hasTrackLyrics = Boolean(
         result.lyrics
         && ((result.lyrics.lyric && result.lyrics.lyric.trim()) || (result.lyrics.yrc && result.lyrics.yrc.trim())),
@@ -4213,24 +4286,30 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   loadLyrics: async (songId) => {
+    const mySeq = ++lyricsReqSeq;
     set({ loadingLyrics: true });
     try {
       const lyrics = await invoke<Lyrics>("music_lyric", { id: songId });
+      if (mySeq !== lyricsReqSeq) return;
       set({ currentLyrics: lyrics });
       // 歌词到位后立刻补推一次 SMTC 状态：手机远程端的歌词走这份 LRC，
       // 暂停状态下没有 timeupdate 事件，不补推的话手机永远拿不到歌词
       notifyLyricsAndOverlays();
     } catch {
+      if (mySeq !== lyricsReqSeq) return;
       set({ currentLyrics: null });
       if (get().desktopLyricsVisible) {
         get().emitDesktopLyricsData();
       }
     } finally {
-      set({ loadingLyrics: false });
+      if (mySeq === lyricsReqSeq) set({ loadingLyrics: false });
     }
   },
 
   loadLyricsForSong: async (song) => {
+    // 本次歌词请求的归属序号：await 后若已切歌/重新加载（序号变化）则丢弃结果。
+    const mySeq = ++lyricsReqSeq;
+    const stillCurrent = () => mySeq === lyricsReqSeq;
     // 本地导入歌曲：读取同目录的同名 .lrc 歌词文件
     if (song.provider === "local") {
       const localPath = song._localPath || song.hash || "";
@@ -4256,6 +4335,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           // 返回 LRC 行级歌词 + YRC 逐字歌词（.nbmusic 字幕轨带 chars 时），
           // 播放器 buildKaraokeLines 会优先用 YRC 做逐字高亮
           const localLyrics = await invoke<Lyrics>("get_local_lyric", { path: localPath });
+          if (!stillCurrent()) return;
           if (localLyrics && ((localLyrics.lyric && localLyrics.lyric.trim()) || (localLyrics.yrc && localLyrics.yrc.trim()))) {
             hasLyric = true;
             set({ currentLyrics: localLyrics, currentLyricsSongId: song.id });
@@ -4270,6 +4350,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             try {
               const platformSong = songFromNbmusicLink(song, song._nbmusicLink);
               const lyrics = await requestSongLyrics(platformSong);
+              if (!stillCurrent()) return;
               if (lyrics?.lyric && lyrics.lyric.trim()) {
                 hasLyric = true;
                 set({ currentLyrics: lyrics, currentLyricsSongId: song.id });
@@ -4280,6 +4361,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             }
           }
         }
+        if (!stillCurrent()) return;
         if (!hasLyric) {
           set({ currentLyrics: null, currentLyricsSongId: song.id });
           if (get().desktopLyricsVisible) {
@@ -4308,12 +4390,13 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           }
         }
       } catch {
+        if (!stillCurrent()) return;
         set({ currentLyrics: null });
         if (get().desktopLyricsVisible) {
           get().emitDesktopLyricsData();
         }
       } finally {
-        set({ loadingLyrics: false });
+        if (stillCurrent()) set({ loadingLyrics: false });
       }
       return;
     }
@@ -4338,16 +4421,18 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : song.provider === "qishui"
         ? await invoke<Lyrics>("qishui_lyric", { id: song.id })
         : await invoke<Lyrics>("music_lyric", { id: song.id });
+      if (!stillCurrent()) return;
       set({ currentLyrics: lyrics });
       // 歌词到位后立刻补推一次 SMTC 状态（暂停时无 timeupdate 事件，必须主动推）
       notifyLyricsAndOverlays();
     } catch {
+      if (!stillCurrent()) return;
       set({ currentLyrics: null });
       if (get().desktopLyricsVisible) {
         get().emitDesktopLyricsData();
       }
     } finally {
-      set({ loadingLyrics: false });
+      if (stillCurrent()) set({ loadingLyrics: false });
     }
   },
 
@@ -4542,9 +4627,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   loadComments: async (songId, page = 1) => {
+    const mySeq = ++commentsReqSeq;
     set({ loadingComments: true, commentError: "" });
     try {
       const result = await invoke<CommentPage>("music_song_comments", { id: songId, page, pageSize: 20 });
+      if (mySeq !== commentsReqSeq) return;
       // 分页时追加到已有列表（跳过已加载的 id），第一页直接替换
       set((state) => {
         if (page === 1 || !state.currentComments) {
@@ -4558,6 +4645,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         };
       });
     } catch (e) {
+      if (mySeq !== commentsReqSeq) return;
       console.error("[Music] loadComments failed:", e);
       set({ loadingComments: false, commentError: String(e) || "加载评论失败" });
     }
@@ -4581,6 +4669,8 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   clearComments: () => {
+    // 使在途评论请求失效，避免切歌后旧响应把旧歌评论写回。
+    commentsReqSeq++;
     set({ currentComments: null });
   },
 

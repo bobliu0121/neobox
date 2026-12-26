@@ -530,6 +530,10 @@ export default function AudioEqPage() {
   const CUSTOM_PRESET_ID = "__custom__";
   const selectedPresetIdRef = useRef<string>("");
   const lastEngineSyncRef = useRef(0); // 后端同步节流时间戳
+  // 尾沿补发：50ms 节流窗口内被丢弃的最新频段与定时器。纯前缘节流会让快速拖动后
+  // 引擎停在旧频段（最后一次调整被 return 丢弃且之后不再触发同步）。
+  const pendingEngineBandsRef = useRef<EqBand[] | null>(null);
+  const engineSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const builtInPresets = presets.filter((p) => !importedIds.includes(p.id) && !savedIds.includes(p.id));
@@ -814,13 +818,37 @@ export default function AudioEqPage() {
     }
   };
 
+  // 卸载时清理尚未触发的尾沿补发定时器。
+  useEffect(() => () => {
+    if (engineSyncTimerRef.current != null) {
+      clearTimeout(engineSyncTimerRef.current);
+      engineSyncTimerRef.current = null;
+    }
+  }, []);
+
   // 节流同步到音频引擎（避免拖拽时每帧都发送）
   // 引擎接收拟合增益而非曲线原值，保证实测频响与滑块曲线一致
   const syncBandsToEngine = (bands: EqBand[]) => {
     if (!engineStatus.running) return;
     const now = Date.now();
-    if (now - lastEngineSyncRef.current < 50) return; // 50ms 节流
+    const elapsed = now - lastEngineSyncRef.current;
+    if (elapsed < 50) {
+      // 节流窗口内：记下最新值并安排窗口结束时补发（只保留最新一次）。
+      pendingEngineBandsRef.current = bands;
+      if (engineSyncTimerRef.current == null) {
+        engineSyncTimerRef.current = setTimeout(() => {
+          engineSyncTimerRef.current = null;
+          const pending = pendingEngineBandsRef.current;
+          pendingEngineBandsRef.current = null;
+          if (!pending || !engineStatus.running) return;
+          lastEngineSyncRef.current = Date.now();
+          invoke("update_eq_bands", { bands: engineBandsFromCurve(pending) }).catch(() => {});
+        }, 50 - elapsed);
+      }
+      return;
+    }
     lastEngineSyncRef.current = now;
+    pendingEngineBandsRef.current = null;
     invoke("update_eq_bands", { bands: engineBandsFromCurve(bands) }).catch(() => {});
   };
 

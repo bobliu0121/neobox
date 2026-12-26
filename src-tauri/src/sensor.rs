@@ -67,29 +67,42 @@ impl SensorBridge {
         let mut line_bytes: Vec<u8> = Vec::with_capacity(16384);
 
         loop {
-            let buf = match self.reader.fill_buf() {
-                Ok(buf) => buf,
-                Err(e) => return Err(format!("读取管道失败: {}", e)),
-            };
+            // BufReader 内部已有完整行时直接取，不触碰管道。
+            if let Some(pos) = self.reader.buffer().iter().position(|&b| b == b'\n') {
+                line_bytes.extend_from_slice(&self.reader.buffer()[..pos]);
+                self.reader.consume(pos + 1);
+                break;
+            }
+            // 内部缓冲的残余（无换行）先收下，再等待管道可读。
+            let pending = self.reader.buffer().len();
+            if pending > 0 {
+                line_bytes.extend_from_slice(self.reader.buffer());
+                self.reader.consume(pending);
+            }
 
-            if !buf.is_empty() {
-                match buf.iter().position(|&b| b == b'\n') {
-                    Some(pos) => {
-                        line_bytes.extend_from_slice(&buf[..pos]);
-                        self.reader.consume(pos + 1);
+            // 关键：不能直接 fill_buf()。Windows 上同步管道 ReadFile 会一直阻塞到有数据，
+            // 子进程卡死/只写半行时 WaitForSingleObject 永远没有机会执行，
+            // 调用方又在全局 SENSOR_BRIDGE 锁内，整个硬件采集会永久卡死。
+            // 改为 PeekNamedPipe 轮询可读字节数：有数据才 read，超时直接返回错误。
+            if !wait_pipe_has_data(&mut self.reader, deadline) {
+                return Err("读取管道超时".to_string());
+            }
+            match self.reader.fill_buf() {
+                Ok(buf) => {
+                    if buf.is_empty() {
+                        // 管道已关闭（EOF）且没有更多数据
+                        if line_bytes.is_empty() {
+                            return Err("读取管道 EOF（子进程已退出）".to_string());
+                        }
                         break;
                     }
-                    None => {
-                        line_bytes.extend_from_slice(buf);
-                        let n = buf.len();
-                        self.reader.consume(n);
-                    }
+                    // 只把当前可用数据收进 line_bytes，不在这里等待换行；
+                    // 下一轮循环顶部的 buffer() 检查会找到换行或继续等待。
+                    let n = buf.len();
+                    line_bytes.extend_from_slice(buf);
+                    self.reader.consume(n);
                 }
-            } else {
-                // 缓冲为空：等待底层管道有数据或关闭（带超时）
-                if !wait_pipe_readable(&mut self.reader, deadline) {
-                    return Err("读取管道超时".to_string());
-                }
+                Err(e) => return Err(format!("读取管道失败: {}", e)),
             }
         }
 
@@ -151,16 +164,19 @@ impl SensorBridge {
     }
 }
 
-/// 检查子进程 stdout 管道是否可读，带截止时间（Windows 用 WaitForSingleObject 等待管道句柄）。
-/// 有数据可读或管道关闭时返回 true；超过 deadline 返回 false。
+/// 等待子进程 stdout 管道有可读数据（或已关闭），带截止时间。
+///
+/// Windows 的匿名管道不能用 WaitForSingleObject 可靠判断“可读”（同步管道句柄永远
+/// 处于有信号状态），必须用 PeekNamedPipe 查询可读字节数：>0 或 ERROR_BROKEN_PIPE
+/// （EOF）返回 true；超过 deadline 返回 false。
 #[cfg(target_os = "windows")]
-fn wait_pipe_readable(
+fn wait_pipe_has_data(
     reader: &mut std::io::BufReader<std::process::ChildStdout>,
     deadline: std::time::Instant,
 ) -> bool {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
     let handle = reader.get_ref().as_raw_handle() as HANDLE;
     loop {
@@ -168,19 +184,38 @@ fn wait_pipe_readable(
         if now >= deadline {
             return false;
         }
-        let remaining = deadline - now;
-        let wait_ms = remaining.as_millis().min(200) as u32;
-        // 管道有数据或已关闭（EOF）时返回 WAIT_OBJECT_0；超时返回 WAIT_TIMEOUT
-        let ret = unsafe { WaitForSingleObject(handle, wait_ms) };
-        if ret == WAIT_OBJECT_0 {
+        let mut available: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            if available > 0 {
+                return true;
+            }
+        } else {
+            // 管道已关闭（子进程退出）→ 让调用方走 fill_buf 得到 EOF
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                return true;
+            }
+            // 其它错误也返回 true，让 fill_buf 报出具体错误
             return true;
         }
-        // WAIT_TIMEOUT 或其它错误：继续循环直到 deadline
+        let remaining = deadline - now;
+        let sleep_ms = remaining.as_millis().min(10).max(1) as u64;
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn wait_pipe_readable(
+fn wait_pipe_has_data(
     _reader: &mut std::io::BufReader<std::process::ChildStdout>,
     _deadline: std::time::Instant,
 ) -> bool {

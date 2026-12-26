@@ -1786,10 +1786,20 @@ pub async fn recorder_start(app: AppHandle, config: RecorderConfig) -> Result<St
     // 锁中毒不放弃（内部数据仍可用），避免任何一次 panic 让录制功能永久不可用。
     let _gate = START_GATE.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 已在录制则直接返回当前文件，避免重复启动
+    // 已在录制则直接返回当前文件，避免重复启动。
+    // 但若旧 ffmpeg 已意外退出（status 轮询尚未把它清掉），这里要顺手回收，
+    // 否则会一直返回旧路径而不启动新进程。
     {
-        let guard = lock_active();
-        if let Some(active) = guard.as_ref() {
+        let mut guard = lock_active();
+        let stale = guard
+            .as_mut()
+            .map(|active| matches!(active.child.try_wait(), Ok(Some(_))))
+            .unwrap_or(false);
+        if stale {
+            if let Some(mut dead) = guard.take() {
+                let _ = dead.child.wait();
+            }
+        } else if let Some(active) = guard.as_ref() {
             return Ok(active.output_path.to_string_lossy().into_owned());
         }
     }
@@ -2199,6 +2209,12 @@ pub async fn recorder_status() -> Result<RecorderStatus, String> {
                     format!("录制进程已意外退出：{tail}")
                 };
                 warn!("[Recorder] {msg}");
+                // 必须把已退出的 ActiveRecording 从 ACTIVE 取走并回收子进程句柄：
+                // 否则 recorder_start 看到 ACTIVE 仍为 Some 会直接返回旧输出路径、
+                // 不再启动新的 ffmpeg，用户必须手动点一次停止才能恢复录制。
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.wait();
+                }
                 *lock_last_error() = msg.clone();
                 IS_RECORDING.store(false, Ordering::SeqCst);
                 status.recording = false;

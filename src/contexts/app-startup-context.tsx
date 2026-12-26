@@ -645,6 +645,16 @@ export function AppStartupProvider({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSettingsRef = useRef<OverlaySettings | null>(null);
 
+  // 卸载时清理尚未触发的保存防抖定时器，避免 Provider 卸载后仍向后端/设置文件写入。
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, []);
+
 const saveOverlaySettings = async (settings: OverlaySettings) => {
 	// 标记用户已修改过设置，启动加载若在之后返回也不会覆盖本次编辑
 	userEditedOverlayRef.current = true;
@@ -696,8 +706,11 @@ const saveOverlaySettings = async (settings: OverlaySettings) => {
 
     let unlistenPos: UnlistenFn | undefined;
     let unlistenReset: UnlistenFn | undefined;
+    // 卸载/StrictMode 双挂载时 listen 的 Promise 可能在 cleanup 之后才 resolve：
+    // 用 disposed 标记在 resolve 后立即取消，避免残留重复监听。
+    let disposed = false;
     (async () => {
-      unlistenPos = await listen<{ x: number; y: number }>("overlay-position-saved", async (event) => {
+      const up = await listen<{ x: number; y: number }>("overlay-position-saved", async (event) => {
         const { x, y } = event.payload;
         verticalPosRef.current = { x, y };
         const current = overlaySettingsRef.current;
@@ -709,7 +722,9 @@ const saveOverlaySettings = async (settings: OverlaySettings) => {
           await store.save();
         }
       });
-      unlistenReset = await listen("vertical-overlay-position-reset", async () => {
+      if (disposed) { up(); return; }
+      unlistenPos = up;
+      const ur = await listen("vertical-overlay-position-reset", async () => {
         verticalPosRef.current = { x: null, y: null };
         const current = overlaySettingsRef.current;
         if (current) {
@@ -720,8 +735,11 @@ const saveOverlaySettings = async (settings: OverlaySettings) => {
           await store.save();
         }
       });
+      if (disposed) { ur(); return; }
+      unlistenReset = ur;
     })();
     return () => {
+      disposed = true;
       unlistenPos?.();
       unlistenReset?.();
     };

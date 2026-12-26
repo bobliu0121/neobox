@@ -217,6 +217,12 @@ fn read_ata_smart_raw(index: u32, feature: u8) -> Result<[u8; 512], String> {
         if ok == 0 {
             return Err(format!("DeviceIoControl SMART 读取失败 (错误码 {})", unsafe { GetLastError() }));
         }
+        // 部分驱动/旧盘会“成功返回”但只填了部分输出缓冲，剩余字节是全零；
+        // 若不校验 returned，会把全零当有效 SMART（健康 100%、温度缺失）。
+        // returned==0 视为驱动未报告长度，不据此拒绝，避免误伤正常机型。
+        if returned != 0 && (returned as usize) < 16 + 512 {
+            return Err(format!("SMART 数据不完整：仅返回 {} 字节（需要 {}）", returned, 16 + 512));
+        }
         // SENDCMDOUTPARAMS: cBufferSize(4) + DRIVERSTATUS(12) = 16 字节，SMART 数据从偏移 16 开始
         let mut raw = [0u8; 512];
         raw.copy_from_slice(&output[16..16 + 512]);
@@ -290,6 +296,11 @@ fn read_nvme_smart_raw(index: u32) -> Result<[u8; 512], String> {
         }
         if ok == 0 {
             return Err(format!("IOCTL_STORAGE_QUERY_PROPERTY 失败 (错误码 {})", unsafe { GetLastError() }));
+        }
+        // 输出短于 48 字节头 + 512 字节 SMART 日志页时，剩余部分是初始全零；
+        // 直接解析会得到虚假的“健康 100% / 温度 0”。返回不足则报错走既有回退路径。
+        if returned != 0 && (returned as usize) < 48 + 512 {
+            return Err(format!("NVMe SMART 日志不完整：仅返回 {} 字节（需要 {}）", returned, 48 + 512));
         }
         // SMART 数据位于 Query(8) + ProtocolSpecific(40) 之后，即偏移 48
         let mut raw = [0u8; 512];

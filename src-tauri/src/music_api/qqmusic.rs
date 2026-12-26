@@ -20,6 +20,19 @@ fn now_ms() -> i64 {
 use super::cookie as cookie_util;
 use super::models::*;
 
+/// UTF-8 安全截断：只取前 max 字节且不切断多字节字符，用于错误/日志预览。
+/// 直接 `&s[..s.len().min(n)]` 在中文/emoji 边界会 panic（byte index is not a char boundary）。
+fn clip_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // ============================================================
 //  常量 (对照 server.js)
 // ============================================================
@@ -87,7 +100,7 @@ async fn request_text(url: &str, method: &str, headers: &[(&str, &str)], body: O
     let status = resp.status();
     let text = resp.text().await.map_err(|e| format!("Failed to read response: {e}"))?;
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), &text[..text.len().min(200)]));
+        return Err(format!("HTTP {}: {}", status.as_u16(), clip_utf8(&text, 200)));
     }
     Ok(text)
 }
@@ -115,7 +128,7 @@ fn parse_json_text(text: &str) -> Result<Value, String> {
         raw
     };
     serde_json::from_str(json_str)
-        .map_err(|e| format!("Failed to parse JSON: {e}, body: {}", &text[..text.len().min(300)]))
+        .map_err(|e| format!("Failed to parse JSON: {e}, body: {}", clip_utf8(&text, 300)))
 }
 
 /// 发送 musicu.fcg 请求 (对照 qqMusicRequest)
@@ -130,7 +143,7 @@ async fn qq_musicu_request(payload: &Value, cookie: &str, timeout_ms: u64) -> Re
         headers.push(("Cookie", cookie));
     }
     let text = request_text(QQ_MUSICU_URL, "POST", &headers, Some(&body), timeout_ms).await?;
-    log::debug!("[QQMusicu] response preview: {}", &text[..text.len().min(500)]);
+    log::debug!("[QQMusicu] response preview: {}", clip_utf8(&text, 500));
     parse_json_text(&text)
 }
 
@@ -1149,7 +1162,10 @@ pub async fn song_url(mid: &str, media_mid: &str, quality: &str, cookie: &str) -
         .map(|arr| arr.iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
             .filter(|s| !s.is_empty())
-            .collect())
+            .collect::<Vec<String>>())
+        // `"sip": []` 或全为空串时 map 得到 Some(vec![])，unwrap_or_else 不会生效，
+        // 后续 for sip in &sips 零次执行直接判不可播；这里统一回退默认 CDN。
+        .filter(|list: &Vec<String>| !list.is_empty())
         .unwrap_or_else(|| vec!["https://ws.stream.qqmusic.qq.com/".into()]);
 
     // 探测音频 URL（快速版），参考 Mineradio 但大幅降低超时时间
@@ -2148,7 +2164,7 @@ async fn fetch_collected_playlists(uin: &str, cookie: &str) -> Vec<Value> {
                     page, code, len, data.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default());
                 if len == 0 && page == 0 {
                     let body_str = serde_json::to_string(&body).unwrap_or_default();
-                    let preview = &body_str[..body_str.len().min(500)];
+                    let preview = clip_utf8(&body_str, 500);
                     log::warn!("[QQPlaylist] collected legacy page 0 empty, body preview: {}", preview);
                 }
                 out.extend(rows);
@@ -2719,7 +2735,7 @@ pub async fn get_rank_list(cookie: &str) -> Result<Vec<Playlist>, String> {
         log::info!("[QQRank] fetching rank list from CGI (page=index)");
         match request_text(&url, "GET", &headers, None, 10000).await {
             Ok(text) => {
-                log::debug!("[QQRank] CGI response preview: {}", &text[..text.len().min(500)]);
+                log::debug!("[QQRank] CGI response preview: {}", clip_utf8(&text, 500));
                 match parse_json_text(&text) {
                     Ok(json) => {
                         let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -2728,7 +2744,7 @@ pub async fn get_rank_list(cookie: &str) -> Result<Vec<Playlist>, String> {
                         log::info!("[QQRank] CGI list parsed {} playlists", playlists.len());
                         if playlists.is_empty() {
                             let preview = serde_json::to_string(&json).unwrap_or_default();
-                            log::warn!("[QQRank] CGI list empty, preview: {}", &preview[..preview.len().min(500)]);
+                            log::warn!("[QQRank] CGI list empty, preview: {}", clip_utf8(&preview, 500));
                         }
                     }
                     Err(e) => log::warn!("[QQRank] CGI list parse failed: {e}"),
@@ -2900,7 +2916,7 @@ pub async fn get_rank_songs(cookie: &str, rank_id: &str, limit: u32) -> Result<V
                         log::info!("[QQRank] CGI songs parsed {} songs", songs.len());
                         if songs.is_empty() {
                             let preview = serde_json::to_string(json.get("data").unwrap_or(&Value::Null)).unwrap_or_default();
-                            log::warn!("[QQRank] CGI songs empty, data: {}", &preview[..preview.len().min(500)]);
+                            log::warn!("[QQRank] CGI songs empty, data: {}", clip_utf8(&preview, 500));
                         }
                     }
                     Err(e) => log::warn!("[QQRank] CGI songs parse failed: {e}"),

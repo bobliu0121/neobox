@@ -982,18 +982,23 @@ pub fn get_nvidia_display_modes(device_name: String) -> Result<Vec<DisplayMode>,
         {
             let ansi: Vec<u8> = device_name.bytes().chain(std::iter::once(0)).collect();
             let mut display_id: NvU32 = 0;
-            if unsafe { (nvapi_dyn()?.get_display_id_by_display_name)(ansi.as_ptr(), &mut display_id) }
-                == NVAPI_OK
-                && display_id != 0
-            {
-                if let Ok(nv_modes) = enum_nvapi_display_modes(display_id) {
-                    for m in nv_modes {
-                        if !modes.iter().any(|e| {
-                            e.width == m.width
-                                && e.height == m.height
-                                && (e.refresh_rate - m.refresh_rate).abs() < 0.5
-                        }) {
-                            modes.push(m);
+            // 用 if let 而非 `?`：非 NVIDIA 机器/无 nvapi64.dll 时 nvapi_dyn() 返回 Err，
+            // `?` 会把整个 get_nvidia_display_modes 变成 Err，前面已枚举好的 GDI 模式全部丢失；
+            // 注释承诺“失败时静默忽略，不影响 GDI 结果”。
+            if let Ok(dynapi) = nvapi_dyn() {
+                if unsafe { (dynapi.get_display_id_by_display_name)(ansi.as_ptr(), &mut display_id) }
+                    == NVAPI_OK
+                    && display_id != 0
+                {
+                    if let Ok(nv_modes) = enum_nvapi_display_modes(display_id) {
+                        for m in nv_modes {
+                            if !modes.iter().any(|e| {
+                                e.width == m.width
+                                    && e.height == m.height
+                                    && (e.refresh_rate - m.refresh_rate).abs() < 0.5
+                            }) {
+                                modes.push(m);
+                            }
                         }
                     }
                 }

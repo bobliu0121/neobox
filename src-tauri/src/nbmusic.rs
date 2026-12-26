@@ -3893,14 +3893,19 @@ pub fn read_nbmusic_playlist(path: &str) -> Result<Option<NbmusicPlaylistInfo>, 
             let bytes = packed
                 .remove(&uid)
                 .ok_or_else(|| format!("歌单容器里找不到附件 {uid}"))?;
-            let temp = output.with_extension("part");
+            // 唯一临时名 + 原子替换：并发展开同一歌单时互不覆盖，也不会先删掉
+            // 另一方正在读取/刚写好的 song-N.nbmusic。
+            let temp = output.with_extension(format!(
+                "part.{}.{}",
+                std::process::id(),
+                temp_nonce()
+            ));
             std::fs::write(&temp, &bytes)
                 .map_err(|e| format!("写入歌单缓存失败: {e}"))?;
-            if output.exists() {
-                let _ = std::fs::remove_file(&output);
+            if let Err(error) = replace_file_with_backup(&temp, &output) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("保存歌单缓存失败: {error}"));
             }
-            std::fs::rename(&temp, &output)
-                .map_err(|e| format!("保存歌单缓存失败: {e}"))?;
         }
         let output_text = output.to_string_lossy().to_string();
         let cover_path = extract_cover_to_cache(
@@ -4102,15 +4107,14 @@ fn write_playlist_container(
     file.extend_from_slice(&ebml);
     file.extend_from_slice(&segment);
 
-    let temp_path = output_path.with_extension(format!("nbmusic.{}.part", std::process::id()));
+    // 临时名带 pid + 进程内序号：同一进程内连续/并发保存歌单不会共用同一 .part 互相覆盖。
+    let temp_path = output_path.with_extension(format!(
+        "nbmusic.{}.{}.part",
+        std::process::id(),
+        temp_nonce()
+    ));
     std::fs::write(&temp_path, &file).map_err(|e| format!("写入歌单失败: {e}"))?;
-    if output_path.exists() {
-        if let Err(error) = std::fs::remove_file(output_path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(format!("覆盖原歌单失败: {error}"));
-        }
-    }
-    if let Err(error) = std::fs::rename(&temp_path, output_path) {
+    if let Err(error) = replace_file_with_backup(&temp_path, output_path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("保存歌单失败: {error}"));
     }
@@ -4661,6 +4665,19 @@ pub async fn nbmusic_temp_dir(prefix: Option<String>) -> Result<String, String> 
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
     Ok(dir.to_string_lossy().to_string())
+}
+
+/// 进程内单调递增序号，用于生成不冲突的临时文件名（并发调用同一路径时互不覆盖）。
+fn temp_nonce() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 原子替换目标文件：`std::fs::rename` 在 Windows 上走 MoveFileExW(MOVEFILE_REPLACE_EXISTING)，
+/// 会原子覆盖已存在的 `dest`。旧实现先 `remove_file(dest)` 再 `rename`，两步之间若 rename 失败
+/// （杀软/索引器占用、目录权限变化）原文件已被删且临时文件被清理，歌单直接丢失。
+fn replace_file_with_backup(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp, dest)
 }
 
 /// 清理批量保存的临时目录：只允许删除系统临时目录下的 neobox-nbmusic-* 目录。

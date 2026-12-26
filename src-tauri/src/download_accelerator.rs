@@ -87,6 +87,21 @@ static SPAWN_GEN: AtomicI64 = AtomicI64::new(1);
 /// 全局限速器（v1 不限速；后续接设置面板 set_limit 即可生效于所有任务）。
 static LIMITER: LazyLock<SpeedLimiter> = LazyLock::new(|| SpeedLimiter::new(0));
 
+/// 进程级唯一的引擎状态库。
+///
+/// 曾经每个命令各自 `Db::open`，各自持有一份磁盘快照、落盘时整文件覆盖——
+/// 两个任务并发或下载中途暂停/取消时，后写者会把对方刚写入的分段进度回滚。
+/// 共享同一个 `Db`（内部 Arc<Mutex<..>>）才能让所有读改写串行化。
+static ENGINE_DB: tokio::sync::OnceCell<Db> = tokio::sync::OnceCell::const_new();
+
+async fn engine_db() -> Result<Db, String> {
+    let db = ENGINE_DB
+        .get_or_try_init(|| async { Db::open(&engine_dir()).await.map_err(|e| e.to_string()) })
+        .await?
+        .clone();
+    Ok(db)
+}
+
 fn tasks() -> &'static Mutex<HashMap<String, Arc<TaskEntry>>> {
     &TASKS
 }
@@ -230,7 +245,7 @@ pub async fn accel_start(
         }
     }
 
-    let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
+    let db = engine_db().await?;
     load_domain_conn_caps(&db).await;
     if !info.etag.is_empty() || !info.last_modified.is_empty() {
         let _ = db.set_task_validator(&name, &info.etag, &info.last_modified).await;
@@ -293,7 +308,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
         let map = tasks().lock().unwrap();
         map.get(&id).cloned()
     };
-    let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
+    let db = engine_db().await?;
 
     let entry = match entry {
         Some(entry) => {
@@ -401,7 +416,7 @@ pub async fn accel_list() -> Vec<AccelTaskSnapshot> {
 /// 用于服务器行为变化或缓存被历史高并发记录污染后手动复位。
 #[tauri::command]
 pub async fn accel_clear_learned() -> Result<(), String> {
-    let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
+    let db = engine_db().await?;
     nx_dl_engine::segment_coordinator::clear_domain_conn_caps(&db);
     Ok(())
 }
@@ -468,6 +483,10 @@ pub fn accel_reveal_file(path: String) -> Result<(), String> {
 /// 全局限速（字节/秒，0 = 不限速）。Token bucket 对所有并发任务生效。
 #[tauri::command]
 pub async fn accel_set_speed_limit(limit_bps: u64) -> Result<(), String> {
+    // refill 后台任务必须恰好启动一次：SpeedLimiter::consume 在限速 > 0 时会等待
+    // 令牌，而令牌只由 spawn_refill_task 补充；从未启动过会导致所有分段 worker 永久挂起。
+    static REFILL_STARTED: std::sync::Once = std::sync::Once::new();
+    REFILL_STARTED.call_once(|| LIMITER.spawn_refill_task());
     LIMITER.set_limit(limit_bps);
     Ok(())
 }
@@ -475,7 +494,7 @@ pub async fn accel_set_speed_limit(limit_bps: u64) -> Result<(), String> {
 /// 重启后扫描可续传任务：DB 有分段行、未完成、临时文件仍在。
 #[tauri::command]
 pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
-    let Ok(db) = Db::open(&engine_dir()).await else {
+    let Ok(db) = engine_db().await else {
         return Vec::new();
     };
     let Ok(rows) = db.list_unfinished_tasks().await else {
@@ -513,7 +532,7 @@ pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
 }
 
 async fn remove_state_rows(task_id: &str) -> Result<(), String> {
-    let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
+    let db = engine_db().await?;
     db.delete_segments(task_id).await.map_err(|e| e.to_string())
 }
 

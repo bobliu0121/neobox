@@ -572,8 +572,20 @@ async fn download_to_vec(urls: &[String]) -> Result<Vec<u8>, String> {
                 }
             }
         }
+        // 对端提前正常关闭连接（EOF 而非 Err）时流会安静结束：必须核对 Content-Length，
+        // 否则截断的数据会被当作完整文件去封装，产出尾部缺失的“成功”成片。
+        if !failed && total > 0 && buf.len() as u64 != total {
+            last_err = format!(
+                "下载不完整：预期 {total} 字节，实际接收 {} 字节",
+                buf.len()
+            );
+            failed = true;
+        }
         if !failed && !buf.is_empty() {
             return Ok(buf);
+        }
+        if !failed {
+            last_err = "服务器返回空响应".to_string();
         }
     }
     Err(format!("所有下载地址均失败（最后一次: {last_err}）"))

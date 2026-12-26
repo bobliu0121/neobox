@@ -282,6 +282,15 @@ export default function RecordingPage() {
   const [previewPort, setPreviewPort] = useState(0);
   /** 预览的明确状态：idle 未启动 / starting 启动中 / running 运行中 / error 失败 */
   const [previewState, setPreviewState] = useState<"idle" | "starting" | "running" | "error">("idle");
+  // 预览启动请求序号：每次发起 start 或调用 stop 都递增。后端 recorder_preview_start
+  // 每个源要等约 600ms 才登记进程，而 stop 会立刻返回；若期间用户关闭预览/离开页面，
+  // 旧的 start 仍会在后端把进程拉起来（残留占用摄像头/屏幕）并 setPreviewRunning(true)。
+  // 返回后校验序号：过期则丢弃结果并补发一次 stop，确保后端没有残留。
+  const previewReqRef = useRef(0);
+  // 使在途预览启动请求失效（停止预览/effect 重跑/卸载时调用）；封装为回调避免 cleanup 直接读 ref。
+  const invalidatePreviewStarts = useCallback(() => {
+    previewReqRef.current++;
+  }, []);
   /** 预览失败原因（供画布区展示，避免"一片黑却不知道为什么"） */
   const [previewError, setPreviewError] = useState("");
   // 预览流加时间戳，强制 <img> 重新连接（MJPEG 流被读干后无法续读）
@@ -672,9 +681,15 @@ export default function RecordingPage() {
 
   /** 启动实时预览 */
   const startPreview = useCallback(async () => {
+    const myReq = ++previewReqRef.current;
     setPreviewState("starting");
     try {
       const port = await invoke<number>("recorder_preview_start", { config });
+      if (myReq !== previewReqRef.current) {
+        // 启动期间已被 stop/重新启动：丢弃过期结果，并补发一次 stop 清掉可能已拉起的进程。
+        void invoke("recorder_preview_stop").catch(() => {});
+        return;
+      }
       setPreviewPort(port);
       setPreviewRunning(true);
       setPreviewState("running");
@@ -684,6 +699,7 @@ export default function RecordingPage() {
       // 立刻查一次按源状态：屏幕成功但摄像头失败时也要把原因显示出来
       void refreshPreviewSourceErrors();
     } catch (e) {
+      if (myReq !== previewReqRef.current) return;
       const msg = String(e ?? "");
       console.error("recorder_preview_start failed:", msg);
       setPreviewRunning(false);
@@ -701,6 +717,8 @@ export default function RecordingPage() {
 
   /** 停止实时预览 */
   const stopPreview = useCallback(async () => {
+    // 先递增序号使在途的 start 失效（其返回后会自行补发 stop），再停止当前预览。
+    previewReqRef.current++;
     try {
       await invoke("recorder_preview_stop");
     } catch (e) {
@@ -750,9 +768,15 @@ export default function RecordingPage() {
       const latest = configRef.current;
       if (!latest.preview_enabled) return;
       if (statusRef.current.recording) return;
+      const myReq = ++previewReqRef.current;
       setPreviewState("starting");
       void invoke<number>("recorder_preview_start", { config: latest })
         .then((port) => {
+          if (myReq !== previewReqRef.current) {
+            // 期间预览已关闭或重启：丢弃过期结果并补发 stop，避免 ffmpeg 预览进程残留。
+            void invoke("recorder_preview_stop").catch(() => {});
+            return;
+          }
           setPreviewPort(port);
           setPreviewRunning(true);
           setPreviewState("running");
@@ -763,6 +787,7 @@ export default function RecordingPage() {
           void refreshPreviewSourceErrors();
         })
         .catch((e) => {
+          if (myReq !== previewReqRef.current) return;
           const msg = String(e ?? "");
           console.error("preview start failed:", msg);
           setPreviewRunning(false);
@@ -776,7 +801,11 @@ export default function RecordingPage() {
         });
     }, 350);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      // effect 重跑/卸载（关闭预览、切换采集源、离开页面）时使在途 start 失效。
+      invalidatePreviewStarts();
+    };
   }, [
     config.preview_enabled,
     config.screen_enabled,
@@ -784,6 +813,7 @@ export default function RecordingPage() {
     config.camera_device,
     status.recording,
     refreshPreviewSourceErrors,
+    invalidatePreviewStarts,
   ]);
 
   /** 开始录制 */

@@ -56,11 +56,13 @@ pub fn v_u16(v: &Variant) -> Option<u16> {
     match v {
         Variant::UI1(n) => Some(*n as u16),
         Variant::UI2(n) => Some(*n),
-        Variant::UI4(n) => Some(*n as u16),
-        Variant::UI8(n) => Some(*n as u16),
-        Variant::I1(n) => Some(*n as u16),
-        Variant::I2(n) => Some(*n as u16),
-        Variant::I4(n) => Some(*n as u16),
+        Variant::UI4(n) => u16::try_from(*n).ok(),
+        Variant::UI8(n) => u16::try_from(*n).ok(),
+        // 有符号整数负值（WMI 常用 -1 表示“未知/不支持”）不能直接 as 成无符号极大值，
+        // 否则会显示成 65535 / 4294967295 这类假数据；越界也返回 None。
+        Variant::I1(n) => u16::try_from(*n).ok(),
+        Variant::I2(n) => u16::try_from(*n).ok(),
+        Variant::I4(n) => u16::try_from(*n).ok(),
         Variant::String(s) => s.trim().parse().ok(),
         Variant::Empty | Variant::Null => None,
         _ => None,
@@ -71,8 +73,9 @@ pub fn v_u32(v: &Variant) -> Option<u32> {
     match v {
         Variant::UI2(n) => Some(*n as u32),
         Variant::UI4(n) => Some(*n),
-        Variant::UI8(n) => Some(*n as u32),
-        Variant::I4(n) => Some(*n as u32),
+        Variant::UI8(n) => u32::try_from(*n).ok(),
+        // 负数/越界返回 None，避免 -1 变成 4294967295。
+        Variant::I4(n) => u32::try_from(*n).ok(),
         Variant::String(s) => s.trim().parse().ok(),
         Variant::Empty | Variant::Null => None,
         _ => None,
@@ -83,8 +86,9 @@ pub fn v_u64(v: &Variant) -> Option<u64> {
     match v {
         Variant::UI4(n) => Some(*n as u64),
         Variant::UI8(n) => Some(*n),
-        Variant::I4(n) => Some(*n as u64),
-        Variant::I8(n) => Some(*n as u64),
+        // 负数/越界返回 None，避免 -1 回绕成 u64::MAX。
+        Variant::I4(n) => u64::try_from(*n).ok(),
+        Variant::I8(n) => u64::try_from(*n).ok(),
         Variant::String(s) => s.trim().parse().ok(),
         Variant::Empty | Variant::Null => None,
         _ => None,

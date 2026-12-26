@@ -223,6 +223,8 @@ fn route_interface_name(ip: std::net::Ipv4Addr) -> Option<String> {
     // 标准两次调用模式:AF_INET=2,缓冲区不足(111)时按返回大小重试
     const AF_INET: u32 = 2;
     let mut size: u32 = 16 * 1024;
+    let mut last_size: u32 = 0;
+    let mut retries: u32 = 0;
     let mut buffer;
     loop {
         buffer = vec![0u8; size as usize];
@@ -239,6 +241,13 @@ fn route_interface_name(ip: std::net::Ipv4Addr) -> Option<String> {
             break;
         }
         if rc == ERROR_BUFFER_OVERFLOW {
+            // 驱动异常时可能回报 ERROR_BUFFER_OVERFLOW 却不增大 size：原实现直接 continue
+            // 会以同一 size 死循环并每次分配一块新缓冲。要求 size 必须增长且设重试上限。
+            if size <= last_size || retries >= 4 {
+                return None;
+            }
+            last_size = size;
+            retries += 1;
             continue;
         }
         return None;

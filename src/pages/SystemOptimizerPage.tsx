@@ -613,7 +613,21 @@ export default function SystemOptimizerPage() {
           }
           return item.regName;
         });
-        await invoke("batch_apply_registry_tweaks", { names });
+        // 后端返回 PerfTweakResult{success,message}：部分失败时是 Ok 且 success=false（不会 reject），
+        // 旧实现忽略返回值，把所有目标项都写成已优化并持久化。这里按 success 区分。
+        const result = await invoke<{ success: boolean; message?: string }>("batch_apply_registry_tweaks", { names });
+        if (result && result.success === false) {
+          // 部分失败：无法从结果中分辨具体哪几项成功，保守起见不改写任何项的已保存状态，
+          // 保留原状态并明确提示失败原因，让用户逐项重试。
+          toast({
+            title: t("systemOptimizer.batchError"),
+            description: result.message || "",
+            status: "warning",
+            duration: 5000,
+            isClosable: true,
+          });
+          return;
+        }
         const newSaved: Record<string, boolean | string> = { ...savedStatesRef.current };
         for (const item of targets) {
           newSaved[item.id] = item.type === "select"
@@ -650,7 +664,18 @@ export default function SystemOptimizerPage() {
     try {
       const available = optimizerItems.filter(isItemAvailable);
       const names = available.map((item) => item.regName);
-      await invoke("batch_restore_registry_tweaks", { names });
+      const result = await invoke<{ success: boolean; message?: string }>("batch_restore_registry_tweaks", { names });
+      if (result && result.success === false) {
+        // 部分恢复失败：保留各项原状态并提示原因，不把全部项误标为已恢复。
+        toast({
+          title: t("systemOptimizer.batchError"),
+          description: result.message || "",
+          status: "warning",
+          duration: 5000,
+          isClosable: true,
+        });
+        return;
+      }
       const newSaved: Record<string, boolean | string> = {};
       for (const item of available) {
         newSaved[item.id] = item.type === "select"

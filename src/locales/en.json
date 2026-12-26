@@ -725,6 +725,10 @@
     "adminRestartCard": {
       "title": "Restart as admin",
       "subtitle": "Restart with administrator rights (needed for full-disk search, disk health)"
+    },
+    "hardwareModel": {
+      "loading": "Loading...",
+      "unknown": "Unknown model"
     }
   },
   "hardware": {
@@ -2998,5 +3002,13 @@
     "write": "Write playlist",
     "target": "Playlist file (.nbmusic)",
     "playlistTitle": "Playlist title"
+  },
+  "audioReverse": {
+    "title": "Audio/Video Reverse",
+    "desc": "Play audio or video files backwards"
+  },
+  "audioSpeed": {
+    "title": "Audio/Video Speed Up/Slow Down",
+    "desc": "Adjust the playback speed of audio or video files (0.05x-100x)"
   }
 }

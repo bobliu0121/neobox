@@ -122,8 +122,17 @@ const PROTECTED_PREFIXES: &[&str] = &[
 ];
 
 fn is_protected_path(path: &Path) -> bool {
-    let s = path.to_string_lossy().to_ascii_lowercase();
-    PROTECTED_PREFIXES.iter().any(|p| s.starts_with(p))
+    // 先 canonicalize：`C:\Windows\..\Users\x`、正斜杠、大小写变体、8.3 短名都要归一，
+    // 否则仅靠字符串前缀会被 `..` 等绕过保护。canonicalize 失败（如文件尚不存在）时退回字面比较。
+    let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = normalized.to_string_lossy().to_ascii_lowercase();
+    // 去掉 \\?\ 前缀便于与前缀表比较
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    PROTECTED_PREFIXES.iter().any(|p| {
+        // 按路径边界匹配：c:\windows 命中 c:\windows\... 与 c:\windows 本身，
+        // 但不命中 c:\windows-old\...
+        s == *p || s.starts_with(&format!("{p}\\")) || s.starts_with(&format!("{p}/"))
+    })
 }
 
 /// 默认输出路径：同目录下 `<stem>_corrupted<suffix>`。
@@ -275,7 +284,14 @@ pub fn corrupt_file(req: &CorruptRequest) -> Result<CorruptResult, String> {
     let out = match req.output.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);
-            if p == src {
+            // 不能只做字面比较：Windows 路径大小写不敏感且支持 `..`/正斜杠/短名，
+            // `C:\dir\..\dir\FILE.BIN` 与 `C:\dir\file.bin` 是同一文件。
+            // 双方 canonicalize 后再比较；输出不存在时退回字面比较。
+            let same_file = match (std::fs::canonicalize(&p), std::fs::canonicalize(&src)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => p == src,
+            };
+            if same_file {
                 return Err("输出路径与源文件相同，会覆盖原文件，已拒绝".into());
             }
             if is_protected_path(&p) {

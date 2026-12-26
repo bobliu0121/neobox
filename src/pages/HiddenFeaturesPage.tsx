@@ -250,7 +250,10 @@ export default function HiddenFeaturesPage() {
   const borderColor = useColorModeValue("gray.200", "rgba(255,255,255,0.16)");
   const switchOffBg = useColorModeValue("gray.200", "gray.600");
 
+  // 查询请求序号：快速切换存储/搜索关键词时，先发后到的旧结果不得覆盖最新查询。
+  const refreshSeqRef = useRef(0);
   const refresh = useCallback(async () => {
+    const mySeq = ++refreshSeqRef.current;
     setIsLoading(true);
     try {
       const [nextStatus, nextEntries] = await Promise.all([
@@ -262,10 +265,12 @@ export default function HiddenFeaturesPage() {
           limit: QUERY_LIMIT,
         }),
       ]);
+      if (mySeq !== refreshSeqRef.current) return;
       setStatus(nextStatus);
       setEntries(nextEntries);
       setVisibleCount(PAGE_SIZE);
     } catch (error) {
+      if (mySeq !== refreshSeqRef.current) return;
       toast({
         title: t("hiddenFeatures.loadFailed"),
         description: String(error),
@@ -274,7 +279,7 @@ export default function HiddenFeaturesPage() {
         isClosable: true,
       });
     } finally {
-      setIsLoading(false);
+      if (mySeq === refreshSeqRef.current) setIsLoading(false);
     }
   }, [store, search, namedOnly, t, toast]);
 

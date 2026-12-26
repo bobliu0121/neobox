@@ -351,6 +351,10 @@ export default function NetworkOptimizerPage() {
   // DNS 延迟自动测速:每 1s 对所有预设的首选 DNS 发起真实查询,按卡片展示
   const [dnsLatency, setDnsLatency] = useState<Record<string, DnsLatency>>({});
   const dnsLatencyInFlight = useRef<Set<string>>(new Set());
+  // savedStates 的最新值镜像：toggleItem 是 async，渲染闭包里的 savedStates 在连续切换
+  // 多个项时会过期（A、B 各自基于旧快照写回，后写覆盖先写）。统一从 ref 读改写。
+  const savedStatesRef = useRef<Record<string, boolean>>(savedStates);
+  useEffect(() => { savedStatesRef.current = savedStates; }, [savedStates]);
   // 测速实体放进 ref：useVisibleInterval 只负责调度（不可见时停表）
   const probeAllRef = useRef<() => void>(() => {});
 
@@ -601,14 +605,16 @@ export default function NetworkOptimizerPage() {
     async (item: NetworkOptimizerItem, enable: boolean) => {
       const cmd = enable ? item.enableCmd : item.disableCmd;
       setTogglingItems((prev) => new Set(prev).add(item.id));
-      const prevVal = savedStates[item.id];
-      // 乐观更新开关状态，让过渡动画立即播放
-      const optimistic = { ...savedStates, [item.id]: enable };
+      const prevVal = savedStatesRef.current[item.id];
+      // 乐观更新开关状态，让过渡动画立即播放（基于 ref 最新值，避免连续切换互相覆盖）
+      const optimistic = { ...savedStatesRef.current, [item.id]: enable };
+      savedStatesRef.current = optimistic;
       setSavedStates(optimistic);
       setScannedStates((prev) => ({ ...prev, [item.stateKey]: enable }));
       try {
         await invoke(cmd);
-        persistStates(optimistic);
+        // 持久化最新值（期间可能已有其它项被切换）
+        persistStates(savedStatesRef.current);
         toast({
           title: enable
             ? t("networkOptimize.optimized")
@@ -619,8 +625,9 @@ export default function NetworkOptimizerPage() {
           isClosable: true,
         });
       } catch (err) {
-        // 失败时回滚开关状态
-        const rollback = { ...savedStates, [item.id]: prevVal };
+        // 失败时只回滚本项，保留期间其它项已做的切换
+        const rollback = { ...savedStatesRef.current, [item.id]: prevVal };
+        savedStatesRef.current = rollback;
         setSavedStates(rollback);
         setScannedStates((prev) => ({ ...prev, [item.stateKey]: prevVal }));
         toast({
@@ -638,7 +645,7 @@ export default function NetworkOptimizerPage() {
         });
       }
     },
-    [savedStates, persistStates, toast, t],
+    [persistStates, toast, t],
   );
 
   // 批量优化

@@ -18,6 +18,17 @@ class Program
 
     static int Main(string[] args)
     {
+        // stdout 必须显式设为无 BOM 的 UTF-8：.NET Framework 控制台默认走 OEM/ANSI 代码页
+        // （简体中文系统为 GBK），硬件名/传感器名含中文时 Rust 侧按 UTF-8 解析会乱码。
+        try
+        {
+            Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        }
+        catch
+        {
+            // 无控制台句柄时（重定向场景个别环境）设置可能失败，忽略即可
+        }
+
         // 捕获非托管崩溃（AccessViolationException 等 SEH 异常）
         AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
@@ -61,7 +72,11 @@ class Program
             if (!openTask.Wait(TimeSpan.FromSeconds(15)))
             {
                 Console.Error.WriteLine("[NeoBoxMonitor] Computer.Open() 超时(15s)，PawnIO 可能在当前硬件上不兼容");
-                // 进程仍然存活，已初始化的硬件可正常读取
+                // 超时后 openTask 仍在后台线程继续初始化 Computer（非线程安全）。
+                // 此时若进入主循环响应 read，会与后台的 Open()/Accept() 并发访问同一 _computer，
+                // 可能导致空传感器列表、InvalidOperationException 甚至 AccessViolation。
+                // 因此超时后不再处理 read：直接结束进程，由父进程按现有重启/降级逻辑处理。
+                return 2;
             }
 
             var input = Console.In;
@@ -149,13 +164,16 @@ class Program
         output.Flush();
     }
 
-    static void CollectSensors(IEnumerable<IHardware> hardwareList, List<SensorReading> sensors)
+    static void CollectSensors(IEnumerable<IHardware> hardwareList, List<SensorReading> sensors, string? parentHardware = null)
     {
         foreach (var hw in hardwareList)
         {
             if (hw.SubHardware.Length > 0)
             {
-                CollectSensors(hw.SubHardware, sensors);
+                // 递归进入子硬件时把当前硬件名作为“父硬件”传下去：
+                // 子硬件（如 SuperIO 芯片）传感器的 SubHardware 才是父设备名，
+                // 顶层硬件自身的传感器 SubHardware 保持 null。
+                CollectSensors(hw.SubHardware, sensors, hw.Name);
             }
 
             foreach (var sensor in hw.Sensors)
@@ -174,7 +192,7 @@ class Program
                 {
                     Hardware = hw.Name,
                     HardwareType = hw.HardwareType.ToString(),
-                    SubHardware = hw.SubHardware.Length > 0 ? hw.Name : null,
+                    SubHardware = parentHardware,
                     Name = sensor.Name,
                     SensorType = sensor.SensorType.ToString(),
                     Value = value,

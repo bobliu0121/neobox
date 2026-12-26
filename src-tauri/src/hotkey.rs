@@ -164,6 +164,8 @@ pub fn update_overlay(app_handle: &tauri::AppHandle, new_shortcut: &str) -> Resu
         return Ok(());
     }
 
+    // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册抢占输入法。
+    let effective = is_hotkeys_enabled() && is_overlay_enabled();
     #[cfg(target_os = "windows")]
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -172,7 +174,7 @@ pub fn update_overlay(app_handle: &tauri::AppHandle, new_shortcut: &str) -> Resu
             let _ = app_handle.global_shortcut().unregister(old_shortcut.as_str());
         }
 
-        if !new_shortcut.is_empty() {
+        if effective && !new_shortcut.is_empty() {
             if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                 // 注册失败：回滚旧热键，保证状态一致，避免热键静默失效
                 if !old_shortcut.is_empty() {
@@ -278,6 +280,8 @@ pub fn update_autoclicker(app_handle: &tauri::AppHandle, new_shortcut: &str) -> 
     }
 
     let new_is_mouse = is_mouse_key(new_shortcut);
+    // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册。
+    let effective = is_hotkeys_enabled() && is_autoclicker_enabled();
 
     #[cfg(target_os = "windows")]
     {
@@ -290,10 +294,10 @@ pub fn update_autoclicker(app_handle: &tauri::AppHandle, new_shortcut: &str) -> 
 
         // 鼠标键走低级钩子，键盘键走全局快捷键
         if new_is_mouse {
-            crate::autoclicker::set_mouse_hotkey(app_handle, Some(new_shortcut));
+            crate::autoclicker::set_mouse_hotkey(app_handle, if effective { Some(new_shortcut) } else { None });
         } else {
             crate::autoclicker::set_mouse_hotkey(app_handle, None);
-            if !new_shortcut.is_empty() {
+            if effective && !new_shortcut.is_empty() {
                 if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                     // 注册失败：回滚旧热键，保证状态一致
                     if !old_shortcut.is_empty() {
@@ -374,11 +378,13 @@ pub fn update_music_prev(app_handle: &tauri::AppHandle, new_shortcut: &str) -> R
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+        // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册。
+        let effective = is_hotkeys_enabled() && is_music_prev_enabled();
         if !old_shortcut.is_empty() {
             let _ = app_handle.global_shortcut().unregister(old_shortcut.as_str());
         }
 
-        if !new_shortcut.is_empty() {
+        if effective && !new_shortcut.is_empty() {
             if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                 if !old_shortcut.is_empty() {
                     let _ = app_handle.global_shortcut().register(old_shortcut.as_str());
@@ -445,11 +451,13 @@ pub fn update_music_next(app_handle: &tauri::AppHandle, new_shortcut: &str) -> R
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+        // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册。
+        let effective = is_hotkeys_enabled() && is_music_next_enabled();
         if !old_shortcut.is_empty() {
             let _ = app_handle.global_shortcut().unregister(old_shortcut.as_str());
         }
 
-        if !new_shortcut.is_empty() {
+        if effective && !new_shortcut.is_empty() {
             if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                 if !old_shortcut.is_empty() {
                     let _ = app_handle.global_shortcut().register(old_shortcut.as_str());
@@ -516,11 +524,13 @@ pub fn update_music_playpause(app_handle: &tauri::AppHandle, new_shortcut: &str)
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+        // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册。
+        let effective = is_hotkeys_enabled() && is_music_playpause_enabled();
         if !old_shortcut.is_empty() {
             let _ = app_handle.global_shortcut().unregister(old_shortcut.as_str());
         }
 
-        if !new_shortcut.is_empty() {
+        if effective && !new_shortcut.is_empty() {
             if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                 if !old_shortcut.is_empty() {
                     let _ = app_handle.global_shortcut().register(old_shortcut.as_str());
@@ -592,11 +602,13 @@ pub fn update_lyrics_btn_toggle(
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+        // 生效条件 = 总开关 && 该热键独立开关。关闭状态下只更新保存的按键，不能重新注册。
+        let effective = is_hotkeys_enabled() && is_lyric_btn_enabled();
         if !old_shortcut.is_empty() {
             let _ = app_handle.global_shortcut().unregister(old_shortcut.as_str());
         }
 
-        if !new_shortcut.is_empty() {
+        if effective && !new_shortcut.is_empty() {
             if let Err(e) = app_handle.global_shortcut().register(new_shortcut) {
                 if !old_shortcut.is_empty() {
                     let _ = app_handle.global_shortcut().register(old_shortcut.as_str());

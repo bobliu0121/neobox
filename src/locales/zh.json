@@ -527,6 +527,10 @@
     "adminRestartCard": {
       "title": "管理员重启",
       "subtitle": "以管理员权限重启（整盘搜索、磁盘健康等功能需要）"
+    },
+    "hardwareModel": {
+      "loading": "加载中...",
+      "unknown": "未知型号"
     }
   },
   "hardware": {

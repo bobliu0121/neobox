@@ -699,10 +699,13 @@ const CommentPanel = memo(function CommentPanel({
               mt={2}
               color={activeColor}
               isLoading={loadingComments}
-              onClick={() => {
+              onClick={async () => {
                 const next = page + 1;
-                setPage(next);
-                useMusicStore.getState().loadComments(song.id, next);
+                // 页码只在加载成功后推进：旧实现先 setPage(next) 再请求，
+                // 第 2 页失败后重试成功，再点“加载更多”会直接请求第 3 页、永久跳过第 2 页。
+                await useMusicStore.getState().loadComments(song.id, next);
+                const st = useMusicStore.getState();
+                if (!st.commentError && st.currentComments) setPage(next);
               }}
             >
               加载更多评论
@@ -4689,9 +4692,13 @@ export default function MusicPage() {
         recoveredSongId = songKey;
         recovering = true;
         const savedTime = audio.currentTime;
+        const songAtErrorId = state.currentSong.id;
         try {
           await state.playSong(state.currentSong);
-          audio.currentTime = savedTime;
+          // 自愈的 await 期间用户可能已切到别的歌：不能把旧曲进度套到新歌上。
+          if (useMusicStore.getState().currentSong?.id === songAtErrorId) {
+            audio.currentTime = savedTime;
+          }
         } catch {}
         recovering = false;
       });

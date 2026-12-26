@@ -73,8 +73,10 @@ export async function restoreWindowPosition() {
     const store = await getStore();
     const pos = await store.get<{ x: number; y: number }>("desktopLyricsPosition");
     if (pos) {
-      const { LogicalPosition } = await import("@tauri-apps/api/window");
-      await lyricsWindow.setPosition(new LogicalPosition(pos.x, pos.y));
+      // saveWindowPosition/centerLyricsWindow 保存的是 outerPosition() 的物理像素；
+      // 恢复时若用 LogicalPosition 会被 scaleFactor 再乘一次，高 DPI 下位置漂移。
+      const { PhysicalPosition } = await import("@tauri-apps/api/window");
+      await lyricsWindow.setPosition(new PhysicalPosition(pos.x, pos.y));
     }
     await clampToWorkArea();
   } catch (e) {

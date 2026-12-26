@@ -37,6 +37,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
@@ -472,13 +473,21 @@ export default function SearchPage() {
 
   // 拖入文件夹作为搜索范围
   const { isDragging } = useFileDrop(async (paths) => {
-    const folder = paths.find((p) => {
-      try { return !p.includes(".") || p.split("\\").pop()?.includes(".") === false; } catch { return false; }
-    });
-    // 拖入的路径直接作为搜索范围（优先第一个路径）
-    if (paths.length > 0) {
-      applyScope({ mode: "path", path: paths[0] });
+    if (paths.length === 0) return;
+    // 用后端 path_is_directory 准确判断（旧实现靠“路径里是否含点”猜目录，既会误判带点的文件夹名，
+    // 又在拖入文件时把文件当成搜索根）。优先使用第一个真正的目录；没有目录时退回第一个路径。
+    let target = paths[0];
+    try {
+      for (const p of paths) {
+        if (await invoke<boolean>("path_is_directory", { path: p })) {
+          target = p;
+          break;
+        }
+      }
+    } catch {
+      // 查询失败时沿用第一个路径
     }
+    applyScope({ mode: "path", path: target });
   });
 
   const handleOpen = useCallback(

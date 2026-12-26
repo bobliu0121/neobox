@@ -656,6 +656,15 @@ fn run_hidden_output(cmd: &str, args: &[&str]) -> String {
     }
 }
 
+/// 把字节下标向下对齐到 UTF-8 字符边界（等价于 nightly 的 floor_char_boundary）。
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// 从 pnputil /enum-drivers 输出中找到所有 fxvad/fxsound 对应的 OEM 文件名
 fn find_all_oem_infs(pnp_output: &str, keyword: &str) -> Vec<String> {
     let mut results = Vec::new();
@@ -668,7 +677,8 @@ fn find_all_oem_infs(pnp_output: &str, keyword: &str) -> Vec<String> {
         let oem = String::from_utf8_lossy(&caps[1]).to_string();
         // 在找到的 oem.inf 行后面搜索关键词
         let start = caps.get(0).unwrap().end();
-        let end = (start + 500).min(pnp_output.len());
+        // 不能按字节随意截断：中文系统输出含 3 字节汉字，落在字符中间会 panic。
+        let end = floor_char_boundary(pnp_output, (start + 500).min(pnp_output.len()));
         let tail = &pnp_output[start..end];
         if tail.to_lowercase().contains(&keyword.to_lowercase()) {
             if !results.contains(&oem) {
@@ -693,11 +703,16 @@ fn find_all_oem_infs(pnp_output: &str, keyword: &str) -> Vec<String> {
         for i in 0..all_oems.len() {
             let (start, ref oem) = all_oems[i];
             let end_block = if i + 1 < all_oems.len() {
-                all_oems[i + 1].0 - 50
+                // 相邻匹配可能很近（下溢会回绕成巨大值）；同时对齐到 UTF-8 字符边界。
+                floor_char_boundary(pnp_output, all_oems[i + 1].0.saturating_sub(50).max(start))
             } else {
-                (start + 500).min(pnp_output.len())
+                floor_char_boundary(pnp_output, (start + 500).min(pnp_output.len()))
             };
-            let chunk = &pnp_output[start..end_block.min(pnp_output.len())];
+            let end_block = end_block.min(pnp_output.len());
+            if end_block <= start {
+                continue;
+            }
+            let chunk = &pnp_output[start..end_block];
             if chunk.to_lowercase().contains(&keyword.to_lowercase()) && !results.contains(oem) {
                 results.push(oem.clone());
             }
@@ -1177,9 +1192,25 @@ fn load_presets_from_dir(dir: &PathBuf, presets: &mut Vec<EqPreset>) {
     }
 }
 
+/// 校验预设 ID：只允许字母、数字、下划线和连字符。
+/// preset_id 来自前端并直接拼进 `presets/<id>.fac` 路径；不过滤 `..`、路径分隔符或 `:`
+/// 会允许读写/删除预设目录之外的任意 `.fac` 文件（路径穿越）。
+fn validate_preset_id(preset_id: &str) -> Result<(), String> {
+    if preset_id.is_empty()
+        || preset_id.len() > 128
+        || !preset_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("非法的预设 ID: {}", preset_id));
+    }
+    Ok(())
+}
+
 /// 应用 EQ 预设（更新引擎中的频段参数），搜索内置和用户两个目录
 #[tauri::command]
 pub fn apply_eq_preset(app: AppHandle, preset_id: String) -> Result<(), String> {
+    validate_preset_id(&preset_id)?;
     let mut content: Option<String> = None;
 
     // 先查内置目录
@@ -1255,6 +1286,7 @@ pub fn import_eq_preset(app: AppHandle, content: String) -> Result<EqPreset, Str
 /// 删除导入的 FAC 预设文件（从用户目录）
 #[tauri::command]
 pub fn delete_eq_preset(preset_id: String) -> Result<(), String> {
+    validate_preset_id(&preset_id)?;
     let preset_file = get_user_presets_dir().join(format!("{}.fac", preset_id));
     if preset_file.exists() {
         fs::remove_file(&preset_file)
@@ -1282,6 +1314,7 @@ pub fn get_audio_levels() -> Result<(f32, f32), String> {
 /// 保存预设（覆盖写入 .fac 文件，包含 EQ 频段和音效参数）
 #[tauri::command]
 pub fn save_eq_preset(preset_id: String, content: String) -> Result<(), String> {
+    validate_preset_id(&preset_id)?;
     let preset_file = get_user_presets_dir().join(format!("{}.fac", preset_id));
     fs::write(&preset_file, &content)
         .map_err(|e| format!("保存预设失败: {}", e))?;

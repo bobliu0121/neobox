@@ -700,12 +700,17 @@ fn audio_thread(
     params: Arc<RwLock<EqParams>>,
     stop_flag: Arc<AtomicBool>,
     effects: Arc<std::sync::Mutex<Option<SoundEffects>>>,
+    init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
+    // 把初始化结果回传给 AudioEngine::start：此前线程内任何一步失败都只是 return，
+    // start 固定等 100ms 即返回 Ok，start_eq_engine 便不会走恢复默认设备分支，
+    // 系统默认输出停留在 FxSound 虚拟声卡上导致整机无声。
     info!("[audio_engine] Thread starting");
 
     let co_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if co_init.is_err() {
         error!("[audio_engine] CoInitializeEx failed: {:?}", co_init);
+        let _ = init_tx.try_send(Err(format!("CoInitializeEx failed: {:?}", co_init)));
         return;
     }
 
@@ -715,6 +720,7 @@ fn audio_thread(
         Ok(e) => e,
         Err(e) => {
             error!("[audio_engine] CoCreateInstance failed: {}", e);
+            let _ = init_tx.try_send(Err(format!("CoCreateInstance failed: {e}")));
             unsafe { CoUninitialize(); }
             return;
         }
@@ -724,6 +730,7 @@ fn audio_thread(
         Ok(d) => d,
         Err(e) => {
             error!("[audio_engine] {}", e);
+            let _ = init_tx.try_send(Err(format!("{e}")));
             unsafe { CoUninitialize(); }
             return;
         }
@@ -744,6 +751,7 @@ fn audio_thread(
         Ok(c) => c,
         Err(e) => {
             error!("[audio_engine] {}", e);
+            let _ = init_tx.try_send(Err(format!("capture: {e}")));
             unsafe { CoUninitialize(); }
             return;
         }
@@ -753,6 +761,7 @@ fn audio_thread(
         Ok(r) => r,
         Err(e) => {
             error!("[audio_engine] {}", e);
+            let _ = init_tx.try_send(Err(format!("render: {e}")));
             unsafe { CoUninitialize(); }
             return;
         }
@@ -791,15 +800,19 @@ fn audio_thread(
     // Start capture first, then render
     if let Err(e) = unsafe { capture_client_obj.Start() } {
         error!("[audio_engine] Capture Start failed: {}", e);
+        let _ = init_tx.try_send(Err(format!("Capture Start failed: {e}")));
         unsafe { CoUninitialize(); }
         return;
     }
     if let Err(e) = unsafe { render_client_obj.Start() } {
         error!("[audio_engine] Render Start failed: {}", e);
+        let _ = init_tx.try_send(Err(format!("Render Start failed: {e}")));
         unsafe { CoUninitialize(); }
         return;
     }
 
+    // 初始化全部成功：通知 start()。之后进入常驻循环，不再使用 init_tx。
+    let _ = init_tx.try_send(Ok(()));
     info!("[audio_engine] Pipeline started: Loopback(FxSound) -> EQ -> Render");
 
     let mut sample_buffer: Vec<f64> = Vec::with_capacity(8192);
@@ -1309,13 +1322,28 @@ impl AudioEngine {
         let fx = Arc::new(std::sync::Mutex::new(None));
         let fx_clone = fx.clone();
 
+        // 初始化结果回传通道：后台线程在 WASAPI/COM 初始化完成（或失败）后发送一次结果，
+        // 这里最多等 3 秒；失败立即返回 Err，让 start_eq_engine 恢复原默认音频设备。
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let thread = thread::Builder::new()
             .name("eq-audio-engine".to_string())
-            .spawn(move || { audio_thread(dev_name, p_clone, sf_clone, fx_clone); })
+            .spawn(move || { audio_thread(dev_name, p_clone, sf_clone, fx_clone, init_tx); })
             .map_err(|e| format!("Failed to spawn audio thread: {}", e))?;
 
-        thread::sleep(Duration::from_millis(100));
-        Ok(Self { stop_flag, thread: Some(thread), params })
+        match init_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(Self { stop_flag, thread: Some(thread), params }),
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                Err(format!("音频引擎初始化失败: {e}"))
+            }
+            Err(_) => {
+                // 超时未收到结果：不把“可能仍在初始化”的线程当作成功，
+                // 置停止标志让它在就绪后尽快退出，避免继续占用设备。
+                stop_flag.store(true, Ordering::SeqCst);
+                Err("音频引擎初始化超时（3 秒内未就绪）".to_string())
+            }
+        }
     }
 
     pub fn stop(&mut self) {

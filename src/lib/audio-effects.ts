@@ -199,7 +199,10 @@ const watchedAudios = new WeakSet<HTMLAudioElement>();
 
 let modulePromise: Promise<void> | null = null;
 let lastAudio: HTMLAudioElement | null = null;
-let workletFailed = false;
+// 上次失败的时间戳（ms）；仅在冷却窗口内跳过重试，避免瞬时失败（资源未就绪/被占用）
+// 后整个会话永久失效。旧实现是布尔锁存，一次失败后所有音效/预设/8D 环绕都不可用。
+let workletFailedAt = 0;
+const WORKLET_RETRY_COOLDOWN_MS = 2000;
 
 function workletUrl(): string {
   const base = (import.meta.env.BASE_URL as string | undefined) || "/";
@@ -212,7 +215,12 @@ function ensureWorkletModule(ctx: AudioContext): Promise<void> {
       supported = false;
       return Promise.reject(new Error("AudioWorklet unavailable"));
     }
-    modulePromise = ctx.audioWorklet.addModule(workletUrl());
+    modulePromise = ctx.audioWorklet.addModule(workletUrl()).catch((e) => {
+      // addModule 失败时不能把 rejected Promise 永久缓存：否则后续每次调用都直接
+      // 复用同一个 rejected Promise，即使资源已恢复也无法重试。
+      modulePromise = null;
+      throw e;
+    });
   }
   return modulePromise;
 }
@@ -281,7 +289,8 @@ export async function ensureEffectsAttached(audio: HTMLAudioElement | null): Pro
     // 音效关闭且从未挂接：不接管音频输出，保持原生播放
     return false;
   }
-  if (workletFailed) return false;
+  // 冷却期内不反复重建 AudioContext/重试加载；超过冷却后允许再次尝试。
+  if (workletFailedAt > 0 && Date.now() - workletFailedAt < WORKLET_RETRY_COOLDOWN_MS) return false;
   try {
     const ctx = getAudioContext();
     if (!ctx) {
@@ -314,10 +323,11 @@ export async function ensureEffectsAttached(audio: HTMLAudioElement | null): Pro
     if (!attachFxNode(audio, node)) return false;
     fxNodes.set(audio, node);
     attachedAudios.add(audio);
+    workletFailedAt = 0;
     postToNode(node);
     return true;
   } catch (e) {
-    workletFailed = true;
+    workletFailedAt = Date.now();
     supported = false;
     console.warn("[effects] 加载音效 worklet 失败:", e);
     refresh(false);

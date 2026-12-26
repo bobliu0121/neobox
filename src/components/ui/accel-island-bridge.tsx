@@ -7,7 +7,9 @@ import { useNavigate } from "react-router-dom";
 const ISLAND_ID = "accel-download";
 
 interface AccelProgressPayload {
-  taskId: string;
+  // 后端 AccelTaskSnapshot 的字段名是 id（serde rename_all=camelCase 后仍为 id）；
+  // 旧代码读错字段恒为 undefined，所有并发任务会挤进同一个 key 互相覆盖。
+  id: string;
   fileName: string;
   downloadedBytes: number;
   totalBytes: number;
@@ -65,7 +67,7 @@ export function AccelIslandBridge() {
 
     const unlisten = listen<AccelProgressPayload>("accel-progress", (event) => {
       const p = event.payload;
-      tasksRef.current.set(p.taskId, {
+      tasksRef.current.set(p.id, {
         downloaded: p.downloadedBytes,
         total: p.totalBytes,
         speed: p.speedBps,

@@ -2177,6 +2177,71 @@ pub fn get_hardware_info() -> Result<HardwareInfo, HardwareError> {
     })
 }
 
+/// 单个显示器的当前显示模式（供屏幕检测页读取“已配置刷新率”作对照）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenModeInfo {
+    pub device_name: String,
+    pub model: String,
+    pub is_primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
+
+/// 枚举当前活动桌面显示器的当前模式（EnumDisplaySettingsW 权威值）。
+/// 屏幕检测页 `RefreshRateTest` 调用 `get_screen_modes` 读取主屏配置刷新率，
+/// 此前后端未实现，前端只能静默回退到 rAF 实测帧率。
+#[tauri::command]
+pub fn get_screen_modes() -> Result<Vec<ScreenModeInfo>, String> {
+    use std::mem;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
+    };
+    let edid_map = crate::display_cache::get_edid_monitor_names_by_pnpid();
+    let mut out: Vec<ScreenModeInfo> = Vec::new();
+    for i in 0..64u32 {
+        let mut adapter: DISPLAY_DEVICEW = unsafe { mem::zeroed() };
+        adapter.cb = mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut adapter, 0) } == 0 {
+            break;
+        }
+        if (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+            continue;
+        }
+        let device_name = utf16_buf_to_string(&adapter.DeviceName);
+        let name_wide: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dm: DEVMODEW = unsafe { mem::zeroed() };
+        dm.dmSize = mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(name_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0
+            || dm.dmPelsWidth == 0
+            || dm.dmPelsHeight == 0
+        {
+            continue;
+        }
+        let pnp = get_pnpid_for_device(&device_name).unwrap_or_default();
+        let model = edid_map
+            .get(&pnp)
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .unwrap_or_else(|| utf16_buf_to_string(&adapter.DeviceString));
+        out.push(ScreenModeInfo {
+            device_name,
+            model,
+            is_primary: (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
+            // windows-sys 0.59 的 DEVMODEW 把 dmPosition 放在匿名联合里，需经 Anonymous1.Anonymous2 访问；
+            // dm 已由 EnumDisplaySettingsW 填充，读取联合字段须在 unsafe 块内。
+            x: unsafe { dm.Anonymous1.Anonymous2.dmPosition.x },
+            y: unsafe { dm.Anonymous1.Anonymous2.dmPosition.y },
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_rate: dm.dmDisplayFrequency,
+        });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn get_hardware() -> Result<HardwareInfo, String> {
     match tauri::async_runtime::spawn_blocking(|| get_hardware_info()).await {

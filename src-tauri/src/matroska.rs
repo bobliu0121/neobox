@@ -433,11 +433,18 @@ pub(crate) fn prepare_audio(path: &str) -> Result<MuxAudio, String> {
                 });
             }
         }
-        // MP3 直接复制帧，避免二次有损编码
-        if ext == "mp3" || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) {
+        // MP3 直接复制帧，避免二次有损编码。
+        // 先判长度 ≥2 再读 MPEG 同步头：仅 ext=="mp3" 时 data 可能只有 1 字节，
+        // 旧写法 data[1] 会越界 panic。
+        if ext == "mp3" || (data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) {
             if let Ok((sample_rate, channels, frames)) = parse_mp3(&data) {
-                let samples = if (data[1] >> 3) & 0x03 == 3 { 1152.0 } else { 576.0 };
-                let default_ns = (samples * 1_000_000_000.0 / sample_rate as f64) as u64;
+                // 默认帧时长必须来自 parse_mp3 实际解析到的首帧：带 ID3v2 标签时
+                // data[1] 是 'D'(0x44)，旧写法会把 MPEG1 Layer III(1152 样本) 误判成 576，
+                // 导致生成的 MKA DefaultDuration 只有实际的一半。
+                let default_ns = frames
+                    .first()
+                    .map(|f| f.dur_ms.saturating_mul(1_000_000))
+                    .unwrap_or_else(|| (1152.0 * 1_000_000_000.0 / sample_rate as f64) as u64);
                 return Ok(MuxAudio {
                     codec_id: "A_MPEG/L3".to_string(),
                     codec_private: Vec::new(),
@@ -1051,6 +1058,26 @@ fn build_block(track: u64, rel: i16, data: &[u8], keyframe: bool, duration: Opti
 }
 
 pub fn mux_mka(options: &MuxOptions) -> Result<MuxResult, String> {
+    // 输出路径不得与任何输入文件相同：前端默认把输出设为“输入音频换 .mka 扩展名”，
+    // 当输入本身就是 .mka 且用户没另选输出时，旧实现会读完输入后 fs::write 覆盖源文件。
+    // 规范化（canonicalize）后比较，兼容大小写/正斜杠/..；输出尚不存在时退回字面比较。
+    {
+        let out_key = std::fs::canonicalize(&options.output_path)
+            .unwrap_or_else(|_| PathBuf::from(&options.output_path));
+        let same_as = |input: &str| -> bool {
+            if input.trim().is_empty() {
+                return false;
+            }
+            let in_key = std::fs::canonicalize(input).unwrap_or_else(|_| PathBuf::from(input));
+            in_key == out_key
+        };
+        if same_as(&options.audio_path)
+            || options.subtitle_path.as_deref().map(same_as).unwrap_or(false)
+            || options.cover_path.as_deref().map(same_as).unwrap_or(false)
+        {
+            return Err("输出路径与输入文件相同，会覆盖源文件，请另选输出路径".to_string());
+        }
+    }
     let audio = prepare_audio(&options.audio_path)?;
     let subtitle = match options.subtitle_path.as_deref() {
         Some(path) if !path.trim().is_empty() => Some(prepare_subtitle(path)?),
@@ -1522,15 +1549,20 @@ pub fn demux_mka(path: &str) -> Result<DemuxAudio, String> {
                                         if let Some((track, ts, flags, payload)) =
                                             parse_block_payload(cluster_body, cluster_ts)
                                         {
-                                            // lacing 位：0b0000_0110 非零表示分片，暂不支持
-                                            if flags & 0x06 == 0 {
-                                                blocks.push(RawBlock {
-                                                    track,
-                                                    ts,
-                                                    data: payload.to_vec(),
-                                                    duration_ms: None,
-                                                });
+                                            // lacing 位：0b0000_0110 非零表示一帧里打包了多个子帧。
+                                            // 文件头注释承诺“带 lacing 的音频块会明确报错，而不是
+                                            // 静默产出损坏音频”；旧实现只是静默跳过，整轨可能被丢空。
+                                            if flags & 0x06 != 0 {
+                                                return Err(
+                                                    "MKA 音频使用了 lacing 分片，当前版本暂不支持".to_string()
+                                                );
                                             }
+                                            blocks.push(RawBlock {
+                                                track,
+                                                ts,
+                                                data: payload.to_vec(),
+                                                duration_ms: None,
+                                            });
                                         }
                                     }
                                     0xA0 => {
@@ -1562,14 +1594,17 @@ pub fn demux_mka(path: &str) -> Result<DemuxAudio, String> {
                                             if let Some((track, ts, flags, body)) =
                                                 parse_block_payload(&payload, cluster_ts)
                                             {
-                                                if flags & 0x06 == 0 {
-                                                    blocks.push(RawBlock {
-                                                        track,
-                                                        ts,
-                                                        data: body.to_vec(),
-                                                        duration_ms: block_duration,
-                                                    });
+                                                if flags & 0x06 != 0 {
+                                                    return Err(
+                                                        "MKA 音频使用了 lacing 分片，当前版本暂不支持".to_string()
+                                                    );
                                                 }
+                                                blocks.push(RawBlock {
+                                                    track,
+                                                    ts,
+                                                    data: body.to_vec(),
+                                                    duration_ms: block_duration,
+                                                });
                                             }
                                         }
                                     }

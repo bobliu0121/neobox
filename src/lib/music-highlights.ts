@@ -28,7 +28,8 @@ const MIN_GAP_SEC = 8;
 /** 单个音频文件分析上限（字节）。超过则跳过，避免拖垮内存 */
 const MAX_BYTES = 24 * 1024 * 1024;
 
-/** songId -> 归一化高潮位置（0~1，升序）。null 表示分析过但不可用 */
+/** songId -> 归一化高潮位置（0~1，升序）。只缓存分析成功的结果；
+/** 失败/跳过不写缓存，下次进入仍会重试，避免一次网络抖动让本首歌永久没有高潮点。 */
 const cache = new Map<string, number[]>();
 
 /** 正在分析中的任务，避免同一首歌并发重复分析 */
@@ -193,7 +194,9 @@ export async function detectHighlights(
 
   inflight.set(songId, task);
   const result = await task;
-  cache.set(songId, result);
+  // 空数组既可能是“成功分析但确实没有明显高潮”，也可能是 fetch/解码失败/超限跳过；
+  // 失败分支返回的 [] 不应写入缓存（否则一次抖动会被永久当成“分析过”）。
+  if (result.length > 0) cache.set(songId, result);
   return result;
 }
 
