@@ -91,7 +91,7 @@ function themeBgLuma(colorMode: "light" | "dark"): number {
  * 根据当前实际背景的明暗，自适应返回适合的主页标题文字颜色（黑/白 + 阴影），
  * 不再依赖主题模式切换。兼容预设图片、自定义图片、动态视频、MR 霓虹与纯色背景。
  */
-export function useAdaptiveTextColor(): AdaptiveTextColor {
+export function useAdaptiveTextColor(active = true): AdaptiveTextColor {
   const {
     backgroundMode,
     customBgImages,
@@ -131,21 +131,40 @@ export function useAdaptiveTextColor(): AdaptiveTextColor {
   }, [imageUrl]);
 
   useEffect(() => {
-    if (mode !== "dynamic" || !dynamicBgVideo) {
+    if (!active || mode !== "dynamic" || !dynamicBgVideo) {
       setVideoLuma(null);
       return;
     }
+    // 视频亮度采样属于纯展示数据：窗口隐藏（最小化/托盘）或页面被路由隐藏时注销定时器，
+    // 恢复可见后立即补采一次；保留对 dynamicBgVideo 的依赖，切换视频时立刻重新采样。
+    // 这里不用 useVisibleInterval，是因为它只有 enabled 布尔开关，视频 URL 变更时不会重新立即采样。
     let timer: ReturnType<typeof setInterval> | null = null;
     const sample = () => {
       const l = sampleVideoLuma();
       if (l !== null) setVideoLuma(l);
     };
-    sample();
-    timer = setInterval(sample, 3000);
-    return () => {
-      if (timer) clearInterval(timer);
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
     };
-  }, [mode, dynamicBgVideo]);
+    const start = () => {
+      stop();
+      sample();
+      timer = setInterval(sample, 3000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stop();
+    };
+  }, [mode, dynamicBgVideo, active]);
 
   return useMemo(() => {
     const themeLuma = themeBgLuma(colorMode);

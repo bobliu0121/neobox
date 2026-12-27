@@ -23,6 +23,7 @@ import {
   useColorModeValue,
 } from "@chakra-ui/react";
 import { useThemeColor } from "@/contexts/theme-color-context";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import {
   EFFECT_BANDS,
   EFFECT_PRESETS,
@@ -119,16 +120,16 @@ export function MusicEffectsModal({ isOpen, onClose }: MusicEffectsModalProps) {
   const hoverBg = useColorModeValue("gray.100", "rgba(255,255,255,0.06)");
 
   const [smartInfo, setSmartInfo] = useState<ReturnType<typeof describeSmartPlanForCurrent>>(null);
+  const smartPlanVisible = isOpen && tab === "transition" && tr.mode === "smart";
   useEffect(() => {
-    if (!isOpen || tab !== "transition" || tr.mode !== "smart") {
-      setSmartInfo(null);
-      return;
-    }
-    const read = () => setSmartInfo(describeSmartPlanForCurrent());
-    read();
-    const id = window.setInterval(read, 700);
-    return () => window.clearInterval(id);
-  }, [isOpen, tab, tr.mode]);
+    if (!smartPlanVisible) setSmartInfo(null);
+  }, [smartPlanVisible]);
+  // 智能混音说明是纯展示读数：弹窗关闭/切到其它页签或窗口不可见时停表。
+  useVisibleInterval(
+    () => setSmartInfo(describeSmartPlanForCurrent()),
+    700,
+    smartPlanVisible,
+  );
 
   const live = fx.on && !fx.compare;
   const fineMoved = ["bass", "treble", "vocal", "loudness", "depth", "width"].some(

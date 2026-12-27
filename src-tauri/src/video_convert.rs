@@ -70,6 +70,8 @@ struct VideoReader {
     stride: i32,
     /// stride 是否来自 MF_MT_DEFAULT_STRIDE（可靠）。false 表示是 fallback 估算，
     /// 需要在每帧用 buffer 实际长度反推真实行步幅，否则会因行对齐 padding 导致画面斜条纹。
+    /// 目前仅作为来源标记保存，逐帧读取统一使用 `stride` 字段（已按上述策略确定）。
+    #[allow(dead_code)]
     stride_exact: bool,
 }
 
@@ -391,5 +393,4 @@ pub fn convert_video(
         duration_ms: (frames_written as f64 / fps as f64 * 1000.0) as u64,
     })
 }
-
 

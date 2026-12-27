@@ -189,9 +189,16 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
     let unlisten: (() => void) | undefined;
     (async () => {
       try {
-        unlisten = await listen<string>("open-audio-file", (event) => {
+        const off = await listen<string>("open-audio-file", (event) => {
           if (typeof event.payload === "string") void openAudioFile(event.payload);
         });
+        // StrictMode 双挂载/快速卸载时 listen 可能在 cleanup 之后才 resolve：
+        // 此时立刻注销，避免遗留重复监听器（同一文件触发两次导入）。
+        if (disposed) {
+          off();
+          return;
+        }
+        unlisten = off;
         // 处理启动时命令行参数（拖到 exe / 双击文件关联打开）
         const pending = await invoke<string | null>("take_pending_open_audio");
         if (!disposed && pending) await openAudioFile(pending);
@@ -209,14 +216,20 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
   // 复用 minimize_to_tray 正确更新后端可见性并触发 EcoQoS。
   useEffect(() => {
     if (musicOnly) return;
+    let disposed = false;
     (async () => {
       try {
         const autostart = await invoke<boolean>("is_autostart_mode");
-        if (autostart) await invoke("minimize_to_tray");
+        // StrictMode 双挂载 / 快速卸载时 invoke 可能在 cleanup 之后才返回：
+        // 已被清理的实例不应再触发隐藏到托盘。
+        if (!disposed && autostart) await invoke("minimize_to_tray");
       } catch (e) {
         console.error("autostart hide check failed:", e);
       }
     })();
+    return () => {
+      disposed = true;
+    };
   }, [musicOnly]);
 
   // 恢复上次使用的动态壁纸（GIF / HTML）。延迟到启动流程稳定后再创建置底窗口，

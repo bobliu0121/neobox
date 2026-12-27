@@ -619,17 +619,39 @@ export default function AudioEqPage() {
     loadData();
   }, [loadData]);
 
-  // 定时刷新引擎状态
+  // 定时刷新引擎状态（纯 UI 状态展示）：页面不可见时注销定时器，恢复可见后重新计时。
+  // 这里不用 useVisibleInterval：loadData() 在挂载时已经拉过一次引擎状态（Promise.all），
+  // useVisibleInterval 的「立即执行一次」会在挂载瞬间重复发同一条 IPC。
   useEffect(() => {
-    const interval = setInterval(async () => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const poll = async () => {
       try {
         const status = await invoke<EngineStatus>("get_eq_engine_status");
         setEngineStatus(status);
-      } catch (e) {
+      } catch {
         // ignore
       }
-    }, 3000);
-    return () => clearInterval(interval);
+    };
+    const start = () => {
+      stop();
+      timer = setInterval(() => void poll(), 3000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stop();
+    };
   }, []);
 
   // 注入主题色滚动条

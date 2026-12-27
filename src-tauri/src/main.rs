@@ -61,7 +61,11 @@ fn main() {
 
 /// 命令行参数里是否带 `.nbmusic` / `.mka` 文件。
 /// 这类启动走纯播放器模式，跳过 UAC，避免听歌也要管理员授权。
+///
+/// 注意：启动已改为不再自动提权（见 `main`），该判断暂未接入启动流程；
+/// 保留以便后续恢复「音乐文件启动跳过提权」逻辑。
 #[cfg(windows)]
+#[allow(dead_code)]
 fn is_music_file_launch() -> bool {
     std::env::args_os().skip(1).any(|arg| {
         std::path::Path::new(&arg)

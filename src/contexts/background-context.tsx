@@ -419,27 +419,32 @@ export function BackgroundProvider({ children }: { children: ReactNode }) {
   // 预设壁纸轮播定时器
   // 轮播是临时展示，用内部 setActivePresetIndex（不持久化），
   // 避免每 10 秒写一次磁盘；用户手动切换预设时才走 setActivePresetIndexPersist 持久化。
-  const carouselTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
+  // 窗口最小化/隐藏到托盘时直接注销定时器（旧实现只在回调里 return，仍会每 10s 唤醒一次），
+  // 恢复可见后重新计时；这里不用 useVisibleInterval，避免恢复瞬间立刻切走当前壁纸。
   useEffect(() => {
-    if (backgroundMode === "preset" && carouselEnabled) {
-      carouselTimerRef.current = setInterval(() => {
-        // 窗口最小化/隐藏到托盘时暂停轮播，降低后台 CPU 占用
-        if (document.hidden) return;
+    if (backgroundMode !== "preset" || !carouselEnabled) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const start = () => {
+      stop();
+      timer = setInterval(() => {
         setActivePresetIndex((prev) => (prev + 1) % PRESET_BACKGROUNDS.length);
       }, 10000);
-    } else {
-      if (carouselTimerRef.current) {
-        clearInterval(carouselTimerRef.current);
-        carouselTimerRef.current = null;
-      }
-    }
-
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      if (carouselTimerRef.current) {
-        clearInterval(carouselTimerRef.current);
-        carouselTimerRef.current = null;
-      }
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stop();
     };
   }, [backgroundMode, carouselEnabled]);
 

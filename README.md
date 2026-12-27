@@ -24,7 +24,7 @@
   <img src="https://img.shields.io/badge/i18n-zh%20%2F%20zh--TW%20%2F%20en-4B8BD6?style=flat-square" alt="i18n">
 </p>
 
-> 当前版本：**v1.5.0-pre2** · 作者：**Bobliu** · 基于 [NexBox](https://github.com/MuLiuSaMa/NexBox) 定制维护
+> 当前版本：**v1.5.0** · 作者：**Bobliu** · 基于 [NexBox](https://github.com/MuLiuSaMa/NexBox) 定制维护
 
 NeoBox 是一个基于 **Tauri 2 + React 19** 的 Windows 桌面工具箱。所有功能均在本地运行，把常用的系统监控、维护和桌面增强能力整合到一个轻量界面里，不依赖云端账号。
 
@@ -129,7 +129,7 @@ cargo build --release --features custom-protocol
 
 ```powershell
 npm run build:portable
-# 输出：artifacts\NeoBox-<version>-portable\
+# 输出：artifacts\NeoBox-<version>-portable\ 与 artifacts\NeoBox-<version>-portable.zip
 ```
 
 > Windows GNU 工具链下，源码路径与 `CARGO_HOME` 建议使用纯 ASCII 目录（例如 `C:\nexbox-src`、`C:\cargo-home`），否则 `windres` / `ring` 可能因中文路径失败。

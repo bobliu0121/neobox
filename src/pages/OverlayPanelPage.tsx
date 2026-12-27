@@ -342,15 +342,20 @@ export default function OverlayPanelPage() {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
 
     listen<void>("overlay-status-changed", () => {
+      if (disposed) return;
       loadStatus();
     }).then((fn) => {
-      unlisten = fn;
+      // listen 可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
+      if (disposed) fn();
+      else unlisten = fn;
     });
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);

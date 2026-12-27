@@ -190,16 +190,21 @@ export default function DesktopLyricsPage() {
 
   // 监听 Rust 鼠标钩子发出的解锁事件（命中内嵌解锁按钮区域时触发）
   useEffect(() => {
-    const setup = async () => {
-      const unlisten = await onUnlockBtnClicked(() => {
-        unlock();
-      });
-      return unlisten;
-    };
-
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    setup().then((fn) => { unlisten = fn; });
-    return () => { unlisten?.(); };
+    void onUnlockBtnClicked(() => {
+      if (!disposed) unlock();
+    })
+      .then((fn) => {
+        // 动态 import + listen 可能在 StrictMode cleanup 之后才 resolve：立刻注销避免残留监听器。
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

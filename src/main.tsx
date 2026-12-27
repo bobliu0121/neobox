@@ -29,17 +29,29 @@ function Root() {
   const [musicOnly, setMusicOnly] = useState<boolean | null>(null);
 
   useEffect(() => {
+    let disposed = false;
     invoke<boolean>("is_music_only_mode")
-      .then((value) => setMusicOnly(!!value))
-      .catch(() => setMusicOnly(false));
+      .then((value) => {
+        if (!disposed) setMusicOnly(!!value);
+      })
+      .catch(() => {
+        if (!disposed) setMusicOnly(false);
+      });
+    return () => {
+      disposed = true;
+    };
   }, []);
 
   useEffect(() => {
     if (i18n.isInitialized) {
       setIsI18nReady(true);
-    } else {
-      i18n.on("initialized", () => setIsI18nReady(true));
+      return;
     }
+    const onInitialized = () => setIsI18nReady(true);
+    i18n.on("initialized", onInitialized);
+    return () => {
+      i18n.off("initialized", onInitialized);
+    };
   }, []);
 
   if (!isI18nReady || musicOnly === null) {

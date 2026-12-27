@@ -433,6 +433,14 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
     let sourceNode: MediaElementAudioSourceNode | null = null;
     let sp: ScriptProcessorNode | null = null;
     let mute: GainNode | null = null;
+    // 旁路建立成功或卸载后立即注销重试定时器：旧实现即使 sp 已创建，仍会每 800ms 空转唤醒一次。
+    let retryTimer: number | null = null;
+    const stopRetry = () => {
+      if (retryTimer !== null) {
+        window.clearInterval(retryTimer);
+        retryTimer = null;
+      }
+    };
 
     const trySetup = () => {
       if (disposed || sp) return;
@@ -476,6 +484,7 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
           sp = node;
           mute = g;
           engineRef.current = engine;
+          stopRetry();
           setSampleRate(ctx.sampleRate);
         } catch (e) {
           console.warn("[analysis] 接入分析用 ScriptProcessor 失败:", e);
@@ -484,10 +493,10 @@ function MusicAnalysisViewInner(props: MusicAnalysisViewProps) {
     };
 
     trySetup();
-    const iv = window.setInterval(trySetup, 800);
+    retryTimer = window.setInterval(trySetup, 800);
     return () => {
       disposed = true;
-      window.clearInterval(iv);
+      stopRetry();
       if (sp) {
         sp.onaudioprocess = null;
         try {

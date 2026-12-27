@@ -23,6 +23,20 @@ npm run build     # tsc 类型检查 + vite 生产构建，输出 dist/
 
 `npm run build:store` 使用 store 模式构建（`src/lib/build-flags.ts` 中的 `IS_STORE_BUILD` 会隐藏第三方软件获取入口）。商店版请使用该命令。
 
+### 压缩器：terser + target esnext
+
+生产构建固定使用 **terser** 压缩，并显式设置 `build.target: "esnext"`（见 `vite.config.ts`，`terser` 已在 `devDependencies` 中，`npm ci` 会自动安装）：
+
+- **为什么不用 esbuild 压缩**：esbuild 的 Node API 在输入超过 1MB 时，会先把内容写入 `%TEMP%` 下的临时文件再立即删除。部分 Windows 环境（安全软件实时扫描、`TEMP` 指向受限目录、非官方 Node 构建等）会在这里拒绝删除，构建在 `rendering chunks` 之后报 `remove ...: Access is denied` 而中断。terser 是纯 JS 实现的压缩器，压缩阶段不再依赖 esbuild 的临时文件。
+- **为什么是 esnext**：NeoBox 只运行在常青版 WebView2（Chromium）中，不需要把产物降级成旧语法；`target: "esnext"` 让 esbuild 不再对大于 1MB 的输出 chunk 做语法降级，避开同一类临时文件问题。
+- **应急开关仍然保留**：设置环境变量 `NEOBOX_NO_ESBUILD=1` 会完全关闭压缩（`minify: false`，仍为 `target: "esnext"`），产物更大但功能一致，仅在 terser 也无法运行时作为临时出包手段：
+
+  ```powershell
+  $env:NEOBOX_NO_ESBUILD = "1"; npm run build
+  ```
+
+  该开关只对当前终端会话生效；恢复正式压缩请关闭该变量或新开终端。
+
 ## 3. 传感器监视器
 
 ```bash
@@ -91,6 +105,31 @@ bash scripts/build-in-rust.sh build   # 完整构建
 原位置，只需把 `CARGO_TARGET_DIR` 指向 ASCII 目录即可绕开 `windres` / `dlltool` / `ar`
 三个工具的老问题。
 
+### ASCII 编译区（源码与 target 分离，可选）
+
+如果仓库位于含中文的路径，推荐准备一个纯 ASCII 编译区再构建。下面以 `C:\rust` 为示例占位，换成你自己的 ASCII 目录即可：
+
+| 用途 | 示例路径 | 对应设置 |
+| --- | --- | --- |
+| 编译区根目录 | `C:\rust` | `build-in-rust.sh` 的 `RUST_AREA`（默认 `/c/rust`） |
+| 源码工作区 | `C:\rust\work\neobox` | 仓库的完整 ASCII 副本 |
+| Rust target | `C:\rust\target` | `CARGO_TARGET_DIR` |
+| 依赖缓存 | `C:\cargo-home` | `CARGO_HOME`（首次使用会自动初始化并重新下载依赖） |
+
+1. 把仓库复制（或 `git clone`）到 ASCII 源码区，之后的命令都在该副本中执行，不要混用原仓库与副本的 `dist/`、`monitor/` 产物。
+2. 日常检查 / 测试：`bash scripts/build-in-rust.sh check`（或 `test`）。其 `build` 任务是带 `--features custom-protocol` 的 **debug** 构建，产物在 `<CARGO_TARGET_DIR>/debug/neobox.exe`，不生成 release，也不生成便携版。
+3. 发布便携版：先在源码区完成真实前端构建（`npm run build`），再执行：
+
+   ```powershell
+   $env:CARGO_TARGET_DIR = "C:\rust\target"
+   $env:CARGO_HOME = "C:\cargo-home"
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -SkipFrontend
+   ```
+
+   脚本会从 `CARGO_TARGET_DIR` 读取 `release\neobox.exe` 并生成第 5 节所述的目录与 zip。
+
+`scripts/sync-to-rust-area.sh` 是这种双目录布局的同步助手：它用强制复制把 `src/`、`src-tauri/src/`、`dist/` 同步到编译区，并核对自动提权已移除、提权卡片与新文案已进入前端产物等关键标记。脚本顶部的 `REPO` / `WORK` 是示例值，使用前请改为你的仓库路径与 ASCII 源码区路径；它只负责同步与核对，不会触发编译。
+
 > 注意：`npm run build` 若因 esbuild 在受限环境下无法删除临时文件而失败，
 > 该脚本会自动写入一个最小的 `dist/index.html` 占位——它只用于让 Tauri 的
 > `generate_context!` 通过编译校验，**不是可运行的前端产物**，发布前仍需真实构建。
@@ -109,22 +148,42 @@ npm run build:portable
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 ```
 
-脚本依次执行前端、监视器、Rust 构建，并把运行时文件归集到：
+脚本依次执行前端、监视器、Rust 构建，把运行时文件归集到便携目录，再默认打包成同名的 zip：
 
 ```text
-artifacts/NeoBox-<version>-portable/
-  neobox.exe
-  WebView2Loader.dll
-  monitor/                 # NeoBoxMonitor.exe 及其依赖
-  resources/               # src-tauri/resources
-  power-plans/
-  aq_registry/
-  aq_registry_restore/
+artifacts/
+  NeoBox-<version>-portable/        # 可直接运行的目录（内容与之前一致）
+    neobox.exe
+    WebView2Loader.dll
+    monitor/               # NeoBoxMonitor.exe 及其依赖
+    resources/             # src-tauri/resources
+    power-plans/
+    aq_registry/
+    aq_registry_restore/
+  NeoBox-<version>-portable.zip     # 由上面的目录打包，用于分发
 ```
+
+`<version>` 取自 `src-tauri/tauri.conf.json`。zip 的条目直接位于压缩包根目录（没有外层文件夹），以 `/` 分隔路径、文件名按 UTF-8 写入，与历史发布包 `artifacts/NeoBox-<version>-portable.zip` 的结构一致；解压到任意独立目录后，`neobox.exe` 与运行时资源位于同一层即可直接运行。
+
+zip 的写入方式（Windows PowerShell 5.1 自带 .NET `ZipArchive`，无需额外安装工具）：
+
+- 先写入与 zip 同目录的临时文件 `NeoBox-<version>-portable.zip.tmp-<PID>`，全部条目写完并关闭后才替换正式 zip，避免留下半成品。
+- 目标已存在（例如上一轮同名旧包）时用 `File.Replace` 做原子替换，成功后再清理备份；目标不存在时用同卷 `File.Move` 落位。其它版本的历史 zip 不会被触碰。
+- 打包失败（例如某个资源文件被占用）会清理临时文件，已有旧 zip 保持不变，脚本以错误退出。
+- 成功结束时打印输出目录、文件数与总大小，以及 zip 路径与大小。
 
 `tauri.conf.json` 中 `bundle.active=false`，因此普通 `cargo build` 不会生成安装包，也不会自动把外部资源放到 exe 旁边；便携脚本负责这一步。
 
-可用参数：`-SkipFrontend`、`-SkipMonitor`、`-OutputRoot <目录>`。
+可用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `-SkipFrontend` | 跳过 `npm run build`，复用已有 `dist/` |
+| `-SkipMonitor` | 跳过 `dotnet build`，复用已有监视器产物 |
+| `-SkipZip` | 只生成便携目录，不生成也不更新 zip（已有 zip 原样保留） |
+| `-OutputRoot <目录>` | 指定输出根目录，默认为仓库下的 `artifacts/`；目录与 zip 都写在这里 |
+
+不传任何参数时行为与之前一致（前端 → 监视器 → Rust → 归集目录），只是最后额外生成 zip。若只需要目录、或 zip 正被其它程序占用时，可加 `-SkipZip`。
 
 ## 6. 常见问题
 
@@ -135,6 +194,8 @@ artifacts/NeoBox-<version>-portable/
 | `ring` 构建失败、`ar` 找不到 `.o` | `CARGO_HOME` 含非 ASCII 路径，改用 ASCII 目录或 MSVC |
 | 无硬件温度/风扇数据 | 未构建或未放置 `NeoBoxMonitor.exe`，检查第 3 节目的查找路径 |
 | 前端 lint 失败 | 先 `npm ci`，确保使用仓库内的 ESLint 9 + typescript-eslint 配置 |
+| 前端构建在 `rendering chunks` 后报 `remove ...: Access is denied` | esbuild 删除 `%TEMP%` 临时文件被拒；确认使用当前 `vite.config.ts`（terser 压缩），应急可设 `NEOBOX_NO_ESBUILD=1` 关闭压缩，见第 2 节 |
+| 便携版 zip 生成失败、提示文件被占用 | 关闭正在读取该 zip 或目录内文件的程序（解压工具、杀软扫描等）后重试；旧 zip 在替换成功前保持原样，也可用 `-SkipZip` 只出目录 |
 
 ## 7. CI
 

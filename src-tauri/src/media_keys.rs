@@ -59,11 +59,19 @@ mod imp {
     const ID_NEXT: i32 = 0x12;
     const ID_STOP: i32 = 0x13;
     // WM_APPCOMMAND 的媒体命令 id
+    // 以下命令表与子类化兜底链路配套保留：apply() 默认不安装子类化（替换
+    // WndProc 会破坏 WebView2 输入法切换），保留实现以便需要时恢复。
+    #[allow(dead_code)]
     const CMD_MEDIA_NEXTTRACK: i32 = 11;
+    #[allow(dead_code)]
     const CMD_MEDIA_PREVIOUS: i32 = 12;
+    #[allow(dead_code)]
     const CMD_MEDIA_STOP: i32 = 13;
+    #[allow(dead_code)]
     const CMD_MEDIA_PLAY_PAUSE: i32 = 14;
+    #[allow(dead_code)]
     const CMD_MEDIA_PLAY: i32 = 46;
+    #[allow(dead_code)]
     const CMD_MEDIA_PAUSE: i32 = 47;
 
     // RegisterHotKey 热键注册表
@@ -108,6 +116,9 @@ mod imp {
     }
 
     /// 常驻子类化主窗口（幂等）：拦截冒泡上来的 WM_APPCOMMAND 媒体命令
+    ///
+    /// 当前默认不调用（见 `apply` 注释：会破坏输入法 Shift 切换），保留实现备用。
+    #[allow(dead_code)]
     fn install_main_subclass(app: &AppHandle) {
         if MAIN_HWND.lock().unwrap().is_some() {
             return;
@@ -268,6 +279,7 @@ mod imp {
     }
 
     /// 主窗口子类化窗口过程：拦截 WM_APPCOMMAND 媒体命令 → 转发并吞掉
+    #[allow(dead_code)]
     unsafe extern "system" fn wnd_proc(
         hwnd: windows_sys::Win32::Foundation::HWND,
         msg: u32,
@@ -328,6 +340,7 @@ mod imp {
     }
 
     /// 从 WM_APPCOMMAND 的 lParam 解析媒体命令 → 动作
+    #[allow(dead_code)]
     fn appcommand_action(lparam: isize) -> Option<&'static str> {
         // cmd = HIWORD(lParam) & ~FAPPCOMMAND_MASK(0x8000)
         let cmd = (((lparam >> 16) & 0xFFFF) as i32) & 0x7FFF;
