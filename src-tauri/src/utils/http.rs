@@ -175,3 +175,54 @@ pub fn download_client() -> &'static reqwest::Client {
             })
     })
 }
+
+/// 阻塞式请求客户端缓存（`reqwest::blocking::Client` 专用）。
+///
+/// 为什么单独缓存：`reqwest::blocking::Client` 每次 `build()` 都会
+/// spawn 一个内部 tokio 运行时线程（以及连接池/TLS 配置），drop 时再回收该线程。
+/// 封面下载、网络时间同步等调用每次请求都新建 Client，等于每张封面都白付一次
+/// 线程创建/销毁与 TLS 初始化；缓存后同一组 (超时, UA) 复用同一实例与连接池。
+///
+/// 语义与原逐次构建保持一致：
+/// - 超时与 UA 都是缓存键的一部分，不同配置互不串用；
+/// - `user_agent = None` 时不设置 UA（reqwest 默认不发 UA），
+///   `Some(ua)` 时把 UA 设为客户端默认请求头（调用方仍可逐请求覆盖）；
+/// - 原调用方超时是硬上限，这里保留相同语义（不放大、不缩小）；
+/// - 不主动加 `connect_timeout` 等其它限制，避免改变原有失败时机。
+///
+/// 仅适用于同步上下文：`reqwest::blocking` 不能在 async 运行时线程内使用
+/// （会 panic），调用方需保持原有调用位置。
+pub fn blocking_client(
+    timeout_secs: u64,
+    user_agent: Option<&str>,
+) -> Option<&'static reqwest::blocking::Client> {
+    type Key = (u64, Option<String>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static reqwest::blocking::Client>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key: Key = (timeout_secs, user_agent.map(|s| s.to_string()));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(client) = guard.get(&key) {
+            return Some(*client);
+        }
+    }
+
+    // 慢路径：构建失败（TLS 后端初始化失败等）返回 None，由调用方按原有方式降级。
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    let built = match builder.build() {
+        Ok(client) => client,
+        Err(e) => {
+            log::warn!("[http] 阻塞客户端构建失败(timeout={timeout_secs}s): {e}");
+            return None;
+        }
+    };
+    let leaked: &'static reqwest::blocking::Client = Box::leak(Box::new(built));
+    if let Ok(mut guard) = cache.lock() {
+        return Some(*guard.entry(key).or_insert(leaked));
+    }
+    Some(leaked)
+}

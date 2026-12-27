@@ -1,10 +1,12 @@
 import { Box, Text, Flex, HStack, VStack } from "@chakra-ui/react";
+import { useLocation } from "react-router-dom";
 import { useAdaptiveTextColor } from "@/hooks/use-adaptive-text-color";
 import { useTranslation } from "react-i18next";
 import { TodayPopularity, useTodayPopularityEnabled } from "@/components/TodayPopularity";
 import { AnnouncementCard, useAnnouncementEnabled } from "@/components/AnnouncementCard";
 import { RandomQuote, useRandomQuoteEnabled } from "@/components/RandomQuote";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import HardwareModelCard from "@/components/HardwareModelCard";
 import RandomImageCard, { useRandomImageEnabled } from "@/components/RandomImageCard";
 import { FeedbackCard, useFeedbackEnabled } from "@/components/QqFeedbackCards";
@@ -32,16 +34,18 @@ function splitEmojiBlock(text: string): { main: string; emoji: string } {
 
 export default function HomePage() {
   const { t } = useTranslation();
-  const adaptiveTextColor = useAdaptiveTextColor();
+  const { pathname } = useLocation();
+  // 主页常驻挂载（离开 "/" 只 display:none）：路由不在主页时停掉动态背景亮度采样。
+  const adaptiveTextColor = useAdaptiveTextColor(pathname === "/");
   const [greetingText, setGreetingText] = useState("");
   const usernameRef = useRef("");
   const [homeHardwareModelEnabled, setHomeHardwareModelEnabled] = useState(true);
   const [homeCardsReady, setHomeCardsReady] = useState(false);
 
-  const computeGreeting = () => {
+  const computeGreeting = useCallback(() => {
     if (rollEasterEgg()) return EASTER_EGG_TEXT;
     return getGreeting(new Date(), usernameRef.current).text;
-  };
+  }, []);
 
   // 两个本地主页开关全部加载完成后才渲染卡片区域，避免默认值导致的闪烁
   const homeCardsReadyRef = useRef(0);
@@ -52,6 +56,7 @@ export default function HomePage() {
 
   // 获取用户名：优先使用自定义标题用户名，留空时回退到系统用户名
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const custom = await store.get<string>("neobox_home_username");
@@ -68,6 +73,7 @@ export default function HomePage() {
       } catch {
         usernameRef.current = "";
       }
+      if (cancelled) return;
       setGreetingText(computeGreeting());
     })();
 
@@ -84,20 +90,22 @@ export default function HomePage() {
         } catch {
           usernameRef.current = "";
         }
+        if (cancelled) return;
         setGreetingText(computeGreeting());
       })();
     };
 
     window.addEventListener("home-username-setting-changed", handleUsernameChange);
-    return () => window.removeEventListener("home-username-setting-changed", handleUsernameChange);
-  }, []);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("home-username-setting-changed", handleUsernameChange);
+    };
+  }, [computeGreeting]);
 
-  // 每分钟刷新一次，跨时段自动切换问候
-  useEffect(() => {
-    const timer = setInterval(() => setGreetingText(computeGreeting()), 60000);
-    setGreetingText(computeGreeting());
-    return () => clearInterval(timer);
-  }, []);
+  // 每分钟刷新一次，跨时段自动切换问候。
+  // 主页常驻挂载（路由切换只 display:none）：路由不在主页或窗口不可见时停表，
+  // 回到主页/恢复可见立即刷新一次，避免隐藏期间每分钟空转 setState。
+  useVisibleInterval(() => setGreetingText(computeGreeting()), 60000, pathname === "/");
 
   const {
     enabled: todayPopularityEnabled,

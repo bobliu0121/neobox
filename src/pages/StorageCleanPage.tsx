@@ -1032,14 +1032,20 @@ export default function StorageCleanPage() {
 
   // 监听规则库更新进度事件
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     const setup = async () => {
-      unlisten = await listen<{ message: string }>("winapp2-update:progress", (event) => {
+      const off = await listen<{ message: string }>("winapp2-update:progress", (event) => {
+        if (disposed) return;
         setRuleUpdateMsg(event.payload.message);
       });
+      // listen 可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
+      if (disposed) off();
+      else unlisten = off;
     };
-    setup();
+    void setup().catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

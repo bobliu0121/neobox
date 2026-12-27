@@ -326,6 +326,8 @@ struct PlayUrlData {
     accept_description: Vec<String>,
     dash: Option<Dash>,
     /// 老接口的单文件形式（低清/部分视频才有）
+    /// 保留完整反序列化结构：接口仍会下发该字段，当前只使用 DASH 分支
+    #[allow(dead_code)]
     durl: Option<Vec<Durl>>,
 }
 
@@ -350,6 +352,8 @@ struct DashVideo {
 
 #[derive(Deserialize, Clone)]
 struct DashAudio {
+    /// 音频流 id 随 DASH 响应保留，选流只按 bandwidth / base_url 决策
+    #[allow(dead_code)]
     id: i64,
     base_url: Option<String>,
     backup_url: Option<Vec<String>>,
@@ -358,7 +362,10 @@ struct DashAudio {
 
 #[derive(Deserialize, Clone)]
 struct Durl {
+    /// 兼容字段：老接口（durl）仍会返回，当前下载只走 DASH
+    #[allow(dead_code)]
     url: Option<String>,
+    #[allow(dead_code)]
     backup_url: Option<Vec<String>>,
 }
 
@@ -403,7 +410,7 @@ fn qn_label(qn: i64) -> &'static str {
 /// 关键点：`accept_quality` 会虚报（未登录时声称到 1080P+），
 /// 必须以 DASH 里真实存在的 `video[].id` 为准做交集，
 /// 否则用户选了 1080P 却下到 480P，或直接下载失败。
-pub async fn fetch_play_info(
+async fn fetch_play_info(
     bvid: &str,
     cid: i64,
     cookie: Option<&str>,
@@ -1206,6 +1213,8 @@ fn collect_urls(base: Option<&str>, backups: Option<&[String]>) -> Vec<String> {
 ///
 /// 切分依据：遇到 `00 00 00 01` / `00 00 01` 起始码即开新帧。
 /// Mp4Muxer 要求逐个样本写入，因此必须切分。
+/// 保留：Annex-B 拆帧工具（当前由 MP4 样本表路径替代，供排查/后续复用）
+#[allow(dead_code)]
 fn split_h264_frames(annexb: &[u8]) -> Vec<Vec<u8>> {
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -1244,6 +1253,8 @@ fn split_h264_frames(annexb: &[u8]) -> Vec<Vec<u8>> {
 /// 逐段拼出连续数据，但拼接后丢失了边界 —— 这里用 ADTS 头识别帧边界；
 /// 若数据无 ADTS 头（裸 AAC），则整体作为一帧交给 Muxer（MP4 允许大 sample，
 /// 只是时间戳粒度变粗，仍可播放）。
+/// 保留：ADTS 拆帧工具（当前由 MP4 样本表路径替代，供排查/后续复用）
+#[allow(dead_code)]
 fn split_aac_frames(raw: &[u8]) -> Vec<Vec<u8>> {
     // 先判断是否为 ADTS 流
     let looks_adts = raw.len() > 7 && raw[0] == 0xFF && (raw[1] & 0xF0) == 0xF0;
@@ -1334,8 +1345,12 @@ struct QrPollResp {
 
 #[derive(Deserialize)]
 struct QrPollData {
+    /// 以下三项为接口完整响应字段（登录成功时下发），当前只消费 code / message
+    #[allow(dead_code)]
     url: Option<String>,
+    #[allow(dead_code)]
     refresh_token: Option<String>,
+    #[allow(dead_code)]
     timestamp: Option<i64>,
     /// 接口自身的状态码：0 成功 / 86101 未扫码 / 86090 已扫码未确认 / 86038 已失效
     code: i64,

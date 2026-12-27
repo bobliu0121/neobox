@@ -1460,7 +1460,7 @@ export function DynamicIslandHost() {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     (async () => {
-      unlisten = await listen<ExternalPlayback | null>("external-player:state", (event) => {
+      const off = await listen<ExternalPlayback | null>("external-player:state", (event) => {
         const p = event.payload;
         if (disposed) return;
         if (p && p.track) {
@@ -1479,6 +1479,12 @@ export function DynamicIslandHost() {
           });
         }
       });
+      // listen 可能在卸载/StrictMode cleanup 之后才 resolve，此时立刻注销避免残留监听器。
+      if (disposed) {
+        off();
+        return;
+      }
+      unlisten = off;
     })();
     return () => {
       disposed = true;

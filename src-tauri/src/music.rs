@@ -255,10 +255,8 @@ fn link_cover_to_cache(raw_path: &str, id: &str, cache_dir: &Path) -> Option<Str
         "https://music.163.com/"
     };
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .ok()?;
+    // 复用共享阻塞客户端（8s 超时，不设客户端默认 UA，逐请求保留原来的精简 UA）
+    let client = crate::utils::http::blocking_client(8, None)?;
     let resp = client
         .get(&target)
         .header("User-Agent", "Mozilla/5.0")

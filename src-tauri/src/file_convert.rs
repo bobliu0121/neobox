@@ -15,7 +15,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MFTranscodeContainerType_ADTS, MFTranscodeContainerType_MPEG4,
+    MFTranscodeContainerType_ADTS,
     MF_TRANSCODE_CONTAINERTYPE,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -29,26 +29,6 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-/// 当前进程提交内存字节数（用于写帧节流：SinkWriter 对异步编码器不节流，
-/// 会把未编码样本全部缓存进内存，需在缓存超阈值时暂停写入让编码器消化）
-fn current_private_bytes() -> u64 {
-    unsafe {
-        let handle = GetCurrentProcess();
-        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        if K32GetProcessMemoryInfo(handle, &mut pmc, size) != 0 {
-            pmc.PagefileUsage as u64
-        } else {
-            0
-        }
-    }
-}
-
 /// 图片格式转换：按目标格式解码并重新编码
 #[tauri::command]
 pub async fn convert_image(
@@ -1051,11 +1031,8 @@ fn change_audio_speed_mf(input: &str, output: &str, speed: f64) -> Result<Option
                 ));
             }
 
-            // 输出采样率保持不变
-            let new_sample_rate = sample_rate;
-
+            // 输出采样率保持不变（直接把 sample_rate 交给编码器）
             // 6. 按抽样映射编码为 AAC 并写入 MP4（内存仅占单块缓冲，不复制整份采样）
-            let samples_per_frame = channels as usize;
             write_audio_aac_mp4(
                 output,
                 &all_samples,
@@ -1135,11 +1112,6 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
             // MF_MT_FRAME_RATE 打包约定：高 32 位 = 分子，低 32 位 = 分母
             let fps_num = (frame_rate >> 32) as u32;
             let fps_den = (frame_rate & 0xFFFF_FFFF) as u32;
-            let fps = if fps_num > 0 && fps_den > 0 {
-                fps_num as f64 / fps_den as f64
-            } else {
-                30.0
-            };
             // NV12 紧凑帧大小（用于推算 stride）
             let frame_bytes = (vw as usize) * (vh as usize) * 3 / 2;
 
@@ -1275,7 +1247,6 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
             }
             let mut sample_rate: u32 = 44100;
             let mut channels: u32 = 2;
-            let mut pcm_out = None;
             let mut all_samples: Vec<i16> = Vec::new();
             if has_audio {
                 let audio_input_w = wide(input);
@@ -1316,7 +1287,6 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                 if bits != 16 {
                     return Err(format!("仅支持 16-bit PCM 音频，当前位深: {}", bits));
                 }
-                pcm_out = Some(pcm_type);
                 loop {
                     let mut flags: u32 = 0;
                     let mut ts: i64 = 0;
@@ -1435,7 +1405,7 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                     Err(_) => break,
                 }
             }
-            let mut out_type = chosen.ok_or("系统缺少 H.264 编码器输出类型")?;
+            let out_type = chosen.ok_or("系统缺少 H.264 编码器输出类型")?;
             out_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
                 .map_err(|e| format!("设置画面尺寸失败: {e}"))?;
@@ -1463,7 +1433,7 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
 
             // 9. AAC 音频编码器（系统自带 MF AAC encoder MFT；不再使用 Dolby AC-3）
             let mut aac_enc: Option<IMFTransform> = None;
-            let mut audio_active = has_audio;
+            let audio_active = has_audio;
             if audio_active {
                 aac_enc = Some(create_aac_encoder(sample_rate, channels)?);
             }
@@ -1604,7 +1574,7 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                         .AddBuffer(&obuf)
                         .map_err(|e| format!("添加输出缓冲区失败: {e}"))?;
                     let events = MFCreateCollection().map_err(|e| format!("创建事件集合失败: {e}"))?;
-                    let mut data = MFT_OUTPUT_DATA_BUFFER {
+                    let data = MFT_OUTPUT_DATA_BUFFER {
                         dwStreamID: 0,
                         pSample: std::mem::ManuallyDrop::new(Some(out_sample)),
                         dwStatus: 0,
@@ -1655,7 +1625,7 @@ fn process_video_media(input: &str, output: &str, op: MediaOp) -> Result<Option<
                     .AddBuffer(&obuf)
                     .map_err(|e| format!("添加输出缓冲区失败: {e}"))?;
                 let events = MFCreateCollection().map_err(|e| format!("创建事件集合失败: {e}"))?;
-                let mut data = MFT_OUTPUT_DATA_BUFFER {
+                let data = MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(Some(out_sample)),
                     dwStatus: 0,
@@ -1796,7 +1766,7 @@ fn create_aac_encoder(sample_rate: u32, channels: u32) -> Result<IMFTransform, S
                 Err(_) => break,
             }
         }
-        let mut a_out = a_chosen.ok_or("系统缺少 AAC 音频编码器输出类型")?;
+        let a_out = a_chosen.ok_or("系统缺少 AAC 音频编码器输出类型")?;
         a_out
             .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
             .map_err(|e| format!("设置采样率失败: {e}"))?;
@@ -1808,7 +1778,7 @@ fn create_aac_encoder(sample_rate: u32, channels: u32) -> Result<IMFTransform, S
         aenc
             .SetOutputType(0, &a_out, 0)
             .map_err(|e| format!("设置音频编码器输出失败: {e}"))?;
-        let mut pcm_in = MFCreateMediaType().map_err(|e| format!("创建媒体类型失败: {e}"))?;
+        let pcm_in = MFCreateMediaType().map_err(|e| format!("创建媒体类型失败: {e}"))?;
         pcm_in
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
             .map_err(|e| format!("设置媒体类型失败: {e}"))?;
@@ -1915,7 +1885,7 @@ fn encode_audio_aac_loop(
                     .AddBuffer(&obuf)
                     .map_err(|e| format!("添加音频输出缓冲区失败: {e}"))?;
                 let events = MFCreateCollection().map_err(|e| format!("创建事件集合失败: {e}"))?;
-                let mut data = MFT_OUTPUT_DATA_BUFFER {
+                let data = MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(Some(out_sample)),
                     dwStatus: 0,
@@ -1965,7 +1935,7 @@ fn encode_audio_aac_loop(
                 .AddBuffer(&obuf)
                 .map_err(|e| format!("添加音频输出缓冲区失败: {e}"))?;
             let events = MFCreateCollection().map_err(|e| format!("创建事件集合失败: {e}"))?;
-            let mut data = MFT_OUTPUT_DATA_BUFFER {
+            let data = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
                 pSample: std::mem::ManuallyDrop::new(Some(out_sample)),
                 dwStatus: 0,
@@ -2119,7 +2089,7 @@ impl Mp4Muxer {
         has_audio: bool,
         a_cfg: Vec<u8>,
     ) -> Result<Self, String> {
-        let mut file = std::fs::File::create(path).map_err(|e| format!("创建输出文件失败: {e}"))?;
+        let file = std::fs::File::create(path).map_err(|e| format!("创建输出文件失败: {e}"))?;
         let mut m = Mp4Muxer {
             file,
             vw,
@@ -2742,29 +2712,27 @@ fn write_audio_aac_mp4(
     target_frame_count: usize,
     pick: impl Fn(usize) -> usize,
 ) -> Result<(), String> {
-    unsafe {
-        let aenc = create_aac_encoder(sample_rate, channels)?;
-        let mut mux = Mp4Muxer::new(
-            output,
-            0,
-            0,
-            0,
-            0,
-            sample_rate,
-            channels,
-            true,
-            aac_asc(sample_rate, channels),
-        )
-        .map_err(|e| format!("创建输出文件失败: {e}"))?;
-        encode_audio_aac_loop(
-            &aenc,
-            &mut mux,
-            all_samples,
-            channels,
-            sample_rate,
-            target_frame_count,
-            &pick,
-        )?;
-        mux.finish().map_err(|e| format!("写入输出文件失败: {e}"))
-    }
+    let aenc = create_aac_encoder(sample_rate, channels)?;
+    let mut mux = Mp4Muxer::new(
+        output,
+        0,
+        0,
+        0,
+        0,
+        sample_rate,
+        channels,
+        true,
+        aac_asc(sample_rate, channels),
+    )
+    .map_err(|e| format!("创建输出文件失败: {e}"))?;
+    encode_audio_aac_loop(
+        &aenc,
+        &mut mux,
+        all_samples,
+        channels,
+        sample_rate,
+        target_frame_count,
+        &pick,
+    )?;
+    mux.finish().map_err(|e| format!("写入输出文件失败: {e}"))
 }

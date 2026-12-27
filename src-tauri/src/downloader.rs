@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use futures_util::StreamExt;
-use reqwest::Client;
 use tauri::{Window, Emitter, AppHandle};
 
 #[derive(Clone, serde::Serialize)]
@@ -285,7 +284,9 @@ pub async fn download_file(
     file_name: String,
     window: Window,
 ) -> Result<String, String> {
-    let client = Client::new();
+    // 更新包下载可能持续数分钟：复用共享的流式下载客户端（仅连接超时，无整体超时，
+    // 与原先 Client::new() 的无总超时语义一致），避免每次更新都新建连接池/TLS 配置。
+    let client = crate::utils::http::download_client();
     let url = normalize_gitcode_url(&url);
     let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
 

@@ -101,11 +101,20 @@ export default function RuntimeRepairPage() {
   const borderColor = useColorModeValue("gray.200", "rgba(255,255,255,0.16)");
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<RepairProgress>("runtime-repair-progress", (event) => {
+      if (disposed) return;
       setProgress(event.payload);
-    }).then((handler) => { unlisten = handler; });
-    return () => unlisten?.();
+    }).then((handler) => {
+      // listen 可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
+      if (disposed) handler();
+      else unlisten = handler;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const refreshStatuses = async () => {

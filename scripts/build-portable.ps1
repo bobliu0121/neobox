@@ -1,14 +1,15 @@
 ﻿# ============================================================
 # NeoBox 便携版构建脚本
 # 用途：一条命令完成 前端 -> 传感器监视器 -> Rust release -> 资源归集
-# 产物：artifacts\NeoBox-<version>-portable\
+# 产物：artifacts\NeoBox-<version>-portable\ 与 artifacts\NeoBox-<version>-portable.zip
 # 说明：tauri.conf.json 的 bundle.active=false，默认 cargo build 不会生成安装包，
-#       因此这里按运行时约定把 exe 与外部资源放到同一目录。
+#       因此这里按运行时约定把 exe 与外部资源放到同一目录，并打成便于分发的 zip。
 # ============================================================
 param(
     [string]$OutputRoot = "",
     [switch]$SkipFrontend,
-    [switch]$SkipMonitor
+    [switch]$SkipMonitor,
+    [switch]$SkipZip
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,6 +48,7 @@ if ($Root -match '[^\x00-\x7F]') {
 # Windows PowerShell 5.1 默认按 ANSI 读取文件，tauri.conf.json 含中文标题，必须显式 UTF-8
 $version = (Get-Content (Join-Path $Root "src-tauri\tauri.conf.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
 $stage = Join-Path $OutputRoot "NeoBox-$version-portable"
+$zipPath = Join-Path $OutputRoot "NeoBox-$version-portable.zip"
 
 if (-not $SkipFrontend) {
     Invoke-Step "构建前端 (tsc + vite)" {
@@ -111,8 +113,61 @@ foreach ($item in $resourceCopies) {
     Copy-Item (Join-Path $source "*") $target -Recurse -Force
 }
 
+if (-not $SkipZip) {
+    Write-Host "`n=== 打包便携版 zip ===" -ForegroundColor Cyan
+    # Windows PowerShell 5.1 不自带 ZipFile，需要显式加载程序集
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $zipPrefix = $OutputRoot.TrimEnd('\') + '\'
+    if (-not $zipPath.StartsWith($zipPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝写入非输出目录路径：$zipPath"
+    }
+    # 临时文件与 zip 同目录，保证替换是同一卷上的原子重命名；
+    # 不要用 GetTempFileName（它会预先创建并占住文件，CreateNew 会失败）
+    $tmpZip = "$zipPath.tmp-$PID"
+    $bakZip = "$zipPath.bak-$PID"
+    if ([System.IO.File]::Exists($tmpZip)) { [System.IO.File]::Delete($tmpZip) }
+    try {
+        # 手工写条目：ZipFile.CreateFromDirectory 会写入反斜杠路径。
+        # 历史发布包条目直接位于 zip 根目录、以正斜杠分隔，这里保持一致。
+        $zipStream = [System.IO.File]::Open($tmpZip, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $archive = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+                $stagePrefix = $stage.TrimEnd('\') + '\'
+                $files = Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName
+                foreach ($file in $files) {
+                    $entryName = $file.FullName.Substring($stagePrefix.Length).Replace('\', '/')
+                    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                }
+            } finally {
+                # Dispose 会写入 zip 中央目录并关闭底层文件流
+                $archive.Dispose()
+            }
+        } finally {
+            $zipStream.Dispose()
+        }
+
+        if ([System.IO.File]::Exists($zipPath)) {
+            # 覆盖旧包：由系统原子替换，成功后再删除备份；失败时原 zip 保持不变
+            [System.IO.File]::Replace($tmpZip, $zipPath, $bakZip)
+            [System.IO.File]::Delete($bakZip)
+        } else {
+            [System.IO.File]::Move($tmpZip, $zipPath)
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmpZip)) { [System.IO.File]::Delete($tmpZip) }
+    }
+}
+
 $stats = Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum
 Write-Host "`n=== 构建完成 ===" -ForegroundColor Green
 Write-Host "输出目录：$stage"
 Write-Host ("文件数：{0}，总大小：{1:N1} MB" -f $stats.Count, ($stats.Sum / 1MB))
 Write-Host "主程序：$stage\neobox.exe"
+if (-not $SkipZip) {
+    $zipInfo = Get-Item -LiteralPath $zipPath
+    Write-Host "便携版压缩包：$zipPath"
+    Write-Host ("压缩包大小：{0:N1} MB ({1:N0} 字节)" -f ($zipInfo.Length / 1MB), $zipInfo.Length)
+}

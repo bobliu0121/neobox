@@ -379,6 +379,9 @@ mod imp {
     }
 
     /// 下载网络封面（带防盗链 Referer，按域名判断；QQ 封面含 y.qq.com/qpic.cn/gtimg.cn）
+    ///
+    /// 使用共享的阻塞客户端缓存（15s 超时 + 固定 UA）：切歌时不再每张封面
+    /// 新建/销毁一个 reqwest 阻塞运行时线程，同时复用连接池。
     fn download_cover(cover: &str) -> Option<Vec<u8>> {
         let referer = if cover.contains("qq.com")
             || cover.contains("qpic.cn")
@@ -392,13 +395,10 @@ mod imp {
         } else {
             "https://music.163.com/"
         };
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("[SMTC] 构建封面下载客户端失败: {e}");
+        let client = match crate::utils::http::blocking_client(15, Some(UA)) {
+            Some(c) => c,
+            None => {
+                log::warn!("[SMTC] 构建封面下载客户端失败");
                 return None;
             }
         };
@@ -471,8 +471,26 @@ mod imp {
         updater: &SystemMediaTransportControlsDisplayUpdater,
         bytes: &[u8],
     ) -> Result<(), String> {
+        // 原子替换：先写同目录唯一临时文件再 rename 覆盖固定名。
+        // 旧实现直接覆盖固定文件：WinRT 正异步读取/持有旧缩略图时，
+        // 写入可能共享冲突失败，或把半截文件暴露给系统浮层。
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join("neobox_smtc_cover.jpg");
-        std::fs::write(&path, bytes).map_err(|e| format!("写临时封面文件失败: {e}"))?;
+        let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "neobox_smtc_cover.{}.{}.tmp",
+            std::process::id(),
+            nonce
+        ));
+        if let Err(e) = std::fs::write(&tmp, bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写临时封面文件失败: {e}"));
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            // 目标文件仍被系统占用（不允许替换）时退回直接写入，保持原有可用性
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, bytes).map_err(|e| format!("写临时封面文件失败: {e}"))?;
+        }
         let path_str = path.to_string_lossy().to_string();
         let h = windows::core::HSTRING::from(path_str);
         let file = StorageFile::GetFileFromPathAsync(&h)

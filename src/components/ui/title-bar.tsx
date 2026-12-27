@@ -212,18 +212,24 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
   // 同步窗口最大化状态（拖拽到屏幕边缘触发最大化时也能同步图标）
   useEffect(() => {
     const appWindow = getCurrentWindow();
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     (async () => {
       try {
         setIsMaximized(await appWindow.isMaximized());
-        unlisten = await appWindow.onResized(async () => {
+        const off = await appWindow.onResized(async () => {
+          if (disposed) return;
           setIsMaximized(await appWindow.isMaximized());
         });
+        // 注册可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
+        if (disposed) off();
+        else unlisten = off;
       } catch (error) {
         console.error("Failed to init maximize state:", error);
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

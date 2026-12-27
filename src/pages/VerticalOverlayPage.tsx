@@ -302,9 +302,11 @@ export default function VerticalOverlayPage() {
 
   // 监听窗口移动，拖动过程中实时保存位置（节流），保证不依赖 startDragging 结束后的捕获
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     (async () => {
-      unlisten = await win.onMoved(({ payload }) => {
+      const off = await win.onMoved(({ payload }) => {
+        if (disposed) return;
         movedPosRef.current = { x: payload.x, y: payload.y };
         const now = Date.now();
         if (now - lastSaveRef.current > 300) {
@@ -319,8 +321,12 @@ export default function VerticalOverlayPage() {
           if (pos) persistPosition(pos.x, pos.y);
         }, 200);
       });
+      // 注册可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
+      if (disposed) off();
+      else unlisten = off;
     })();
     return () => {
+      disposed = true;
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       unlisten?.();
     };
@@ -372,24 +378,38 @@ export default function VerticalOverlayPage() {
 
   // 监听硬件数据
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     (async () => {
-      unlisten = await listen<HardwareData>("vertical-overlay-data", (event) => {
+      const off = await listen<HardwareData>("vertical-overlay-data", (event) => {
+        if (disposed) return;
         setHardwareData(event.payload);
       });
+      if (disposed) off();
+      else unlisten = off;
     })();
-    return () => { unlisten?.(); };
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // 监听设置更新
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     (async () => {
-      unlisten = await listen<OverlaySettings>("vertical-overlay-settings", (event) => {
+      const off = await listen<OverlaySettings>("vertical-overlay-settings", (event) => {
+        if (disposed) return;
         setSettings(event.payload);
       });
+      if (disposed) off();
+      else unlisten = off;
     })();
-    return () => { unlisten?.(); };
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // 默认开启鼠标穿透

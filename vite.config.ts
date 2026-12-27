@@ -89,11 +89,19 @@ export default defineConfig(async () => ({
     // 依据：运行环境锁定为 Windows WebView2（Chromium），不需要为老内核降级语法；
     // 改成 'es5' 只会引入额外降级代码、增大体积并拖慢解析，属于明确的反优化。
     //
-    // minify 默认走 esbuild；NEOBOX_NO_ESBUILD=1 时禁用（见文件顶部说明），
-    // 此时 tsx 的转译交给 @vitejs/plugin-react 的 babel，语法降级交给 target。
+    // 压缩器选择：esbuild 的 Node API 在输入超过 1MB 时会把内容写入 %TEMP% 临时文件并立即删除，
+    // 部分 Windows 环境（安全软件扫描 / 受限 TEMP / 非官方 Node 构建）会在这里报
+    // "remove ...: Access is denied"，导致构建中断。这里统一改用 terser 压缩（Vite 内置支持），
+    // 不再依赖 esbuild 的临时文件；NEOBOX_NO_ESBUILD=1 仍保留为完全关闭压缩的应急开关。
     ...(NO_ESBUILD
       ? { minify: false as const, target: "esnext" as const }
-      : {}),
+      : {
+          minify: "terser" as const,
+          terserOptions: { maxWorkers: 4 },
+          // 与上方注释一致：运行环境是常青 WebView2，无需 esbuild 对输出 chunk 做语法降级；
+          // 显式 esnext 还能避开 esbuild 处理 >1MB chunk 时的临时文件问题。
+          target: "esnext" as const,
+        }),
   },
   server: {
     port: 3000,

@@ -65,10 +65,8 @@ pub(crate) fn start_net_time_sync() {
 
 /// 请求 URL，从响应头 Date 解析 Unix 秒。失败返回 None。
 fn fetch_http_date(url: &str) -> Option<i64> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
+    // 复用共享阻塞客户端（5s 超时）：多端点回退时不再每个端点都新建运行时线程。
+    let client = crate::utils::http::blocking_client(5, None)?;
     let resp = client.get(url).send().ok()?;
     let date_header = resp.headers().get("date")?.to_str().ok()?;
     // HTTP Date 格式: Wed, 21 Oct 2015 07:28:00 GMT（RFC 7231）
@@ -2818,4 +2816,3 @@ pub fn cleanup() {
         win32::shutdown_gdiplus();
     }
 }
-

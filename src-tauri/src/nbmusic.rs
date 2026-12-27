@@ -2797,7 +2797,8 @@ fn write_cover_cache(
 
     // 播放缓存不落 PNG：PNG 封面解码后统一转成 JPEG 写入。
     // 这样播放/导入 `.nbmusic` 时缓存目录只会有 jpg，不会每次生成大体积 png。
-    let mut jpeg: Option<Vec<u8>> = None;
+    // PNG 转码结果的所有权交给 `bytes`（变量活到函数末尾，切片始终有效）
+    let jpeg: Vec<u8>;
     let (ext, bytes): (&str, &[u8]) = if mime == "image/png" {
         let img = match image::load_from_memory_with_format(data, image::ImageFormat::Png) {
             Ok(img) => img,
@@ -2823,8 +2824,8 @@ fn write_cover_cache(
                 return None;
             }
         }
-        jpeg = Some(out);
-        ("jpg", jpeg.as_deref().unwrap_or_default())
+        jpeg = out;
+        ("jpg", jpeg.as_slice())
     } else if mime == "image/gif" {
         ("gif", data.as_slice())
     } else if mime == "image/webp" {
@@ -2838,9 +2839,28 @@ fn write_cover_cache(
     let intact = std::fs::metadata(&path)
         .map(|meta| meta.len() == bytes.len() as u64)
         .unwrap_or(false);
-    if !intact && std::fs::write(&path, bytes).is_err() {
-        log::warn!("[NBMusic] 写封面缓存失败：{}", path.display());
-        return None;
+    if !intact {
+        // 先写同目录唯一临时文件再原子替换：封面缓存会被多线程导入/并发播放同时写入，
+        // 直接 std::fs::write 覆盖同一路径会先截断目标，另一线程可能读到半截图片，
+        // 并发写入也可能互相交错写出损坏的 JPEG/PNG。
+        let tmp = cache_dir.join(format!(
+            "{cache_key}_cover.{ext}.{}.{}.tmp",
+            std::process::id(),
+            temp_nonce()
+        ));
+        if let Err(e) = std::fs::write(&tmp, bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("[NBMusic] 写封面缓存失败：{} ({e})", path.display());
+            return None;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            // 目标被占用（不允许替换）时退回直接写入，保持原有可用性
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = std::fs::write(&path, bytes) {
+                log::warn!("[NBMusic] 写封面缓存失败：{} ({e})", path.display());
+                return None;
+            }
+        }
     }
 
     // 清掉旧版本遗留的 PNG 封面缓存，避免同一首歌同时留 png/jpg 两份。
@@ -4344,14 +4364,11 @@ fn fetch_bytes(url: &str) -> Result<(Vec<u8>, String), String> {
         return Ok((data, String::new()));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        )
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    // 复用共享阻塞客户端（300s 超时 + 固定浏览器 UA）：保存工程时的音频/封面下载
+    // 不再每次新建一个 reqwest 阻塞运行时线程与连接池。
+    const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    let client = crate::utils::http::blocking_client(300, Some(UA))
+        .ok_or_else(|| "创建下载客户端失败".to_string())?;
     let response = client
         .get(url)
         .send()

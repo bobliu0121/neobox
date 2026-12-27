@@ -28,7 +28,7 @@ import {
 } from "@/lib/update-checker";
 import { IS_STORE_BUILD } from "@/lib/build-flags";
 
-const CURRENT_VERSION = "v1.5.0-pre2";
+const CURRENT_VERSION = "v1.5.0";
 const AUTO_UPDATE_KEY = "neobox_auto_update";
 const UPDATE_SOURCE_KEY = "neobox_update_source";
 const UPDATE_CHANNEL_KEY = "neobox_update_channel";
@@ -117,8 +117,14 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   // 内置下载器任务 id
   const accelTaskIdRef = useRef<string>("");
 
-  // 平滑动画：显示值每 50ms 向目标值逼近，且强制单调递增、永不倒退
+  // 平滑动画：显示值每 50ms 向目标值逼近，且强制单调递增、永不倒退。
+  // 只在下载中或完成后尚未吸附到 100% 时运行：旧实现是常驻 50ms 定时器，
+  // 没有任何下载时也在整夜空转（UpdateProvider 还包着每个独立窗口）。
+  // 下载本身由事件/后台轮询驱动，隐藏窗口时该缓动仍需继续，故不用 useVisibleInterval。
+  const shouldSmoothProgress =
+    isDownloading || (isDownloadComplete && displayProgress < 100);
   useEffect(() => {
+    if (!shouldSmoothProgress) return;
     const id = setInterval(() => {
       const target = targetProgressRef.current;
       const current = displayProgressRef.current;
@@ -134,7 +140,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       }
     }, 50);
     return () => clearInterval(id);
-  }, []);
+  }, [shouldSmoothProgress]);
 
   // 读取静默更新设置（默认开启，强制布尔化防止字符串/数字等 truthy 假值误判）
   useEffect(() => {
