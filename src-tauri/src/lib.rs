@@ -49,6 +49,17 @@ mod vertical_overlay;
 mod vtx_virtualization;
 mod wallpaper;
 mod wallpaper_server;
+// 壁纸子系统（移植自幻梦桌面 LivePaper，Apache-2.0；适配说明见 THIRD_PARTY_NOTICES.md）
+mod av1;
+mod fullscreen;
+mod gallery;
+mod kfcheck;
+mod mfthumb;
+mod probe;
+mod settings;
+mod timed;
+mod timed_sched;
+mod transcode;
 
 mod sensor;
 mod sensor_monitor;
@@ -737,6 +748,11 @@ pub fn run() {
                     Ok(_) => log::info!("Tray initialized successfully"),
                     Err(e) => log::error!("Failed to initialize tray: {}", e),
                 }
+
+                // 桌面壁纸子系统：启动恢复（后台线程）+ 全屏自动暂停 2s 轮询 + 定时切换调度
+                wallpaper::start_restore(app.handle().clone());
+                fullscreen::start_poller(app.handle().clone());
+                timed_sched::start(app.handle().clone());
             }
 
             // 开机自启模式（--autostart 参数）：主窗口在 tauri.conf.json 中已设 visible:false。
@@ -1367,19 +1383,38 @@ pub fn run() {
         take_pending_open_audio,
         is_music_only_mode,
 
-        // === 壁纸管理 ===
-        wallpaper::set_wallpaper,
-        wallpaper::get_current_wallpaper,
+        // === 壁纸管理（桌面层窗口渲染，底层实现源自幻梦桌面 LivePaper） ===
+        wallpaper::set_wallpaper_on,
+        wallpaper::unset_wallpaper_on,
+        wallpaper::unset_wallpaper,
+        wallpaper::get_screens,
+        wallpaper::get_wallpaper_media,
+        wallpaper::get_last_attach_error,
+        wallpaper::get_user_paused,
+        wallpaper::set_user_paused,
         wallpaper::scan_wallpaper_folder,
-        wallpaper::get_wallpaper_thumbnails,
         wallpaper::save_wallpaper_edit,
-        wallpaper::set_dynamic_wallpaper,
-        wallpaper::stop_dynamic_wallpaper,
-        wallpaper::get_dynamic_wallpaper,
-        wallpaper::wallpaper_window_ready,
         wallpaper::set_html_interaction,
         wallpaper::get_html_interaction,
         wallpaper::set_wallpaper_interactive,
+        // 壁纸设置 / 全屏暂停 / 打开备份目录 / AV1 引导
+        settings::get_wallpaper_settings,
+        settings::set_fullscreen_pause,
+        settings::open_path_in_explorer,
+        settings::open_url_in_browser,
+        settings::open_av1_extension_store,
+        settings::open_av1_extension_page,
+        av1::diagnose_av1,
+        // 定时切换（每屏独立规则：整点时刻表 / 间隔轮换）
+        timed::get_timed_rules,
+        timed::set_timed_rules,
+        // 视频封面（Media Foundation 抓帧）/ 兼容接口
+        gallery::get_wallpaper_video_thumbnail,
+        gallery::get_wallpaper_thumbnails,
+        // 视频优化 / 一键修复（MF 解码 → H.264 重编码，原件移入 backup/）
+        transcode::optimize_start,
+        transcode::optimize_cancel,
+        transcode::get_backup_dir,
 
         // === 本地文件快速搜索 ===
         search::search_get_drives,
@@ -1419,9 +1454,15 @@ pub fn run() {
                         let _ = w.hide();
                     }
                 }
+                // 每屏壁纸窗口（wallpaper-*）同样先隐藏，随后由 shutdown_cleanup 脱离桌面层
+                for (label, w) in app_handle.webview_windows() {
+                    if label.starts_with("wallpaper-") {
+                        let _ = w.hide();
+                    }
+                }
                 // 动态壁纸窗口占着 Explorer 的壁纸层，销毁后桌面背景没人绘制会黑屏，
-                // 这里主动销毁并重设系统壁纸，保证退出后桌面恢复正常（含托盘退出）。
-                wallpaper::cleanup_on_exit(&app_handle);
+                // 这里主动卸下并重绘宿主，保证退出后桌面恢复正常（含托盘退出）。
+                wallpaper::shutdown_cleanup(&app_handle);
             }
             tauri::RunEvent::Exit => {
                 // 退出前兜底保存主窗口位置（与竖排悬浮窗 cleanup 对齐）
@@ -1444,9 +1485,9 @@ pub fn run() {
                 // 预览进程同样要收掉，否则退不干净
                 recorder_preview::stop_preview();
                 // 兜底：ExitRequested 被其他逻辑跳过时（如进程被优雅终止），
-                // 这里再保证一次壁纸窗口已销毁、系统壁纸已恢复。
+                // 这里再保证一次壁纸窗口已脱离桌面层并重绘宿主。
                 // 该函数幂等，已清理过不会重复触发重绘。
-                wallpaper::cleanup_on_exit(app_handle);
+                wallpaper::shutdown_cleanup(app_handle);
             }
             _ => {}
         }

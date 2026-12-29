@@ -8,23 +8,29 @@ import {
   IconButton,
   Button,
   Switch,
-  NumberInput,
-  NumberInputField,
-  NumberInputStepper,
-  NumberIncrementStepper,
-  NumberDecrementStepper,
   SimpleGrid,
   Spinner,
   Image,
-  Tag,
-  TagLabel,
-  TagCloseButton,
   Badge,
   useColorModeValue,
   useToast,
+  Modal,
+  ModalOverlay,
+  ModalContent,
+  ModalHeader,
+  ModalBody,
+  ModalFooter,
+  ModalCloseButton,
+  Select,
+  FormControl,
+  FormLabel,
+  Divider,
+  Input,
+  Tooltip,
 } from "@chakra-ui/react";
 import { useNavigate } from "react-router-dom";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -33,52 +39,71 @@ import {
   FolderPlus,
   RefreshCw,
   Play,
-  ListMusic,
+  Pause,
   Trash2,
   Pencil,
   Film,
   FileCode2,
+  Monitor,
+  Clock,
+  Wrench,
+  RotateCcw,
+  X,
+  ShieldCheck,
+  FolderCog,
   MonitorPlay,
-  Square,
+  Sparkles,
+  Volume2,
 } from "lucide-react";
 import { LiquidGlassCard } from "@/components/special/liquid-glass-card";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { useBackground } from "@/contexts/background-context";
 import { store } from "@/lib/store";
 import {
-  DYNAMIC_WALLPAPER_STORE_KEY,
-  dynamicWallpaperKind,
-  getDynamicWallpaper,
-  setDynamicWallpaper,
-  stopDynamicWallpaper,
-  type DynamicWallpaperInfo,
-  type DynamicWallpaperKind,
+  diagnoseAv1,
+  getBackupDir,
+  getLastAttachError,
+  getScreens,
+  getTimedRules,
+  getWallpaperSettings,
+  getWallpaperVideoThumbnail,
+  getUserPaused,
+  openAv1ExtensionPage,
+  openAv1ExtensionStore,
+  openPathInExplorer,
+  optimizeCancel,
+  optimizeStart,
+  scanWallpaperFolder,
+  setFullscreenPause,
+  setHtmlInteraction,
+  setTimedRules,
+  setUserPaused,
+  setWallpaperOn,
+  unsetWallpaperOn,
+  WALLPAPER_EVENTS,
+  wallpaperKindOf,
+  TIMED_INTERVAL_OPTIONS,
+  TIMED_MODE_HOUR,
+  TIMED_MODE_INTERVAL,
+  type Av1Diagnosis,
+  type ScreenInfo,
+  type ScreenRule,
+  type TimedFile,
+  type TimedItem,
+  type TranscodeDone,
+  type TranscodeProgress,
+  type WallpaperSettings,
 } from "@/lib/dynamic-wallpaper";
 import WallpaperEditor from "./WallpaperEditor";
 
 const WALLPAPER_HISTORY_KEY = "wallpaper_history";
-const WALLPAPER_ROTATE_KEY = "wallpaper_rotate_enabled";
-const WALLPAPER_INTERVAL_KEY = "wallpaper_rotate_interval_minutes";
-const WALLPAPER_PLAYLIST_KEY = "wallpaper_playlist";
 const WALLPAPER_FOLDERS_KEY = "wallpaper_folders";
-
-/**
- * 网格每批渲染的格子数。
- *
- * 一次性渲染上千个格子会让 React 的挂载+布局时间线性增长，首次进入页面
- * 就出现明显停顿。分批渲染后首屏只处理 96 个，剩余部分由「显示更多」追加，
- * 用户滚到底才付出代价。
- */
+const TARGET_ALL = "__all__";
 const PAGE_SIZE = 96;
 
 interface HistoryItem {
   path: string;
   time: number;
-}
-
-interface PlaylistItem {
-  path: string;
-  durationMinutes: number;
 }
 
 interface CtxMenuState {
@@ -87,7 +112,6 @@ interface CtxMenuState {
   path: string;
 }
 
-/** 已导入的壁纸文件夹（recursive 决定是否包含子目录） */
 interface WallpaperFolder {
   path: string;
   recursive: boolean;
@@ -97,13 +121,9 @@ function dedupe(paths: string[]): string[] {
   return Array.from(new Set(paths));
 }
 
-/** BETA 标记：GIF / HTML 动态壁纸仍是实验性功能。 */
-function BetaTag() {
-  return (
-    <Badge colorScheme="purple" variant="solid" fontSize="2xs" px={1.5} borderRadius="sm">
-      BETA
-    </Badge>
-  );
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
 /** 懒加载容器：只在元素进入可视区域后才渲染子内容 */
@@ -147,7 +167,10 @@ const HtmlThumb = React.memo(function HtmlThumb({ path }: { path: string }) {
     return () => ro.disconnect();
   }, []);
   return (
-    <div ref={containerRef} style={{ width: "100%", height: "100%", background: "#1a202c", overflow: "hidden", position: "relative" }}>
+    <div
+      ref={containerRef}
+      style={{ width: "100%", height: "100%", background: "#1a202c", overflow: "hidden", position: "relative" }}
+    >
       <div
         style={{
           position: "absolute",
@@ -170,13 +193,52 @@ const HtmlThumb = React.memo(function HtmlThumb({ path }: { path: string }) {
   );
 });
 
-/** 视频壁纸缩略图：只有拿到 Shell 缩略图才渲染 <img>，否则显示图标占位 */
-const VideoThumb = React.memo(function VideoThumb({ thumb }: { thumb?: string }) {
-  // 不再挂 <video preload="metadata">：每个视频元素都会初始化一套解码器/媒体管线，
-  // 几十个同屏时内存和 CPU 开销极大，而且只是显示一张静帧。
-  // 改为后端用 Shell 缩略图（系统缩略图缓存，命中后几乎零成本）取静帧。
-  if (!thumb) {
+/**
+ * 视频壁纸封面：后端 Media Foundation 解码抓帧（480px JPEG，磁盘缓存）。
+ * attempt > 0 时轮换采样点重新生成；生成失败时显示错误占位（可右键「重新生成封面」）。
+ */
+const VideoThumb = React.memo(function VideoThumb({
+  path,
+  attempt,
+}: {
+  path: string;
+  attempt: number;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setSrc(null);
+    setFailed(null);
+    (async () => {
+      try {
+        const thumb = await getWallpaperVideoThumbnail(path, {
+          attempt,
+          retry: attempt > 0,
+        });
+        if (!cancelled) setSrc(convertFileSrc(thumb));
+      } catch (e) {
+        if (!cancelled) setFailed(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [path, attempt]);
+
+  if (src) {
     return (
+      <img
+        src={src}
+        alt=""
+        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+        loading="lazy"
+        decoding="async"
+      />
+    );
+  }
+  return (
+    <Tooltip label={failed ?? undefined} isDisabled={!failed} hasArrow placement="top">
       <div
         style={{
           width: "100%",
@@ -185,42 +247,24 @@ const VideoThumb = React.memo(function VideoThumb({ thumb }: { thumb?: string })
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          color: "#888",
+          color: failed ? "#f56565" : "#888",
         }}
       >
-        <Film size={22} />
+        {failed ? <Film size={22} /> : <Spinner size="sm" color="gray.400" />}
       </div>
-    );
-  }
-  return (
-    <img
-      src={thumb}
-      alt=""
-      style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-      loading="lazy"
-      decoding="async"
-    />
+    </Tooltip>
   );
 });
 
-/**
- * 壁纸缩略图。
- *
- * `thumb` 是后端生成的缩略图缓存地址（已 `convertFileSrc` 过的 asset URL）。
- *
- * 回退策略（缩略图拿不到时的一律兜底，否则格子会永久停在骨架）：
- * - GIF / 视频 / HTML 后端不生成缩略图，各自走自己的预览方式；
- * - 静态图片解码失败时退回原图，宁可慢一点也要让用户看到内容。
- */
+/** 壁纸缩略图：图片 / GIF 直接使用原图（convertFileSrc），视频走 MF 抓帧，HTML 用 iframe */
 const WallpaperThumb = React.memo(function WallpaperThumb({
   path,
-  thumb,
+  videoAttempt,
 }: {
   path: string;
-  thumb?: string;
+  videoAttempt: number;
 }) {
-  const kind = dynamicWallpaperKind(path);
-
+  const kind = wallpaperKindOf(path);
   if (kind === "html") {
     return (
       <LazyMount>
@@ -228,59 +272,502 @@ const WallpaperThumb = React.memo(function WallpaperThumb({
       </LazyMount>
     );
   }
-
   if (kind === "video") {
     return (
-      <div style={{ width: "100%", height: "100%", background: "black", overflow: "hidden" }}>
-        <VideoThumb thumb={thumb} />
+      <div style={{ width: "100%", aspectRatio: "16 / 9", overflow: "hidden" }}>
+        <VideoThumb path={path} attempt={videoAttempt} />
       </div>
     );
   }
-
-  // GIF 后端不做缩略图（要抽帧），直接让浏览器加载原文件即可；
-  // 同时它本来就带 loading="lazy"，不会一次性全解。
-  const isGif = kind === "gif";
-  const src = thumb ?? convertFileSrc(path);
-  if (!isGif && !thumb) {
-    // 静态图片缩略图还没生成：显示骨架，等下一批回填；
-    // 若最终生成失败（例如文件已损坏），这里也会被下面的 onError 切到原图。
-    return (
-      <img
-        src={src}
-        alt=""
-        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-        loading="lazy"
-        decoding="async"
-        onError={(e) => {
-          // 缩略图缺失/损坏时退回原图，避免永久骨架
-          const el = e.currentTarget;
-          if (el.dataset.fallback !== "1") {
-            el.dataset.fallback = "1";
-            el.src = convertFileSrc(path);
-          }
-        }}
-      />
-    );
-  }
-
   return (
     <img
-      src={src}
+      src={convertFileSrc(path)}
       alt=""
-      style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
       loading="lazy"
       decoding="async"
-      onError={(e) => {
-        const el = e.currentTarget;
-        if (el.dataset.fallback !== "1" && el.src !== convertFileSrc(path)) {
-          el.dataset.fallback = "1";
-          el.src = convertFileSrc(path);
-        }
-      }}
+      style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", display: "block" }}
     />
   );
 });
 
+/* ------------------------------------------------------------------ */
+/* 视频优化 / 一键修复弹窗                                             */
+/* ------------------------------------------------------------------ */
+
+const RESOLUTION_OPTIONS: Array<{ key: string; label: string; w: number; h: number }> = [
+  { key: "orig", label: "原始", w: 0, h: 0 },
+  { key: "4k", label: "4K (3840×2160)", w: 3840, h: 2160 },
+  { key: "2k", label: "2K (2560×1440)", w: 2560, h: 1440 },
+  { key: "1080p", label: "1080p (1920×1080)", w: 1920, h: 1080 },
+  { key: "720p", label: "720p (1280×720)", w: 1280, h: 720 },
+];
+
+const FPS_OPTIONS: Array<{ key: string; label: string; num: number; den: number }> = [
+  { key: "orig", label: "原始", num: 0, den: 0 },
+  { key: "60", label: "60 fps", num: 60, den: 1 },
+  { key: "30", label: "30 fps", num: 30, den: 1 },
+  { key: "24", label: "24 fps", num: 24, den: 1 },
+];
+
+function OptimizeModal({
+  path,
+  oneClickRepair,
+  onClose,
+  onDone,
+}: {
+  path: string;
+  oneClickRepair: boolean;
+  onClose: () => void;
+  onDone: (path: string) => void;
+}) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const [resKey, setResKey] = useState("orig");
+  const [fpsKey, setFpsKey] = useState("orig");
+  const [running, setRunning] = useState(false);
+  const [percent, setPercent] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [av1, setAv1] = useState<Av1Diagnosis | null>(null);
+
+  useEffect(() => {
+    let unlistenP: (() => void) | undefined;
+    let unlistenD: (() => void) | undefined;
+    (async () => {
+      unlistenP = await listen<TranscodeProgress>(WALLPAPER_EVENTS.transcodeProgress, (e) => {
+        if (e.payload?.path === path) setPercent(e.payload.percent);
+      });
+      unlistenD = await listen<TranscodeDone>(WALLPAPER_EVENTS.transcodeDone, (e) => {
+        const d = e.payload;
+        if (!d || d.path !== path) return;
+        setRunning(false);
+        if (d.cancelled) {
+          toast({ title: t("wallpaper.optimizeCancelled"), status: "info", duration: 2000 });
+          setPercent(0);
+          return;
+        }
+        if (d.ok) {
+          toast({ title: t("wallpaper.optimizeDone"), status: "success", duration: 3000 });
+          onDone(path);
+          onClose();
+        } else {
+          const msg = d.error || t("wallpaper.optimizeFailed");
+          setError(msg);
+          toast({ title: msg, status: "error", duration: 5000 });
+        }
+      });
+    })();
+    return () => {
+      unlistenP?.();
+      unlistenD?.();
+    };
+  }, [path, t, toast, onClose, onDone]);
+
+  const res = RESOLUTION_OPTIONS.find((r) => r.key === resKey) ?? RESOLUTION_OPTIONS[0];
+  const fps = FPS_OPTIONS.find((f) => f.key === fpsKey) ?? FPS_OPTIONS[0];
+  // 估算解码负载：相对 4K60 的像素吞吐量比例（仅作直观参考，不是精确性能预测）
+  const effW = res.w || 3840;
+  const effH = res.h || 2160;
+  const effFps = fps.num || 60;
+  const estLoad = Math.min(100, Math.round(((effW * effH * effFps) / (3840 * 2160 * 60)) * 100));
+
+  const start = useCallback(async () => {
+    setError(null);
+    setAv1(null);
+    setPercent(0);
+    setRunning(true);
+    try {
+      await optimizeStart({
+        path,
+        targetWidth: oneClickRepair ? 0 : res.w,
+        targetHeight: oneClickRepair ? 0 : res.h,
+        fpsNum: oneClickRepair ? 0 : fps.num,
+        fpsDen: oneClickRepair ? 0 : fps.den,
+      });
+    } catch (e) {
+      setRunning(false);
+      const msg = String(e);
+      setError(msg);
+      toast({ title: msg, status: "error", duration: 4000 });
+    }
+  }, [path, oneClickRepair, res, fps, toast]);
+
+  const checkAv1 = useCallback(async () => {
+    try {
+      const d = await diagnoseAv1(path);
+      setAv1(d);
+    } catch (e) {
+      toast({ title: String(e), status: "error", duration: 3000 });
+    }
+  }, [path, toast]);
+
+  return (
+    <Modal isOpen onClose={() => { if (!running) onClose(); }} size="lg" isCentered>
+      <ModalOverlay />
+      <ModalContent>
+        <ModalHeader>{oneClickRepair ? t("wallpaper.menuRepair") : t("wallpaper.optimizeTitle")}</ModalHeader>
+        <ModalCloseButton isDisabled={running} />
+        <ModalBody>
+          <Text fontSize="sm" color="gray.400" mb={3} wordBreak="break-all">
+            {baseName(path)}
+          </Text>
+          <Text fontSize="xs" color="gray.500" mb={4}>
+            {t("wallpaper.optimizeHint")}
+          </Text>
+          {!oneClickRepair && (
+            <VStack spacing={3} align="stretch">
+              <FormControl>
+                <FormLabel fontSize="sm">{t("wallpaper.optimizeResolution")}</FormLabel>
+                <Select size="sm" value={resKey} onChange={(e) => setResKey(e.target.value)} isDisabled={running}>
+                  {RESOLUTION_OPTIONS.map((o) => (
+                    <option key={o.key} value={o.key}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </FormControl>
+              <FormControl>
+                <FormLabel fontSize="sm">{t("wallpaper.optimizeFps")}</FormLabel>
+                <Select size="sm" value={fpsKey} onChange={(e) => setFpsKey(e.target.value)} isDisabled={running}>
+                  {FPS_OPTIONS.map((o) => (
+                    <option key={o.key} value={o.key}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </FormControl>
+              <Text fontSize="xs" color="gray.500">
+                {t("wallpaper.optimizeEstimate")}: ~{estLoad}%
+              </Text>
+            </VStack>
+          )}
+          {running && (
+            <VStack mt={4} spacing={2}>
+              <Text fontSize="sm">{t("wallpaper.optimizeWorking")} {percent}%</Text>
+              <Box w="100%" h="8px" bg="whiteAlpha.300" borderRadius="full" overflow="hidden">
+                <Box h="100%" w={`${percent}%`} bg="blue.400" transition="width 0.2s" />
+              </Box>
+            </VStack>
+          )}
+          {error && (
+            <VStack mt={4} align="stretch" spacing={2}>
+              <Text fontSize="sm" color="red.400" wordBreak="break-all">
+                {error}
+              </Text>
+              <Button size="xs" leftIcon={<ShieldCheck size={14} />} variant="outline" onClick={checkAv1}>
+                {t("wallpaper.menuAv1")}
+              </Button>
+              {av1?.needsExtension && (
+                <Box p={3} borderRadius="md" bg="orange.900" color="orange.100" fontSize="xs">
+                  <Text mb={2}>{t("wallpaper.av1Missing")}</Text>
+                  <HStack>
+                    <Button size="xs" colorScheme="orange" onClick={() => openAv1ExtensionStore().catch(() => {})}>
+                      {t("wallpaper.av1OpenStore")}
+                    </Button>
+                    <Button size="xs" variant="outline" onClick={() => openAv1ExtensionPage().catch(() => {})}>
+                      {t("wallpaper.av1OpenPage")}
+                    </Button>
+                  </HStack>
+                </Box>
+              )}
+            </VStack>
+          )}
+        </ModalBody>
+        <ModalFooter>
+          {running ? (
+            <Button size="sm" colorScheme="red" variant="outline" onClick={() => optimizeCancel().catch(() => {})}>
+              {t("wallpaper.optimizeCancel")}
+            </Button>
+          ) : (
+            <>
+              <Button size="sm" variant="ghost" mr={2} onClick={onClose}>
+                {t("wallpaper.editorCancel")}
+              </Button>
+              <Button
+                size="sm"
+                colorScheme="blue"
+                leftIcon={oneClickRepair ? <Wrench size={14} /> : <Sparkles size={14} />}
+                onClick={start}
+              >
+                {t("wallpaper.optimizeStart")}
+              </Button>
+            </>
+          )}
+        </ModalFooter>
+      </ModalContent>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 定时切换规则弹窗                                                     */
+/* ------------------------------------------------------------------ */
+
+function newRule(): ScreenRule {
+  return { enabled: false, mode: TIMED_MODE_INTERVAL, intervalMin: 30, items: [] };
+}
+
+function TimedModal({
+  open,
+  screens,
+  mediaPaths,
+  initialAdd,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  screens: ScreenInfo[];
+  mediaPaths: string[];
+  initialAdd: string | null;
+  onClose: () => void;
+  onSaved: (rules: TimedFile) => void;
+}) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const [draft, setDraft] = useState<TimedFile>({ version: 1, screens: {} });
+  const [activeLabel, setActiveLabel] = useState<string>("");
+  const [pickPath, setPickPath] = useState<string>("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const loaded = await getTimedRules();
+        if (cancelled) return;
+        const next: TimedFile = {
+          version: loaded.version ?? 1,
+          screens: { ...(loaded.screens ?? {}) },
+        };
+        for (const s of screens) {
+          if (!next.screens[s.label]) next.screens[s.label] = newRule();
+        }
+        if (initialAdd) {
+          const target = screens[0]?.label;
+          if (target) {
+            const rule = next.screens[target] ?? newRule();
+            if (!rule.items.some((i) => i.path === initialAdd)) {
+              const usedHours = new Set(rule.items.map((i) => i.hour).filter((h) => h !== undefined));
+              let nextHour = 0;
+              while (usedHours.has(nextHour) && nextHour < 24) nextHour += 1;
+              const item: TimedItem = { path: initialAdd };
+              if (nextHour < 24) item.hour = nextHour;
+              next.screens[target] = { ...rule, items: [...rule.items, item] };
+            }
+            setActiveLabel(target);
+          }
+        }
+        setDraft(next);
+        setActiveLabel((prev) => prev || screens[0]?.label || "");
+        setPickPath("");
+      } catch (e) {
+        toast({ title: String(e), status: "error", duration: 4000 });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, screens, initialAdd, toast]);
+
+  const rule: ScreenRule = draft.screens[activeLabel] ?? newRule();
+
+  const updateRule = useCallback(
+    (fn: (r: ScreenRule) => ScreenRule) => {
+      setDraft((prev) => ({
+        ...prev,
+        screens: { ...prev.screens, [activeLabel]: fn(prev.screens[activeLabel] ?? newRule()) },
+      }));
+    },
+    [activeLabel],
+  );
+
+  const addItem = useCallback(
+    (path: string) => {
+      if (!path || !activeLabel) return;
+      updateRule((r) => {
+        if (r.items.some((i) => i.path === path)) return r;
+        const usedHours = new Set(r.items.map((i) => i.hour).filter((h) => h !== undefined));
+        let nextHour = 0;
+        while (usedHours.has(nextHour) && nextHour < 24) nextHour += 1;
+        const item: TimedItem = { path };
+        if (nextHour < 24) item.hour = nextHour;
+        return { ...r, items: [...r.items, item] };
+      });
+    },
+    [activeLabel, updateRule],
+  );
+
+  const save = useCallback(async () => {
+    setSaving(true);
+    try {
+      const cleaned: TimedFile = { version: 1, screens: {} };
+      for (const [label, r] of Object.entries(draft.screens)) {
+        cleaned.screens[label] = {
+          enabled: r.enabled,
+          mode: r.mode,
+          intervalMin: r.intervalMin,
+          items: r.items.map((i) =>
+            r.mode === TIMED_MODE_HOUR && i.hour !== undefined ? { path: i.path, hour: i.hour } : { path: i.path, hour: i.hour },
+          ),
+        };
+      }
+      await setTimedRules(cleaned);
+      toast({ title: t("wallpaper.timedSaved"), status: "success", duration: 2500 });
+      onSaved(cleaned);
+      onClose();
+    } catch (e) {
+      toast({ title: String(e), status: "error", duration: 5000 });
+    } finally {
+      setSaving(false);
+    }
+  }, [draft, t, toast, onSaved, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <Modal isOpen onClose={onClose} size="xl" isCentered scrollBehavior="inside">
+      <ModalOverlay />
+      <ModalContent>
+        <ModalHeader>{t("wallpaper.timedTitle")}</ModalHeader>
+        <ModalCloseButton />
+        <ModalBody>
+          <VStack align="stretch" spacing={4}>
+            <FormControl>
+              <FormLabel fontSize="sm">{t("wallpaper.screens")}</FormLabel>
+              <Select size="sm" value={activeLabel} onChange={(e) => setActiveLabel(e.target.value)}>
+                {screens.map((s) => (
+                  <option key={s.label} value={s.label}>
+                    {s.name} ({s.width}×{s.height})
+                  </option>
+                ))}
+              </Select>
+            </FormControl>
+
+            <HStack justify="space-between">
+              <Text fontSize="sm">{t("wallpaper.timedEnable")}</Text>
+              <Switch isChecked={rule.enabled} onChange={(e) => updateRule((r) => ({ ...r, enabled: e.target.checked }))} />
+            </HStack>
+
+            <HStack spacing={4}>
+              <Box flex="1">
+                <Text fontSize="xs" color="gray.500" mb={1}>
+                  {t("wallpaper.timedMode")}
+                </Text>
+                <Select
+                  size="sm"
+                  value={rule.mode}
+                  onChange={(e) =>
+                    updateRule((r) => ({ ...r, mode: Number(e.target.value), intervalMin: r.intervalMin || 30 }))
+                  }
+                >
+                  <option value={TIMED_MODE_HOUR}>{t("wallpaper.timedModeHour")}</option>
+                  <option value={TIMED_MODE_INTERVAL}>{t("wallpaper.timedModeInterval")}</option>
+                </Select>
+              </Box>
+              {rule.mode === TIMED_MODE_INTERVAL && (
+                <Box flex="1">
+                  <Text fontSize="xs" color="gray.500" mb={1}>
+                    {t("wallpaper.timedInterval")}
+                  </Text>
+                  <Select
+                    size="sm"
+                    value={rule.intervalMin || 30}
+                    onChange={(e) => updateRule((r) => ({ ...r, intervalMin: Number(e.target.value) }))}
+                  >
+                    {TIMED_INTERVAL_OPTIONS.map((m) => (
+                      <option key={m} value={m}>
+                        {m} {t("wallpaper.timedMinutes")}
+                      </option>
+                    ))}
+                  </Select>
+                </Box>
+              )}
+            </HStack>
+
+            <Divider />
+
+            <Text fontSize="sm" fontWeight="semibold">
+              {t("wallpaper.timedItems")} ({rule.items.length})
+            </Text>
+            {rule.items.length === 0 && (
+              <Text fontSize="xs" color="gray.500">
+                {t("wallpaper.timedEmpty")}
+              </Text>
+            )}
+            <VStack align="stretch" spacing={2} maxH="260px" overflowY="auto">
+              {rule.items.map((item, idx) => (
+                <HStack key={item.path + idx} spacing={2} p={2} borderRadius="md" bg="whiteAlpha.100">
+                  <Text fontSize="xs" flex="1" isTruncated title={item.path}>
+                    {baseName(item.path)}
+                  </Text>
+                  {rule.mode === TIMED_MODE_HOUR && (
+                    <Input
+                      size="xs"
+                      width="70px"
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={item.hour ?? 0}
+                      onChange={(e) => {
+                        const v = Math.max(0, Math.min(23, Number(e.target.value) || 0));
+                        updateRule((r) => ({
+                          ...r,
+                          items: r.items.map((it, i) => (i === idx ? { ...it, hour: v } : it)),
+                        }));
+                      }}
+                    />
+                  )}
+                  <IconButton
+                    size="xs"
+                    aria-label="remove"
+                    variant="ghost"
+                    color="red.300"
+                    icon={<Trash2 size={14} />}
+                    onClick={() => updateRule((r) => ({ ...r, items: r.items.filter((_, i) => i !== idx) }))}
+                  />
+                </HStack>
+              ))}
+            </VStack>
+
+            <HStack>
+              <Select size="sm" flex="1" value={pickPath} onChange={(e) => setPickPath(e.target.value)}>
+                <option value="">{t("wallpaper.timedAddItem")}</option>
+                {mediaPaths.map((p) => (
+                  <option key={p} value={p}>
+                    {baseName(p)}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                size="sm"
+                colorScheme="blue"
+                isDisabled={!pickPath || !activeLabel}
+                onClick={() => {
+                  addItem(pickPath);
+                  setPickPath("");
+                }}
+              >
+                {t("wallpaper.timedAdd")}
+              </Button>
+            </HStack>
+          </VStack>
+        </ModalBody>
+        <ModalFooter>
+          <Button size="sm" variant="ghost" mr={2} onClick={onClose}>
+            {t("wallpaper.editorCancel")}
+          </Button>
+          <Button size="sm" colorScheme="blue" isLoading={saving} onClick={save}>
+            {t("wallpaper.timedSave")}
+          </Button>
+        </ModalFooter>
+      </ModalContent>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 主页面                                                              */
+/* ------------------------------------------------------------------ */
 
 export default function WallpaperPage() {
   const navigate = useNavigate();
@@ -293,197 +780,153 @@ export default function WallpaperPage() {
   const subTextColor = useColorModeValue("gray.500", "#ffffff");
   const menuBg = useColorModeValue("white", "gray.800");
   const menuBorder = useColorModeValue("gray.200", "gray.600");
-  // 毛玻璃右键菜单配色必须在此处（组件顶层）取。
-  // `useColorModeValue` 内部调用 `useContext`，是真正的 Hook；
-  // 若写在 `{ctxMenu && (...)}` 条件块里，右键打开菜单会让 Hook 数量在两次渲染间变化，
-  // React 直接抛 "Rendered more hooks than during the previous render" → 整页崩溃、菜单打不开。
   const glassMenuBg = useColorModeValue("rgba(255,255,255,0.25)", "rgba(0,0,0,0.25)");
   const glassMenuBorder = useColorModeValue("rgba(255,255,255,0.2)", "rgba(255,255,255,0.1)");
 
   const [folders, setFolders] = useState<WallpaperFolder[]>([]);
-  /** 文件夹列表是否已从磁盘恢复完毕（防止持久化 effect 抢先把空数组写回） */
   const [foldersReady, setFoldersReady] = useState(false);
   const [wallpapers, setWallpapers] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
-  /** 原路径 -> 缩略图 asset URL（后端生成的小图，避免网格解码原图） */
-  const [thumbs, setThumbs] = useState<Record<string, string>>({});
-  /** 网格当前渲染条数（分批渲染，避免一次性挂载上千格子） */
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [rotateEnabled, setRotateEnabled] = useState(false);
-  const [rotateInterval, setRotateInterval] = useState(10);
-  const [settingIndex, setSettingIndex] = useState<number | null>(null);
-  const [playlist, setPlaylist] = useState<PlaylistItem[]>([]);
-  const [playlistIndex, setPlaylistIndex] = useState(0);
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
   const [editingPath, setEditingPath] = useState<string | null>(null);
-  const [dynamic, setDynamic] = useState<DynamicWallpaperInfo | null>(null);
-  const [dynamicBusy, setDynamicBusy] = useState(false);
-  // HTML 壁纸交互设置：真实状态由后端保管（壁纸窗口是独立 WebView，
-  // 与主窗口的 localStorage 不共享），这里只做 UI 镜像。
+  const [settingPath, setSettingPath] = useState<string | null>(null);
+
+  // 多屏 / 暂停 / 设置
+  const [screens, setScreens] = useState<ScreenInfo[]>([]);
+  const [targetLabel, setTargetLabel] = useState<string>(TARGET_ALL);
+  const [userPaused, setUserPausedState] = useState(false);
+  const [fullscreenPause, setFullscreenPauseState] = useState(true);
   const [htmlMouse, setHtmlMouse] = useState(true);
   const [htmlKeyboard, setHtmlKeyboard] = useState(false);
   const [htmlAudio, setHtmlAudio] = useState(true);
+  const [attachError, setAttachError] = useState<string | null>(null);
 
-  // 从后端读取当前设置
-  useEffect(() => {
-    (async () => {
-      try {
-        const s = await invoke<{ mouse: boolean; keyboard: boolean; audio: boolean }>(
-          "get_html_interaction",
-        );
-        if (s) {
-          setHtmlMouse(s.mouse);
-          setHtmlKeyboard(s.keyboard);
-          setHtmlAudio(s.audio);
-        }
-      } catch (e) {
-        console.error("[Wallpaper] 读取 HTML 交互设置失败:", e);
-      }
-    })();
-  }, []);
+  // 定时切换
+  const [timedOpen, setTimedOpen] = useState(false);
+  const [timedInitialAdd, setTimedInitialAdd] = useState<string | null>(null);
+  const [timedRules, setTimedRules] = useState<TimedFile | null>(null);
 
-  /** 同步一组交互开关到后端（后端据此调整窗口穿透/焦点并广播给壁纸窗口）。 */
-  const applyHtmlInteraction = useCallback(
-    (next: { mouse?: boolean; keyboard?: boolean; audio?: boolean }) => {
-      const payload = {
-        mouse: next.mouse ?? htmlMouse,
-        keyboard: next.keyboard ?? htmlKeyboard,
-        audio: next.audio ?? htmlAudio,
-      };
-      invoke("set_html_interaction", payload).catch((e) => {
-        console.error("[Wallpaper] 保存 HTML 交互设置失败:", e);
-      });
-    },
-    [htmlMouse, htmlKeyboard, htmlAudio],
-  );
-  const rotateIndexRef = useRef(0);
-  /** 扫描序号：用于丢弃过期的并发扫描结果 */
+  // 视频优化 / AV1
+  const [optimizePath, setOptimizePath] = useState<string | null>(null);
+  const [repairMode, setRepairMode] = useState(false);
+  const [av1Result, setAv1Result] = useState<{ path: string; diag: Av1Diagnosis } | null>(null);
+
+  // 视频封面重新生成次数（path -> attempt）
+  const [thumbAttempts, setThumbAttempts] = useState<Record<string, number>>({});
+
   const scanSeqRef = useRef(0);
 
-  /**
-   * 分批取回缩略图。
-   *
-   * 为什么分批：一次性把上千个路径丢给后端，会同时启动大量解码任务，
-   * 内存与磁盘 IO 瞬时打满，页面反而更卡。每批 24 个能让第一批尽快出图，
-   * 又不会把机器压垮（虚拟机 / 机械盘上尤其明显）。
-   *
-   * 为什么 `limit` 很重要：网格分批渲染（首批 96 个），如果把整库（可能上千张）
-   * 的缩略图全部提前生成，用户还在看第一屏时后台已经在解码几百张 4K 图 ——
-   * 实测这就是首次进入页面 ~4 秒主线程尖峰的主因。只预取当前已渲染的条数即可，
-   * 「显示更多」再按增量补取。
-   */
-  const loadThumbs = useCallback(async (paths: string[], limit?: number): Promise<void> => {
-    // 注意：这里不能因为 paths 为空就清空 thumbs。
-    // 历史区和网格会各自调用本函数，清空会把另一条流程刚生成的缩略图抹掉。
-    if (paths.length === 0) return;
-    const BATCH = 24;
-    const targets = limit && limit > 0 ? paths.slice(0, limit) : paths;
-    for (let i = 0; i < targets.length; i += BATCH) {
-      const batch = targets.slice(i, i + BATCH);
-      try {
-        const map = await invoke<Record<string, string>>("get_wallpaper_thumbnails", {
-          paths: batch,
-        });
-        if (!map || Object.keys(map).length === 0) continue;
-        setThumbs((prev) => {
-          const next = { ...prev };
-          for (const [src, thumb] of Object.entries(map)) {
-            next[src] = convertFileSrc(thumb);
-          }
-          return next;
-        });
-      } catch (e) {
-        // 缩略图失败不影响列表可用性：前端会回退到图标/骨架占位
-        console.error("[Wallpaper] 缩略图生成失败:", e);
-      }
-    }
-
-    // 视频壁纸用系统 Shell 缩略图取静帧（复用 nvidia_recording 里已有的实现，
-    // 它内部走 IShellItemImageFactory + 磁盘缓存，不重复写一份 COM 代码）。
-    const videoPaths = paths.filter((p) => dynamicWallpaperKind(p) === "video");
-    if (videoPaths.length === 0) return;
-    for (let i = 0; i < videoPaths.length; i += 32) {
-      const batch = videoPaths.slice(i, i + 32);
-      try {
-        const map = await invoke<Record<string, string | null>>("get_video_thumbnails", {
-          paths: batch,
-        });
-        if (!map) continue;
-        setThumbs((prev) => {
-          const next = { ...prev };
-          for (const [src, thumb] of Object.entries(map)) {
-            if (thumb) next[src] = convertFileSrc(thumb);
-          }
-          return next;
-        });
-      } catch (e) {
-        console.error("[Wallpaper] 视频缩略图生成失败:", e);
-      }
+  const refreshScreens = useCallback(async () => {
+    try {
+      const s = await getScreens();
+      if (Array.isArray(s)) setScreens(s);
+    } catch (e) {
+      console.error("[Wallpaper] 读取屏幕列表失败:", e);
     }
   }, []);
 
-  // 读取持久化状态
-  useEffect(() => {
-    (async () => {
-      const [hist, rot, interval, pl] = await Promise.all([
-        store.get<HistoryItem[]>(WALLPAPER_HISTORY_KEY),
-        store.get<boolean>(WALLPAPER_ROTATE_KEY),
-        store.get<number>(WALLPAPER_INTERVAL_KEY),
-        store.get<PlaylistItem[]>(WALLPAPER_PLAYLIST_KEY),
-      ]);
-      if (Array.isArray(hist)) {
-        setHistory(hist);
-        // 历史缩略图也要生成：原来直接加载原图，历史里一张 3 MB 的
-        // 壁纸就会在进页面时解码一次，白白拖慢首屏。
-        void loadThumbs(hist.map((h) => h.path));
+  const refreshSettings = useCallback(async () => {
+    try {
+      const s: WallpaperSettings = await getWallpaperSettings();
+      if (s) {
+        setFullscreenPauseState(!!s.fullscreenPause);
+        if (s.htmlInteraction) {
+          setHtmlMouse(!!s.htmlInteraction.mouse);
+          setHtmlKeyboard(!!s.htmlInteraction.keyboard);
+          setHtmlAudio(!!s.htmlInteraction.audio);
+        }
       }
-      if (typeof rot === "boolean") setRotateEnabled(rot);
-      if (typeof interval === "number" && interval > 0) setRotateInterval(interval);
-      if (Array.isArray(pl)) setPlaylist(pl);
+    } catch (e) {
+      console.error("[Wallpaper] 读取壁纸设置失败:", e);
+    }
+  }, []);
+
+  const refreshTimed = useCallback(async () => {
+    try {
+      const r = await getTimedRules();
+      setTimedRules(r);
+    } catch (e) {
+      console.error("[Wallpaper] 读取定时规则失败:", e);
+    }
+  }, []);
+
+  // 初始加载：屏幕 / 设置 / 暂停态 / 挂载错误 / 定时规则 + 事件订阅
+  useEffect(() => {
+    void refreshScreens();
+    void refreshSettings();
+    void refreshTimed();
+    getUserPaused().then(setUserPausedState).catch(() => {});
+    getLastAttachError().then((e) => { if (e) setAttachError(e); }).catch(() => {});
+
+    const unlisteners: Array<() => void> = [];
+    let disposed = false;
+    const bind = async <T,>(event: string, handler: (payload: T) => void) => {
+      try {
+        const stop = await listen<T>(event, (e) => handler(e.payload));
+        if (disposed) stop();
+        else unlisteners.push(stop);
+      } catch (e) {
+        console.error(`[Wallpaper] 监听 ${event} 失败:`, e);
+      }
+    };
+    (async () => {
+      await bind<void>(WALLPAPER_EVENTS.screensChanged, () => { void refreshScreens(); });
+      await bind<string>(WALLPAPER_EVENTS.attachError, (msg) => {
+        if (msg) {
+          setAttachError(String(msg));
+          toast({ title: String(msg), status: "error", duration: 5000 });
+        }
+      });
+      await bind<boolean>(WALLPAPER_EVENTS.userPaused, (paused) => setUserPausedState(!!paused));
+      await bind<{ label: string; reason: string }>(WALLPAPER_EVENTS.timedNotice, (n) => {
+        if (!n) return;
+        toast({ title: `${n.label}: ${n.reason}`, status: "info", duration: 3500 });
+        void refreshScreens();
+      });
     })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
-  // folders 持久化到 store（settings.json）+ 恢复时重新扫描壁纸
+    return () => {
+      disposed = true;
+      unlisteners.forEach((stop) => stop());
+    };
+  }, [refreshScreens, refreshSettings, refreshTimed, toast]);
+
+  // 读取持久化（文件夹、历史）
   useEffect(() => {
     (async () => {
       try {
-        const saved = await store.get<WallpaperFolder[]>(WALLPAPER_FOLDERS_KEY);
-        if (Array.isArray(saved) && saved.length > 0) {
-          setFolders(saved);
+        const savedFolders = await store.get<WallpaperFolder[]>(WALLPAPER_FOLDERS_KEY);
+        if (Array.isArray(savedFolders) && savedFolders.length > 0) {
+          setFolders(savedFolders);
           setFoldersReady(true);
-          return;
-        }
-      } catch {}
-      // 兼容旧版 localStorage
-      try {
-        const raw = localStorage.getItem("wp_folders");
-        if (raw) {
-          const old = JSON.parse(raw);
-          if (Array.isArray(old) && old.length > 0) {
-            setFolders(old);
-            await store.set(WALLPAPER_FOLDERS_KEY, old);
-            await store.save();
+        } else {
+          const raw = localStorage.getItem("wp_folders");
+          if (raw) {
+            const old = JSON.parse(raw);
+            if (Array.isArray(old) && old.length > 0) {
+              setFolders(old);
+              await store.set(WALLPAPER_FOLDERS_KEY, old);
+              await store.save();
+            }
           }
+          setFoldersReady(true);
         }
+      } catch {
+        setFoldersReady(true);
+      }
+      try {
+        const hist = await store.get<HistoryItem[]>(WALLPAPER_HISTORY_KEY);
+        if (Array.isArray(hist)) setHistory(hist);
       } catch {}
-      // 恢复流程结束（无论有没有读到）。之后才想允许持久化 effect 写入，
-      // 否则它会在本流程 setFolders 之前抢先把 `[]` 写回磁盘 → 用户的
-      // 已导入文件夹列表被静默清空（settings.json 里长期是空数组就是这个原因）。
-      setFoldersReady(true);
     })();
   }, []);
 
-  // folders 变化时持久化 + 重新扫描壁纸
+  // 文件夹变化：持久化 + 重新扫描
   useEffect(() => {
-    // 恢复未完成前绝不写盘：此时状态里还是初始的 `[]`，
-    // 一旦写入就等于把用户已保存的文件夹列表覆盖成空。
     if (!foldersReady) return;
-    // 先保存到 localStorage（即时生效）
     localStorage.setItem("wp_folders", JSON.stringify(folders));
-    // 再保存到 store（持久化到 settings.json）
     (async () => {
       try {
         await store.set(WALLPAPER_FOLDERS_KEY, folders);
@@ -492,316 +935,231 @@ export default function WallpaperPage() {
     })();
     if (folders.length === 0) {
       setWallpapers([]);
-      setThumbs({});
       return;
     }
-    // 扫描序号：切换/移除文件夹会有多次扫描并发，只有最后一次的结果允许落地，
-    // 否则先返回的旧结果会把新的列表覆盖掉（表现为刷新后图片顺序错乱/缺项）。
     const seq = ++scanSeqRef.current;
     (async () => {
       setLoading(true);
       try {
         let merged: string[] = [];
         for (const f of folders) {
-          const files = await invoke<string[]>("scan_wallpaper_folder", { dir: f.path, recursive: f.recursive });
+          let files: string[] = [];
+          try {
+            files = await scanWallpaperFolder(f.path, f.recursive);
+          } catch {
+            continue;
+          }
           if (seq !== scanSeqRef.current) return;
           merged = [...merged, ...files];
         }
-        const deduped = dedupe(merged);
-        setWallpapers(deduped);
-        // 换文件夹/重新扫描后回到首批，避免上次的「显示更多」把这次也一次铺满
+        setWallpapers(dedupe(merged));
         setVisibleCount(PAGE_SIZE);
-        // 清空上一批缩略图映射：路径可能已被移出列表，留着只会白占内存
-        setThumbs({});
-        // 只预取首批渲染（PAGE_SIZE 个）的缩略图；
-        // 整库预热会在用户看第一屏时后台解码几百张 4K 图，造成明显卡顿。
-        void loadThumbs(deduped, PAGE_SIZE);
-      } catch {
-        // 扫描失败不阻塞
       } finally {
         if (seq === scanSeqRef.current) setLoading(false);
       }
     })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folders, foldersReady]);
 
-  // 进入页面时读取系统当前壁纸（可反映其他应用/Windows 设置中的修改），补入历史
-  useEffect(() => {
-    (async () => {
-      try {
-        const current = await invoke<string | null>("get_current_wallpaper");
-        if (current) {
-          setHistory((prev) => {
-            const next = [{ path: current, time: Date.now() }, ...prev.filter((h) => h.path !== current)].slice(0, 12);
-            store.set(WALLPAPER_HISTORY_KEY, next).then(() => store.save());
-            return next;
-          });
-        }
-      } catch {
-        // 读取失败不阻塞页面
-      }
-    })();
+  const pushHistory = useCallback((path: string) => {
+    setHistory((prev) => {
+      const next = [{ path, time: Date.now() }, ...prev.filter((h) => h.path !== path)].slice(0, 12);
+      store.set(WALLPAPER_HISTORY_KEY, next).then(() => store.save());
+      return next;
+    });
   }, []);
 
-  // 读取当前动态壁纸（后端是唯一真源，重启后由 App 恢复）
-  useEffect(() => {
-    getDynamicWallpaper()
-      .then(setDynamic)
-      .catch(() => {
-        // 查询失败不影响页面其它功能
-      });
-  }, []);
-
-  // 动态壁纸选择状态需要持久化，供下次启动恢复
-  const persistDynamic = useCallback((info: DynamicWallpaperInfo | null) => {
-    store.set(DYNAMIC_WALLPAPER_STORE_KEY, info).then(() => store.save());
-  }, []);
-
-  // 设置壁纸并记录历史（GIF / HTML 走动态壁纸窗口，其他格式走系统 API）
+  /** 应用壁纸到目标屏幕（TARGET_ALL = 全部屏幕） */
   const applyWallpaper = useCallback(
-    async (path: string, index: number, showToast = true, shouldAbort?: () => boolean) => {
-      setSettingIndex(index);
+    async (path: string, label?: string | null) => {
+      setSettingPath(path);
       try {
-        const kind = dynamicWallpaperKind(path);
-        if (kind) {
-          // 轮换被关闭/重排后（shouldAbort 为真）不再继续应用壁纸，避免停用轮换后仍被切走一次。
-          if (shouldAbort?.()) return;
-          const info = await setDynamicWallpaper(path);
-          if (shouldAbort?.()) return;
-          setDynamic(info);
-          persistDynamic(info);
+        const target = label !== undefined ? label : targetLabel === TARGET_ALL ? null : targetLabel;
+        const outcome = await setWallpaperOn(path, target);
+        pushHistory(path);
+        if (outcome?.skippedTimed?.length) {
+          toast({
+            title: `${t("wallpaper.applied")}（${t("wallpaper.timedSkipped")}: ${outcome.skippedTimed.join(", ")}）`,
+            status: "info",
+            duration: 3000,
+          });
         } else {
-          await stopDynamicWallpaper();
-          if (shouldAbort?.()) return;
-          setDynamic(null);
-          persistDynamic(null);
-          await invoke("set_wallpaper", { path });
-        }
-        setHistory((prev) => {
-          const next = [{ path, time: Date.now() }, ...prev.filter((h) => h.path !== path)].slice(0, 12);
-          store.set(WALLPAPER_HISTORY_KEY, next).then(() => store.save());
-          return next;
-        });
-        if (showToast) {
           toast({ title: t("wallpaper.applied"), status: "success", duration: 2000 });
         }
+        setAttachError(null);
+        void refreshScreens();
       } catch (e) {
-        toast({ title: String(e), status: "error", duration: 3000 });
+        toast({ title: String(e), status: "error", duration: 4000 });
       } finally {
-        setSettingIndex(null);
+        setSettingPath(null);
       }
     },
-    [t, toast, persistDynamic],
+    [targetLabel, pushHistory, t, toast, refreshScreens],
   );
 
-  // 通过文件选择器直接挑一个 GIF / HTML 作为动态壁纸
-  const handlePickDynamic = useCallback(
-    async (kind: DynamicWallpaperKind) => {
+  /** 恢复静态壁纸（卸下窗口层壁纸，不写系统 SPI） */
+  const restoreStatic = useCallback(
+    async (label?: string | null) => {
+      try {
+        const target = label !== undefined ? label : targetLabel === TARGET_ALL ? null : targetLabel;
+        const outcome = await unsetWallpaperOn(target);
+        if (outcome?.skippedTimed?.length) {
+          toast({
+            title: `${t("wallpaper.restoredStatic")}（${t("wallpaper.timedSkipped")}: ${outcome.skippedTimed.join(", ")}）`,
+            status: "info",
+            duration: 3000,
+          });
+        } else {
+          toast({ title: t("wallpaper.restoredStatic"), status: "info", duration: 2000 });
+        }
+        void refreshScreens();
+      } catch (e) {
+        toast({ title: String(e), status: "error", duration: 4000 });
+      }
+    },
+    [targetLabel, t, toast, refreshScreens],
+  );
+
+  const toggleUserPaused = useCallback(async () => {
+    const next = !userPaused;
+    try {
+      await setUserPaused(next);
+      setUserPausedState(next);
+    } catch (e) {
+      toast({ title: String(e), status: "error", duration: 3000 });
+    }
+  }, [userPaused, toast]);
+
+  const toggleFullscreenPause = useCallback(
+    async (enabled: boolean) => {
+      setFullscreenPauseState(enabled);
+      try {
+        await setFullscreenPause(enabled);
+      } catch (e) {
+        setFullscreenPauseState(!enabled);
+        toast({ title: String(e), status: "error", duration: 3000 });
+      }
+    },
+    [toast],
+  );
+
+  const applyHtmlInteraction = useCallback(
+    (next: { mouse?: boolean; keyboard?: boolean; audio?: boolean }) => {
+      const payload = {
+        mouse: next.mouse ?? htmlMouse,
+        keyboard: next.keyboard ?? htmlKeyboard,
+        audio: next.audio ?? htmlAudio,
+      };
+      setHtmlMouse(payload.mouse);
+      setHtmlKeyboard(payload.keyboard);
+      setHtmlAudio(payload.audio);
+      setHtmlInteraction(payload).catch((e) => {
+        console.error("[Wallpaper] 保存 HTML 交互设置失败:", e);
+      });
+    },
+    [htmlMouse, htmlKeyboard, htmlAudio],
+  );
+
+  const importFolderPath = useCallback(
+    async (selected: string, recursive: boolean) => {
+      if (folders.some((f) => f.path === selected)) {
+        toast({ title: t("wallpaper.folderExists"), status: "info", duration: 2000 });
+        return;
+      }
+      setFolders((prev) => [...prev, { path: selected, recursive }]);
+    },
+    [t, toast, folders],
+  );
+
+  const handleImportFolder = useCallback(
+    async (recursive: boolean) => {
       try {
         const { open } = await import("@tauri-apps/plugin-dialog");
         const selected = await open({
-          directory: false,
+          directory: true,
           multiple: false,
-          title: t(kind === "gif" ? "wallpaper.dynamicGif" : kind === "video" ? "wallpaper.dynamicVideo" : "wallpaper.dynamicHtml"),
-          filters:
-            kind === "gif"
-              ? [{ name: "GIF", extensions: ["gif"] }]
-              : kind === "video"
-              ? [{ name: "视频", extensions: ["mp4", "webm", "mov", "mkv", "avi", "m4v"] }]
-              : [{ name: "HTML", extensions: ["html", "htm"] }],
+          title: recursive ? t("wallpaper.selectFolderRecursive") : t("wallpaper.selectFolderTitle"),
         });
         if (typeof selected !== "string") return;
-        setDynamicBusy(true);
-        const info = await setDynamicWallpaper(selected);
-        setDynamic(info);
-        persistDynamic(info);
-        // 记录到历史
-        setHistory((prev) => {
-          const next = [{ path: selected, time: Date.now() }, ...prev.filter((h) => h.path !== selected)].slice(0, 12);
-          store.set(WALLPAPER_HISTORY_KEY, next).then(() => store.save());
-          return next;
-        });
-        toast({ title: t("wallpaper.dynamicApplied"), status: "success", duration: 2500 });
+        await importFolderPath(selected, recursive);
       } catch (e) {
         toast({ title: String(e), status: "error", duration: 3000 });
-      } finally {
-        setDynamicBusy(false);
       }
     },
-    [t, toast, persistDynamic],
+    [t, toast, importFolderPath],
   );
 
-  // 停止动态壁纸（恢复系统壁纸）
-  const handleStopDynamic = useCallback(async () => {
-    try {
-      await stopDynamicWallpaper();
-      setDynamic(null);
-      persistDynamic(null);
-      toast({ title: t("wallpaper.dynamicStopped"), status: "info", duration: 2000 });
-    } catch (e) {
-      toast({ title: String(e), status: "error", duration: 3000 });
-    }
-  }, [t, toast, persistDynamic]);
-
-  // 轮换定时器：按 playlist 中每张壁纸的时长切换
-  useEffect(() => {
-    if (!rotateEnabled) return;
-    if (playlist.length === 0) return;
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    // 本次轮换的取消标记：关闭轮换/列表变化/卸载时置 true，正在进行的 applyWallpaper 不再落地。
-    let cancelled = false;
-    const item = playlist[playlistIndex % playlist.length];
-    if (item) {
-      void applyWallpaper(item.path, -1, false, () => cancelled);
-      timer = setTimeout(() => setPlaylistIndex((i) => (i + 1) % playlist.length), (item.durationMinutes || 10) * 60 * 1000);
-    }
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rotateEnabled, playlist, playlistIndex]);
-
-  // 保存轮换设置
-  const persistRotate = useCallback((enabled: boolean, interval: number) => {
-    store.set(WALLPAPER_ROTATE_KEY, enabled).then(() => store.save());
-    store.set(WALLPAPER_INTERVAL_KEY, interval).then(() => store.save());
-  }, []);
-
-  const handleRotateToggle = useCallback(
-    (e: { target: { checked: boolean } }) => {
-      const enabled = e.target.checked;
-      setRotateEnabled(enabled);
-      persistRotate(enabled, rotateInterval);
-      setPlaylistIndex(0);
-      if (!enabled) rotateIndexRef.current = 0;
-    },
-    [persistRotate, rotateInterval],
-  );
-
-  const handleIntervalChange = useCallback(
-    (_: string, value: number) => {
-      const v = Math.max(1, Math.min(1440, Math.round(value) || 1));
-      setRotateInterval(v);
-      persistRotate(rotateEnabled, v);
-    },
-    [persistRotate, rotateEnabled],
-  );
-
-  // 导入壁纸文件夹（可多次导入，合并结果）
-  //
-  // 只负责「把文件夹加进状态」，扫描交给上面的 folders effect 统一做。
-  // 原来的实现自己也扫一遍，而 setFolders 又触发 effect 再扫一遍，
-  // 导入一个文件夹会全量扫描两次（大图库时这就是卡顿来源之一）。
-  const importFolderPath = useCallback(async (selected: string, recursive: boolean) => {
-    if (folders.some((f) => f.path === selected)) {
-      toast({ title: t("wallpaper.folderExists"), status: "info", duration: 2000 });
-      return;
-    }
-    rotateIndexRef.current = 0;
-    setFolders((prev) => [...prev, { path: selected, recursive }]);
-  }, [t, toast, folders]);
-
-  const handleImportFolder = useCallback(async (recursive: boolean) => {
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({
-        directory: true,
-        multiple: false,
-        title: recursive ? t("wallpaper.selectFolderRecursive") : t("wallpaper.selectFolderTitle"),
-      });
-      if (typeof selected !== "string") return;
-      await importFolderPath(selected, recursive);
-    } catch (e) {
-      toast({ title: String(e), status: "error", duration: 3000 });
-    }
-  }, [t, toast, importFolderPath]);
-
-  // 移除已导入文件夹：重扫由 folders effect 统一负责（同上，避免扫两次）
-  const handleRemoveFolder = useCallback(
-    (folder: WallpaperFolder) => {
-      rotateIndexRef.current = 0;
-      setFolders((prev) => prev.filter((f) => f.path !== folder.path));
-    },
-    [],
-  );
-
-  // 右键：添加到循环播放列表
-  const addToPlaylist = useCallback(
-    (path: string) => {
-      setPlaylist((prev) => {
-        if (prev.some((p) => p.path === path)) return prev;
-        const next = [...prev, { path, durationMinutes: rotateInterval }];
-        store.set(WALLPAPER_PLAYLIST_KEY, next).then(() => store.save());
-        return next;
-      });
-      setCtxMenu(null);
-      toast({ title: t("wallpaper.addedToPlaylist"), status: "success", duration: 2000 });
-    },
-    [rotateInterval, t, toast],
-  );
-
-  // 右键：从列表移除（不删除磁盘文件）
   const removeWallpaper = useCallback(
     (path: string) => {
       setWallpapers((prev) => prev.filter((p) => p !== path));
-      setPlaylist((prev) => {
-        const next = prev.filter((p) => p.path !== path);
-        store.set(WALLPAPER_PLAYLIST_KEY, next).then(() => store.save());
-        return next;
-      });
-      setPlaylistIndex(0);
       setCtxMenu(null);
       toast({ title: t("wallpaper.removedFromList"), status: "info", duration: 2000 });
     },
     [t, toast],
   );
 
-  // 播放列表项时长修改
-  const updatePlaylistDuration = useCallback((path: string, value: number) => {
-    const v = Math.max(1, Math.min(1440, Math.round(value) || 1));
-    setPlaylist((prev) => {
-      const next = prev.map((p) => (p.path === path ? { ...p, durationMinutes: v } : p));
-      store.set(WALLPAPER_PLAYLIST_KEY, next).then(() => store.save());
-      return next;
-    });
-  }, []);
-
-  // 播放列表项移除
-  const removeFromPlaylist = useCallback((path: string) => {
-    setPlaylist((prev) => {
-      const next = prev.filter((p) => p.path !== path);
-      store.set(WALLPAPER_PLAYLIST_KEY, next).then(() => store.save());
-      return next;
-    });
-    setPlaylistIndex(0);
-  }, []);
-
-  // 编辑器保存回调
   const handleEditorSaved = useCallback((newPath?: string) => {
     if (newPath) {
       setWallpapers((prev) => (prev.includes(newPath) ? prev : [...prev, newPath]));
     }
   }, []);
 
+  const openBackupDir = useCallback(async () => {
+    try {
+      const dir = await getBackupDir();
+      await openPathInExplorer(dir);
+    } catch (e) {
+      toast({ title: String(e), status: "error", duration: 3000 });
+    }
+  }, [toast]);
+
+  const runAv1Diagnose = useCallback(
+    async (path: string) => {
+      try {
+        const diag = await diagnoseAv1(path);
+        setAv1Result({ path, diag });
+      } catch (e) {
+        toast({ title: String(e), status: "error", duration: 3000 });
+      }
+    },
+    [toast],
+  );
+
+  const ctxKind = ctxMenu ? wallpaperKindOf(ctxMenu.path) : null;
+  const timedScreenCount = timedRules ? Object.values(timedRules.screens).filter((r) => r.enabled).length : 0;
+  const visible = wallpapers.slice(0, visibleCount);
+
   return (
     <Box minH="100vh" p={6} onClick={() => setCtxMenu(null)} onContextMenu={() => setCtxMenu(null)}>
       <HStack mb={5} spacing={3}>
-        <IconButton
-          aria-label="back"
-          icon={<ArrowLeft />}
-          size="sm"
-          variant="ghost"
-          onClick={() => navigate("/")}
-        />
+        <IconButton aria-label="back" icon={<ArrowLeft />} size="sm" variant="ghost" onClick={() => navigate("/")} />
         <Heading as="h1" size="lg" color={headingColor}>
           {t("wallpaper.title")}
         </Heading>
+        <Box flex="1" />
+        <Button size="sm" leftIcon={<FolderCog size={14} />} variant="outline" onClick={openBackupDir}>
+          {t("wallpaper.backupDir")}
+        </Button>
       </HStack>
 
       <VStack spacing={5} align="stretch">
-        {/* 操作区：导入文件夹 + 已导入文件夹列表 + 轮换开关 */}
+        {attachError && (
+          <LiquidGlassCard px={4} py={3}>
+            <HStack spacing={2} color="red.400">
+              <Text fontSize="sm" flex="1" wordBreak="break-all">
+                {attachError}
+              </Text>
+              <IconButton
+                aria-label="dismiss"
+                size="xs"
+                variant="ghost"
+                icon={<X size={14} />}
+                onClick={() => setAttachError(null)}
+              />
+            </HStack>
+          </LiquidGlassCard>
+        )}
+
+        {/* 操作区：导入文件夹 + 暂停 / 全屏暂停 / 恢复静态 */}
         <LiquidGlassCard px={4} py={4}>
           <VStack align="stretch" spacing={3}>
             <HStack flexWrap="wrap" spacing={3}>
@@ -820,214 +1178,195 @@ export default function WallpaperPage() {
                 variant="outline"
                 size="sm"
                 onClick={() => handleImportFolder(true)}
-                isLoading={loading}
               >
                 {t("wallpaper.importFolderRecursive")}
               </Button>
-              <HStack ml="auto" spacing={2}>
-                <Text fontSize="sm" color={subTextColor}>
-                  {t("wallpaper.rotate")}
-                </Text>
-                <Switch size="sm" isChecked={rotateEnabled} onChange={handleRotateToggle} />
+              <Button
+                size="sm"
+                leftIcon={userPaused ? <Play size={14} /> : <Pause size={14} />}
+                colorScheme={userPaused ? "green" : "orange"}
+                variant="outline"
+                onClick={toggleUserPaused}
+              >
+                {userPaused ? t("wallpaper.resumeWallpaper") : t("wallpaper.pauseWallpaper")}
+              </Button>
+              <HStack spacing={2}>
                 <Text fontSize="xs" color={subTextColor}>
-                  {t("wallpaper.playlist")}
+                  {t("wallpaper.fullscreenPause")}
                 </Text>
+                <Switch
+                  size="sm"
+                  colorScheme="blue"
+                  isChecked={fullscreenPause}
+                  onChange={(e) => void toggleFullscreenPause(e.target.checked)}
+                />
               </HStack>
+              <Button
+                size="sm"
+                leftIcon={<MonitorPlay size={14} />}
+                variant="outline"
+                onClick={() => void restoreStatic(TARGET_ALL)}
+              >
+                {t("wallpaper.restoreStatic")}
+              </Button>
             </HStack>
             {folders.length > 0 && (
               <HStack flexWrap="wrap" spacing={2}>
                 {folders.map((f) => (
-                  <Tag key={f.path} size="md" colorScheme="blue" variant="subtle">
-                    <TagLabel maxW="240px" isTruncated title={f.path}>
+                  <Badge key={f.path} colorScheme="blue" variant="subtle" display="flex" alignItems="center" px={2} py={1} maxW="420px">
+                    <Text fontSize="xs" isTruncated title={f.path}>
                       {f.path}
-                    </TagLabel>
-                    <Badge fontSize="2xs" colorScheme={f.recursive ? "purple" : "gray"} ml={1}>
-                      {f.recursive ? "含子目录" : "仅当前"}
+                    </Text>
+                    <Badge ml={2} fontSize="2xs" colorScheme={f.recursive ? "purple" : "gray"}>
+                      {f.recursive ? t("wallpaper.recursiveBadge") : t("wallpaper.singleBadge")}
                     </Badge>
-                    <TagCloseButton onClick={() => handleRemoveFolder(f)} />
-                  </Tag>
+                    <IconButton
+                      aria-label="remove-folder"
+                      size="xs"
+                      variant="ghost"
+                      ml={1}
+                      icon={<X size={12} />}
+                      onClick={() => setFolders((prev) => prev.filter((x) => x.path !== f.path))}
+                    />
+                  </Badge>
                 ))}
               </HStack>
             )}
           </VStack>
         </LiquidGlassCard>
 
-        {/* 动态壁纸（BETA）：GIF 逐帧播放 / HTML 以完整网页渲染 */}
+        {/* 屏幕状态 + 应用目标 */}
         <LiquidGlassCard px={4} py={4}>
           <VStack align="stretch" spacing={3}>
-            <HStack spacing={2} flexWrap="wrap">
-              <MonitorPlay size={18} color={themeColorHex} />
-              <Text fontSize="md" fontWeight="semibold" color={headingColor}>
-                {t("wallpaper.dynamicTitle")}
+            <HStack flexWrap="wrap" spacing={3}>
+              <HStack spacing={2}>
+                <Monitor size={18} color={themeColorHex} />
+                <Text fontSize="md" fontWeight="semibold" color={headingColor}>
+                  {t("wallpaper.screens")}
+                </Text>
+              </HStack>
+              <Box flex="1" />
+              <Text fontSize="xs" color={subTextColor}>
+                {t("wallpaper.applyTarget")}
               </Text>
-              <BetaTag />
-              {dynamic && (
-                <Badge colorScheme="green" variant="subtle" fontSize="xs">
-                  {t("wallpaper.dynamicActive")}
-                </Badge>
-              )}
+              <Select size="xs" width="220px" value={targetLabel} onChange={(e) => setTargetLabel(e.target.value)}>
+                <option value={TARGET_ALL}>{t("wallpaper.allScreens")}</option>
+                {screens.map((s) => (
+                  <option key={s.label} value={s.label}>
+                    {s.name} ({s.width}×{s.height})
+                  </option>
+                ))}
+              </Select>
             </HStack>
-            <HStack spacing={2} flexWrap="wrap">
-              <Button
-                size="sm"
-                leftIcon={<Film />}
-                rightIcon={<BetaTag />}
-                colorScheme="purple"
-                variant="outline"
-                isLoading={dynamicBusy}
-                onClick={() => handlePickDynamic("gif")}
-              >
-                {t("wallpaper.dynamicGif")}
-              </Button>
-              <Button
-                size="sm"
-                leftIcon={<FileCode2 />}
-                rightIcon={<BetaTag />}
-                colorScheme="purple"
-                variant="outline"
-                isLoading={dynamicBusy}
-                onClick={() => handlePickDynamic("html")}
-              >
-                {t("wallpaper.dynamicHtml")}
-              </Button>
-              <Button
-                size="sm"
-                leftIcon={<MonitorPlay />}
-                rightIcon={<BetaTag />}
-                colorScheme="purple"
-                variant="outline"
-                isLoading={dynamicBusy}
-                onClick={() => handlePickDynamic("video")}
-              >
-                {t("wallpaper.dynamicVideo")}
-              </Button>
-              {dynamic && (
-                <Button size="sm" leftIcon={<Square />} colorScheme="red" variant="ghost" onClick={handleStopDynamic}>
-                  {t("wallpaper.dynamicStop")}
-                </Button>
-              )}
-            </HStack>
-            {/* HTML/视频壁纸交互设置 */}
-            <HStack spacing={4} mt={2} fontSize="xs" flexWrap="wrap">
-              <HStack spacing={1}>
-                <Text color={subTextColor}>鼠标</Text>
-                <Switch
-                  size="sm"
-                  isChecked={htmlMouse}
-                  onChange={(e) => {
-                    const v = e.target.checked;
-                    setHtmlMouse(v);
-                    applyHtmlInteraction({ mouse: v });
-                  }}
-                />
-              </HStack>
-              <HStack spacing={1}>
-                <Text color={subTextColor}>键盘</Text>
-                <Switch
-                  size="sm"
-                  isChecked={htmlKeyboard}
-                  onChange={(e) => {
-                    const v = e.target.checked;
-                    setHtmlKeyboard(v);
-                    applyHtmlInteraction({ keyboard: v });
-                  }}
-                />
-              </HStack>
-              <HStack spacing={1}>
-                <Text color={subTextColor}>音频</Text>
-                <Switch
-                  size="sm"
-                  isChecked={htmlAudio}
-                  onChange={(e) => {
-                    const v = e.target.checked;
-                    setHtmlAudio(v);
-                    applyHtmlInteraction({ audio: v });
-                  }}
-                />
-              </HStack>
-            </HStack>
-            <Text fontSize="xs" color={subTextColor} isTruncated title={dynamic?.path}>
-              {dynamic ? `${dynamic.kind.toUpperCase()} · ${dynamic.path}` : t("wallpaper.dynamicHint")}
-            </Text>
+            <SimpleGrid columns={{ base: 1, md: 2, lg: 3 }} spacing={3}>
+              {screens.map((s) => (
+                <Box key={s.label} p={3} borderRadius="lg" border="1px solid" borderColor="whiteAlpha.300">
+                  <HStack justify="space-between" mb={1}>
+                    <Text fontSize="sm" fontWeight="semibold" color={headingColor} isTruncated title={s.name}>
+                      {s.name}
+                    </Text>
+                    <Badge fontSize="2xs" colorScheme="gray">
+                      {s.width}×{s.height}
+                    </Badge>
+                  </HStack>
+                  <Text fontSize="xs" color={subTextColor} isTruncated title={s.wallpaperPath ?? ""}>
+                    {s.wallpaperPath ? baseName(s.wallpaperPath) : t("wallpaper.none")}
+                  </Text>
+                  <HStack mt={2} spacing={2}>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setTargetLabel(s.label);
+                      }}
+                    >
+                      {t("wallpaper.selectThisScreen")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      colorScheme="red"
+                      isDisabled={!s.wallpaperPath}
+                      onClick={() => void restoreStatic(s.label)}
+                    >
+                      {t("wallpaper.restoreStatic")}
+                    </Button>
+                  </HStack>
+                </Box>
+              ))}
+            </SimpleGrid>
           </VStack>
         </LiquidGlassCard>
 
-        {/* 空列表提示 */}
-        {rotateEnabled && playlist.length === 0 && (
-          <LiquidGlassCard px={4} py={3}>
-            <Text fontSize="sm" color="orange.300" textAlign="center">
-              轮换已开启，请右键点击壁纸选择"加入轮换列表"
-            </Text>
-          </LiquidGlassCard>
-        )}
-
-        {/* 循环播放列表 */}
-        {playlist.length > 0 && (
-          <LiquidGlassCard px={4} py={4}>
-            <HStack mb={3}>
-              <ListMusic size={18} color={themeColorHex} />
+        {/* 定时切换 + HTML 交互 */}
+        <LiquidGlassCard px={4} py={4}>
+          <VStack align="stretch" spacing={3}>
+            <HStack flexWrap="wrap" spacing={3}>
+              <Clock size={18} color={themeColorHex} />
               <Text fontSize="md" fontWeight="semibold" color={headingColor}>
-                {t("wallpaper.playlist")}
+                {t("wallpaper.timedTitle")}
               </Text>
+              <Text fontSize="xs" color={subTextColor}>
+                {timedScreenCount > 0 ? `(${timedScreenCount})` : ""}
+              </Text>
+              <Box flex="1" />
+              <Button
+                size="sm"
+                leftIcon={<Clock size={14} />}
+                colorScheme="purple"
+                variant="outline"
+                onClick={() => {
+                  setTimedInitialAdd(null);
+                  setTimedOpen(true);
+                }}
+              >
+                {t("wallpaper.timedOpen")}
+              </Button>
             </HStack>
-            <VStack spacing={2} align="stretch">
-              {playlist.map((item) => (
-                <HStack key={item.path} spacing={3}>
-                  {dynamicWallpaperKind(item.path) === "html" ? (
-                    <Box
-                      boxSize="48px"
-                      bg="purple.900"
-                      borderRadius="md"
-                      display="flex"
-                      alignItems="center"
-                      justifyContent="center"
-                      color="purple.200"
-                      flexShrink={0}
-                    >
-                      <FileCode2 size={20} />
-                    </Box>
-                  ) : (
-                    <Image
-                      src={convertFileSrc(item.path)}
-                      alt=""
-                      boxSize="48px"
-                      objectFit="cover"
-                      borderRadius="md"
-                      fallback={<Box boxSize="48px" bg="gray.600" borderRadius="md" />}
-                    />
-                  )}
-                  <Text fontSize="xs" color={subTextColor} maxW="260px" isTruncated flex="1">
-                    {item.path}
-                  </Text>
-                  <NumberInput
-                    size="xs"
-                    width="90px"
-                    min={1}
-                    max={1440}
-                    value={item.durationMinutes}
-                    onChange={(_, v) => updatePlaylistDuration(item.path, v)}
-                  >
-                    <NumberInputField />
-                    <NumberInputStepper>
-                      <NumberIncrementStepper />
-                      <NumberDecrementStepper />
-                    </NumberInputStepper>
-                  </NumberInput>
-                  <Text fontSize="xs" color={subTextColor}>
-                    {t("wallpaper.intervalUnit")}
-                  </Text>
-                  <IconButton
-                    size="xs"
-                    icon={<Trash2 />}
-                    aria-label="remove"
-                    variant="ghost"
-                    onClick={() => removeFromPlaylist(item.path)}
-                  />
-                </HStack>
-              ))}
-            </VStack>
-          </LiquidGlassCard>
-        )}
+            <Divider />
+            <HStack flexWrap="wrap" spacing={5}>
+              <HStack spacing={2}>
+                <Volume2 size={16} color={themeColorHex} />
+                <Text fontSize="sm" fontWeight="semibold" color={headingColor}>
+                  {t("wallpaper.htmlInteraction")}
+                </Text>
+              </HStack>
+              <HStack spacing={2}>
+                <Text fontSize="xs" color={subTextColor}>
+                  {t("wallpaper.htmlMouse")}
+                </Text>
+                <Switch
+                  size="sm"
+                  colorScheme="blue"
+                  isChecked={htmlMouse}
+                  onChange={(e) => applyHtmlInteraction({ mouse: e.target.checked })}
+                />
+              </HStack>
+              <HStack spacing={2}>
+                <Text fontSize="xs" color={subTextColor}>
+                  {t("wallpaper.htmlKeyboard")}
+                </Text>
+                <Switch
+                  size="sm"
+                  colorScheme="blue"
+                  isChecked={htmlKeyboard}
+                  onChange={(e) => applyHtmlInteraction({ keyboard: e.target.checked })}
+                />
+              </HStack>
+              <HStack spacing={2}>
+                <Text fontSize="xs" color={subTextColor}>
+                  {t("wallpaper.htmlAudio")}
+                </Text>
+                <Switch
+                  size="sm"
+                  colorScheme="blue"
+                  isChecked={htmlAudio}
+                  onChange={(e) => applyHtmlInteraction({ audio: e.target.checked })}
+                />
+              </HStack>
+            </HStack>
+          </VStack>
+        </LiquidGlassCard>
 
         {/* 壁纸网格 */}
         {wallpapers.length > 0 && (
@@ -1042,19 +1381,17 @@ export default function WallpaperPage() {
               </Text>
             </HStack>
             <SimpleGrid columns={{ base: 3, md: 4, lg: 6 }} spacing={3}>
-              {wallpapers.slice(0, visibleCount).map((path, index) => (
+              {visible.map((path) => (
                 <Box
                   key={path}
                   position="relative"
                   borderRadius="lg"
                   overflow="hidden"
                   border="2px solid"
-                  // content-visibility：让 Chromium 跳过视口外格子的布局与绘制。
-                  // 渲染一大批缩略图时这是最省的一招，且不影响滚动位置。
                   css={{ contentVisibility: "auto", containIntrinsicSize: "160px" }}
-                  borderColor={settingIndex === index ? themeColorHex : "transparent"}
+                  borderColor={settingPath === path ? themeColorHex : "transparent"}
                   cursor="pointer"
-                  onClick={() => applyWallpaper(path, index)}
+                  onClick={() => void applyWallpaper(path)}
                   onContextMenu={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
@@ -1062,21 +1399,16 @@ export default function WallpaperPage() {
                   }}
                   _hover={{ borderColor: themeColorHex }}
                 >
-                  <WallpaperThumb path={path} thumb={thumbs[path]} />
-                  {dynamicWallpaperKind(path) === "gif" && (
-                    <Box position="absolute" top={1} right={1}>
-                      <BetaTag />
+                  <WallpaperThumb path={path} videoAttempt={thumbAttempts[path] ?? 0} />
+                  {screens.some((s) => s.wallpaperPath === path) && (
+                    <Box position="absolute" top={1} left={1}>
+                      <Badge colorScheme="green" variant="solid" fontSize="2xs">
+                        {t("wallpaper.dynamicActive")}
+                      </Badge>
                     </Box>
                   )}
-                  {settingIndex === index && (
-                    <Box
-                      position="absolute"
-                      inset={0}
-                      display="flex"
-                      alignItems="center"
-                      justifyContent="center"
-                      bg="blackAlpha.500"
-                    >
+                  {settingPath === path && (
+                    <Box position="absolute" inset={0} display="flex" alignItems="center" justifyContent="center" bg="blackAlpha.500">
                       <Spinner size="sm" color="white" />
                     </Box>
                   )}
@@ -1084,19 +1416,8 @@ export default function WallpaperPage() {
               ))}
             </SimpleGrid>
             {wallpapers.length > visibleCount && (
-              <Button
-                mt={4}
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  // 追加一批：滚动位置保持不变，用户继续往下看即可
-                  const next = visibleCount + PAGE_SIZE;
-                  setVisibleCount(next);
-                  // 新露出的项也要有缩略图，按批补取
-                  void loadThumbs(wallpapers.slice(visibleCount, next));
-                }}
-              >
-                显示更多（还有 {wallpapers.length - visibleCount} 张）
+              <Button mt={4} size="sm" variant="outline" onClick={() => setVisibleCount((v) => v + PAGE_SIZE)}>
+                {t("wallpaper.showMore")} ({wallpapers.length - visibleCount})
               </Button>
             )}
             <Button
@@ -1105,12 +1426,7 @@ export default function WallpaperPage() {
               size="sm"
               leftIcon={<RefreshCw />}
               variant="outline"
-              onClick={() => {
-                rotateIndexRef.current = 0;
-                // 真正重新扫描：原来只是 setWallpapers([...wallpapers])，
-                // 引用变了但内容一样，磁盘上新加的图根本不会出现。
-                setFolders((prev) => [...prev]);
-              }}
+              onClick={() => setFolders((prev) => [...prev])}
             >
               {t("wallpaper.refresh")}
             </Button>
@@ -1127,7 +1443,7 @@ export default function WallpaperPage() {
               </Text>
             </HStack>
             <SimpleGrid columns={{ base: 4, md: 6, lg: 8 }} spacing={3}>
-              {history.map((h, idx) => (
+              {history.map((h) => (
                 <Box
                   key={h.path + h.time}
                   position="relative"
@@ -1136,9 +1452,7 @@ export default function WallpaperPage() {
                   border="2px solid"
                   borderColor="transparent"
                   cursor="pointer"
-                  // 原来用 history.indexOf(h)：每项都要线性查找，O(n²)；
-                  // map 已经给了下标，直接用。
-                  onClick={() => applyWallpaper(h.path, idx)}
+                  onClick={() => void applyWallpaper(h.path)}
                   onContextMenu={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
@@ -1146,7 +1460,7 @@ export default function WallpaperPage() {
                   }}
                   _hover={{ borderColor: themeColorHex }}
                 >
-                  <WallpaperThumb path={h.path} thumb={thumbs[h.path]} />
+                  <WallpaperThumb path={h.path} videoAttempt={thumbAttempts[h.path] ?? 0} />
                 </Box>
               ))}
             </SimpleGrid>
@@ -1170,13 +1484,20 @@ export default function WallpaperPage() {
           left={ctxMenu.x}
           zIndex={1401}
           bg={liquidGlassEnabled ? glassMenuBg : menuBg}
-          sx={liquidGlassEnabled ? { backdropFilter: `blur(${liquidGlassBlur}px) saturate(1.3)`, WebkitBackdropFilter: `blur(${liquidGlassBlur}px) saturate(1.3)` } : undefined}
+          sx={
+            liquidGlassEnabled
+              ? {
+                  backdropFilter: `blur(${liquidGlassBlur}px) saturate(1.3)`,
+                  WebkitBackdropFilter: `blur(${liquidGlassBlur}px) saturate(1.3)`,
+                }
+              : undefined
+          }
           borderRadius="md"
           boxShadow="lg"
           p={1}
           spacing={0}
           align="stretch"
-          minW="200px"
+          minW="220px"
           border="1px solid"
           borderColor={liquidGlassEnabled ? glassMenuBorder : menuBorder}
           onContextMenu={(e) => {
@@ -1188,23 +1509,96 @@ export default function WallpaperPage() {
             size="sm"
             variant="ghost"
             justifyContent="flex-start"
-            leftIcon={<ListMusic size={14} />}
-            onClick={() => addToPlaylist(ctxMenu.path)}
+            leftIcon={<MonitorPlay size={14} />}
+            onClick={() => {
+              void applyWallpaper(ctxMenu.path);
+              setCtxMenu(null);
+            }}
           >
-            {t("wallpaper.menuAddToPlaylist")}
+            {t("wallpaper.menuApply")}
           </Button>
           <Button
             size="sm"
             variant="ghost"
             justifyContent="flex-start"
-            leftIcon={<Pencil size={14} />}
+            leftIcon={<Clock size={14} />}
             onClick={() => {
-              setEditingPath(ctxMenu.path);
+              setTimedInitialAdd(ctxMenu.path);
+              setTimedOpen(true);
               setCtxMenu(null);
             }}
           >
-            {t("wallpaper.menuEdit")}
+            {t("wallpaper.menuTimed")}
           </Button>
+          {ctxKind === "video" && (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                justifyContent="flex-start"
+                leftIcon={<Sparkles size={14} />}
+                onClick={() => {
+                  setRepairMode(false);
+                  setOptimizePath(ctxMenu.path);
+                  setCtxMenu(null);
+                }}
+              >
+                {t("wallpaper.menuOptimize")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                justifyContent="flex-start"
+                leftIcon={<Wrench size={14} />}
+                onClick={() => {
+                  setRepairMode(true);
+                  setOptimizePath(ctxMenu.path);
+                  setCtxMenu(null);
+                }}
+              >
+                {t("wallpaper.menuRepair")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                justifyContent="flex-start"
+                leftIcon={<RotateCcw size={14} />}
+                onClick={() => {
+                  setThumbAttempts((prev) => ({ ...prev, [ctxMenu.path]: (prev[ctxMenu.path] ?? 0) + 1 }));
+                  setCtxMenu(null);
+                }}
+              >
+                {t("wallpaper.menuRegenThumb")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                justifyContent="flex-start"
+                leftIcon={<ShieldCheck size={14} />}
+                onClick={() => {
+                  const p = ctxMenu.path;
+                  setCtxMenu(null);
+                  void runAv1Diagnose(p);
+                }}
+              >
+                {t("wallpaper.menuAv1")}
+              </Button>
+            </>
+          )}
+          {ctxKind === "image" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              justifyContent="flex-start"
+              leftIcon={<Pencil size={14} />}
+              onClick={() => {
+                setEditingPath(ctxMenu.path);
+                setCtxMenu(null);
+              }}
+            >
+              {t("wallpaper.menuEdit")}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="ghost"
@@ -1218,13 +1612,76 @@ export default function WallpaperPage() {
         </VStack>
       )}
 
-      {/* 图片编辑器 */}
+      {/* 图片编辑器（仅图片） */}
       {editingPath && (
-        <WallpaperEditor
-          path={editingPath}
-          onClose={() => setEditingPath(null)}
-          onSaved={handleEditorSaved}
+        <WallpaperEditor path={editingPath} onClose={() => setEditingPath(null)} onSaved={handleEditorSaved} />
+      )}
+
+      {/* 视频优化 / 一键修复 */}
+      {optimizePath && (
+        <OptimizeModal
+          path={optimizePath}
+          oneClickRepair={repairMode}
+          onClose={() => setOptimizePath(null)}
+          onDone={(p) => {
+            // 转码替换后旧封面缓存已失效：下一次渲染自动重新生成
+            setThumbAttempts((prev) => ({ ...prev, [p]: (prev[p] ?? 0) + 1 }));
+          }}
         />
+      )}
+
+      {/* 定时切换规则 */}
+      <TimedModal
+        open={timedOpen}
+        screens={screens}
+        mediaPaths={wallpapers}
+        initialAdd={timedInitialAdd}
+        onClose={() => setTimedOpen(false)}
+        onSaved={(rules) => setTimedRules(rules)}
+      />
+
+      {/* AV1 诊断结果 */}
+      {av1Result && (
+        <Modal isOpen onClose={() => setAv1Result(null)} size="md" isCentered>
+          <ModalOverlay />
+          <ModalContent>
+            <ModalHeader>{t("wallpaper.av1Title")}</ModalHeader>
+            <ModalCloseButton />
+            <ModalBody>
+              <VStack align="stretch" spacing={3}>
+                <Text fontSize="sm" color="gray.400" wordBreak="break-all">
+                  {baseName(av1Result.path)}
+                </Text>
+                <Text fontSize="sm">
+                  {av1Result.diag.isAv1 ? t("wallpaper.av1IsAv1") : t("wallpaper.av1NotAv1")}
+                </Text>
+                {av1Result.diag.isAv1 && (
+                  <Text fontSize="sm" color={av1Result.diag.decoderAvailable ? "green.400" : "orange.400"}>
+                    {av1Result.diag.decoderAvailable ? t("wallpaper.av1Available") : t("wallpaper.av1Missing")}
+                  </Text>
+                )}
+                {av1Result.diag.needsExtension && (
+                  <HStack>
+                    <Button size="sm" colorScheme="orange" onClick={() => openAv1ExtensionStore().catch(() => {})}>
+                      {t("wallpaper.av1OpenStore")}
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => openAv1ExtensionPage().catch(() => {})}>
+                      {t("wallpaper.av1OpenPage")}
+                    </Button>
+                  </HStack>
+                )}
+              </VStack>
+            </ModalBody>
+            <ModalFooter>
+              <Button size="sm" variant="ghost" mr={2} onClick={() => void runAv1Diagnose(av1Result.path)}>
+                {t("wallpaper.av1Recheck")}
+              </Button>
+              <Button size="sm" colorScheme="blue" onClick={() => setAv1Result(null)}>
+                {t("wallpaper.close")}
+              </Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
       )}
     </Box>
   );

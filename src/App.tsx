@@ -84,12 +84,6 @@ import { DynamicIslandHost } from "./components/ui/dynamic-island";
 import { AccelIslandBridge } from "./components/ui/accel-island-bridge";
 import { IslandRemoteBridge } from "./components/ui/island-remote-bridge";
 import { store } from "./lib/store";
-import {
-  DYNAMIC_WALLPAPER_STORE_KEY,
-  dynamicWallpaperKind,
-  setDynamicWallpaper,
-  type DynamicWallpaperInfo,
-} from "./lib/dynamic-wallpaper";
 
 /** 启动完成后展示一次开屏广告弹窗（ads 为空时不显示任何内容） */
 function StartupAdHost() {
@@ -232,25 +226,8 @@ function MainWindowEffects({ musicOnly = false }: { musicOnly?: boolean }) {
     };
   }, [musicOnly]);
 
-  // 恢复上次使用的动态壁纸（GIF / HTML）。延迟到启动流程稳定后再创建置底窗口，
-  // 避免与开屏动画/主窗口首帧抢 WebView2 资源。音乐专属模式不恢复。
-  useEffect(() => {
-    if (musicOnly) return;
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const saved = await store.get<DynamicWallpaperInfo>(DYNAMIC_WALLPAPER_STORE_KEY);
-        if (cancelled || !saved?.path || !dynamicWallpaperKind(saved.path)) return;
-        await setDynamicWallpaper(saved.path);
-      } catch (e) {
-        console.error("恢复动态壁纸失败:", e);
-      }
-    }, 1500);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [musicOnly]);
+  // 桌面壁纸的启动恢复已移到 Rust 端（wallpaper::start_restore，按每屏分配
+  // 自动挂载，主窗口最小化 / 关闭后照常运行），前端不再主动恢复动态壁纸。
 
   return null;
 }

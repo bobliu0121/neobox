@@ -59,7 +59,8 @@
       "resources/binaries/fxvad/presets/*",
       "resources/binaries/PawnIO_setup.exe",
       "resources/vive/*",
-      "resources/qishui-auth/*"
+      "resources/qishui-auth/*",
+      "resources/av1-probe.mp4"
     ],
     "icon": [
       "icons/32x32.png",

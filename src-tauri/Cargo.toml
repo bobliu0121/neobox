@@ -180,6 +180,11 @@ windows = { version = "0.58", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
     "Win32_System_Power",
+    # 以下为壁纸模块移植自幻梦桌面 LivePaper 的桌面层挂载 / 全屏检测 / 媒体转码所需
+    "Win32_UI_HiDpi",
+    "Win32_System_Variant",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemInformation",
 ] }
 
 # ─────────────────────────────────────────────────────────────────────────────

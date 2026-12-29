@@ -56,6 +56,7 @@ import {
   LuGitBranch,
   LuMessageCircle,
   LuCloud,
+  LuMonitorPlay,
 } from "react-icons/lu";
 import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -73,6 +74,8 @@ import { useFileDrop } from "@/hooks/use-file-drop";
 import { FileDropOverlay } from "@/components/ui/file-drop-overlay";
 import { LiquidGlassButton } from "@/components/special/liquid-glass-button";
 import { LiquidGlassMenuItem } from "@/components/special/liquid-glass-menu-item";
+// 幻梦桌面 LivePaper（zm）Apache-2.0 许可全文（构建期以 ?raw 内联）
+import apacheLicenseText from "@/assets/licenses/apache-2.0.txt?raw";
 import { ThemeSwitch } from "@/components/special/theme-switch";
 import { CustomSelect } from "@/components/special/custom-select";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -2748,7 +2751,17 @@ function AboutSettings() {
       url: CLOUDY_REPO_URL,
       icon: <LuCloud size={20} />,
     },
+    {
+      key: "zm",
+      title: "幻梦桌面 LivePaper (zm)",
+      subtitle: "defeatedperson · github.com/defeatedperson/zm · Apache-2.0",
+      desc: t("settings.aboutSettings.ackZmDesc"),
+      url: "https://github.com/defeatedperson/zm",
+      icon: <LuMonitorPlay size={20} />,
+    },
   ];
+  // 「查看协议」弹窗：展示 zm 的 Apache-2.0 许可全文与改编说明
+  const [zmLicenseOpen, setZmLicenseOpen] = useState(false);
 
   // ⚠️ 版本号必须运行时从 Tauri 读取，不能硬编码。
   // 这里曾写死 "1.2.1"，导致「关于」页永远显示 1.2.1，
@@ -3296,6 +3309,19 @@ function AboutSettings() {
                   <Text fontSize="xs" color={subLabelColor} mt={1} lineHeight={1.6} whiteSpace="normal">
                     {item.desc}
                   </Text>
+                  {item.key === "zm" && (
+                    <Button
+                      size="xs"
+                      mt={2}
+                      variant="outline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setZmLicenseOpen(true);
+                      }}
+                    >
+                      {t("settings.aboutSettings.ackZmLicense")}
+                    </Button>
+                  )}
                 </VStack>
                 <Box color={arrowColor} _groupHover={{ color: getActiveColor() }} flexShrink={0}>
                   <Text fontSize="xl" lineHeight="1">›</Text>
@@ -3304,6 +3330,46 @@ function AboutSettings() {
             </LiquidGlassCard>
           ))}
         </SimpleGrid>
+        {/* 第三方组件（zm）许可协议全文弹窗 */}
+        <Modal
+          isOpen={zmLicenseOpen}
+          onClose={() => setZmLicenseOpen(false)}
+          size="3xl"
+          isCentered
+          scrollBehavior="inside"
+        >
+          <ModalOverlay />
+          <ModalContent>
+            <ModalHeader fontSize="md">
+              {t("settings.aboutSettings.licenseTitle")}
+            </ModalHeader>
+            <ModalCloseButton />
+            <ModalBody>
+              <Text fontSize="sm" color={subLabelColor} mb={3} lineHeight={1.7}>
+                {t("settings.aboutSettings.ackZmDesc")}
+              </Text>
+              <Box
+                as="pre"
+                fontSize="xs"
+                lineHeight={1.5}
+                whiteSpace="pre-wrap"
+                fontFamily="mono"
+                p={3}
+                borderRadius="md"
+                bg="blackAlpha.300"
+                maxH="55vh"
+                overflowY="auto"
+              >
+                {apacheLicenseText}
+              </Box>
+            </ModalBody>
+            <ModalFooter>
+              <Button size="sm" onClick={() => setZmLicenseOpen(false)}>
+                {t("settings.aboutSettings.licenseClose")}
+              </Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
       </Box>
 
       <LiquidGlassCard p={6} boxShadow="sm" mb={6}>

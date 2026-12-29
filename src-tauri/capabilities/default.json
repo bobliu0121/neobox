@@ -12,7 +12,8 @@
     "desktop-lyrics",
     "vertical-overlay",
     "dynamic-island",
-    "wallpaper-window"
+    "wallpaper-window",
+    "wallpaper-*"
   ],
   "permissions": [
     "core:default",

@@ -143,7 +143,7 @@ mod native_menu {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, IsWindow, PostMessageW,
-        SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU, MF_SEPARATOR, MF_STRING,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU, MF_POPUP, MF_SEPARATOR, MF_STRING,
         SW_SHOWNA, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
         WS_EX_TOOLWINDOW, WS_POPUP,
     };
@@ -153,6 +153,10 @@ mod native_menu {
     const ID_CLEAN_MEMORY: u32 = 1002;
     const ID_CHECK_UPDATE: u32 = 1003;
     const ID_EXIT: u32 = 1004;
+    // 壁纸二级菜单项
+    const ID_WP_PAUSE_TOGGLE: u32 = 2001;
+    const ID_WP_START: u32 = 2002;
+    const ID_WP_RESTORE_STATIC: u32 = 2003;
 
     /// 托盘菜单专用 owner 窗口句柄（懒创建，进程退出随进程销毁）
     static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -229,6 +233,40 @@ mod native_menu {
             }
 
             AppendMenuW(menu, MF_STRING, ID_OPEN_MAIN as usize, to_wide("打开主窗口").as_ptr());
+            // 壁纸二级菜单：暂停/恢复播放、启动桌面壁纸、恢复静态壁纸
+            // （每次弹出时现查暂停状态，原生菜单不支持原地刷新文案）
+            let wp_menu: HMENU = CreatePopupMenu();
+            if !wp_menu.is_null() {
+                let pause_label = if crate::wallpaper::user_paused() {
+                    "恢复播放"
+                } else {
+                    "暂停壁纸"
+                };
+                AppendMenuW(
+                    wp_menu,
+                    MF_STRING,
+                    ID_WP_PAUSE_TOGGLE as usize,
+                    to_wide(pause_label).as_ptr(),
+                );
+                AppendMenuW(
+                    wp_menu,
+                    MF_STRING,
+                    ID_WP_START as usize,
+                    to_wide("启动桌面壁纸").as_ptr(),
+                );
+                AppendMenuW(
+                    wp_menu,
+                    MF_STRING,
+                    ID_WP_RESTORE_STATIC as usize,
+                    to_wide("恢复静态壁纸").as_ptr(),
+                );
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    wp_menu as usize,
+                    to_wide("壁纸").as_ptr(),
+                );
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, ID_CLEAN_MEMORY as usize, to_wide("清理内存").as_ptr());
             if !is_store_packaged() {
@@ -269,6 +307,36 @@ mod native_menu {
                 ID_CHECK_UPDATE => {
                     super::show_main_window(app);
                     let _ = app.emit("check-update", ());
+                }
+                ID_WP_PAUSE_TOGGLE => {
+                    let next = !crate::wallpaper::user_paused();
+                    if let Err(e) = crate::wallpaper::apply_user_paused(app, next) {
+                        log::warn!("[tray] 切换壁纸暂停失败: {e}");
+                    }
+                }
+                ID_WP_START => {
+                    // 原生菜单在事件循环线程上，切到后台线程执行挂载避免阻塞消息循环
+                    let app2 = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = crate::wallpaper::reapply_last(&app2).await {
+                            log::warn!("[tray] 启动桌面壁纸失败: {e}");
+                            let _ = app2.emit(
+                                "wallpaper:attach-error",
+                                format!("启动桌面壁纸失败：{e}"),
+                            );
+                        }
+                    });
+                }
+                ID_WP_RESTORE_STATIC => {
+                    let app2 = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        // 恢复静态壁纸 = 卸下窗口层壁纸（不再写系统 SPI 壁纸）
+                        if let Err(e) =
+                            crate::wallpaper::unset_wallpaper_on(app2.clone(), None).await
+                        {
+                            log::warn!("[tray] 恢复静态壁纸失败: {e}");
+                        }
+                    });
                 }
                 ID_EXIT => super::perform_exit(app),
                 _ => {} // 0 = 未选择（点击外部/Esc）
@@ -326,6 +394,13 @@ pub(crate) fn perform_exit(app: &tauri::AppHandle) {
             let _ = w.hide();
         }
     }
+    for (label, w) in app.webview_windows() {
+        if label.starts_with("wallpaper-") {
+            let _ = w.hide();
+        }
+    }
+    // 卸下桌面层壁纸窗口并重绘宿主，避免退出后桌面残留残影
+    crate::wallpaper::shutdown_cleanup(app);
     // 给 Windows 消息队列一点时间处理隐藏操作
     std::thread::sleep(std::time::Duration::from_millis(50));
     app.exit(0);

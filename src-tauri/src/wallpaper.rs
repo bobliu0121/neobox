@@ -1,1003 +1,895 @@
-//! 壁纸管理：系统静态壁纸 + 动态壁纸（GIF / HTML，BETA）。
-//!
-//! # 动态壁纸
-//!
-//! 动态壁纸是一个**透明、无边框、鼠标穿透**的 WebView2 窗口，挂到 Windows
-//! 桌面壁纸层（`WorkerW`，位于桌面图标之下）：
-//!
-//! - **GIF**：加载应用内 `/wallpaper-window` 页面，页面用 `<img>` 以
-//!   `object-fit: cover` 铺满整块屏幕播放；
-//! - **HTML**：同一个页面里用全屏 `<iframe>` 加载 HTML 所在目录的本地静态服务
-//!   （只监听 `127.0.0.1` 随机端口，见 [`crate::wallpaper_server`]）。这样相对路径的
-//!   CSS / JS / 图片、ES module、`fetch`、CDN 资源都按浏览器语义正常工作。
-//!
-//!   > 注意：不能让 WebView 直接顶层导航到 asset URL。WebView2 的
-//!   > `WebResourceRequested` 过滤器不覆盖顶层文档导航，Tauri 的 asset 协议
-//!   > 因此拦不到这次请求，页面会变成空白；而用 asset URL 加载 HTML 时，
-//!   > 整条路径被编码成一个 URL 段，相对路径资源会全部 404。
-//!
-//! ## 旧实现的问题（本次重写修复）
-//!
-//! 1. 旧代码把 `<img src="asset://localhost/...">` 塞进 data URL：
-//!    Windows 上 Tauri 的 asset 协议只注册了 `http://asset.localhost/...`，
-//!    `asset://` 根本不会被 WebView2 处理，GIF 永远加载失败 —— 表现为动态壁纸
-//!    黑屏/空桌面。这里改用与应用内 `convertFileSrc` 完全一致的 URL 形式。
-//! 2. 旧代码 `SetWindowPos(HWND_BOTTOM, ..., SWP_NOZORDER)` 同时传了
-//!    `SWP_NOZORDER`，z-order 实际没生效，窗口可能浮在图标之上。
-//! 3. 旧代码在 `SetParent` 之后仍按虚拟屏幕坐标摆放窗口，多显示器/负坐标时
-//!    会偏出屏幕；现在按父窗口客户区尺寸重新铺满。
-//! 4. 旧窗口没有统一的 WebView2 参数，置底窗口会被 Chromium 判定为“被遮挡”
-//!    而暂停渲染（GIF 卡住/掉帧）。现在与其它窗口共用 [`BROWSER_ARGS`]。
-//! 5. 创建窗口的命令必须是 async 的：同步命令在主线程执行，而
-//!    `WebviewWindowBuilder::build()` 需要主线程事件循环，会直接死锁
-//!    （表现为桌面无变化、所有 IPC 一起卡住）。
-
-use base64::Engine as _;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, Emitter, Manager, Monitor, WebviewUrl, WebviewWindowBuilder};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, HWND, LPARAM, POINT, RECT, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRectRgn, EnumDisplayDevicesW, RedrawWindow, SetWindowRgn,
+    DISPLAY_DEVICEW, HRGN, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_UNAWARE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, IsWindowEnabled, SetActiveWindow, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetClientRect,
-    GetDesktopWindow, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE,
-    GWL_STYLE, HWND_BOTTOM, HWND_TOP, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetForegroundWindow, SetParent, SetWindowPos, SetWindowLongPtrW, GA_ROOT, SMTO_NORMAL,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetParent, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HWND_BOTTOM,
+    HWND_TOP, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetParent, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_POPUP, WS_THICKFRAME, GA_ROOT,
 };
 
-use crate::webview_args::BROWSER_ARGS;
+use crate::gallery;
+use crate::settings::{self, HtmlInteraction};
 use crate::wallpaper_server::LocalServer;
+use crate::webview_args::BROWSER_ARGS;
 
-/// 动态壁纸窗口 label（同时对应前端路由 `/wallpaper-window`）
-pub const WALLPAPER_WINDOW_LABEL: &str = "wallpaper-window";
+/// 向 Progman 发送该消息后，系统会确保桌面图标层（SHELLDLL_DefView）后面
+/// 存在 WorkerW 窗口，它是动态壁纸的宿主层。未文档化消息（社区称
+/// WM_SHELLPARENTCHANGING），Win10 22H2 实测仍有效，但生成层级形态不唯一，
+/// 见 [find_or_spawn_workerw] 的注释。
+const WM_SPAWN_WORKERW: u32 = 0x052C;
 
-/// 当前正在播放的动态壁纸（无窗口时也会保留，供前端恢复/展示状态）。
-#[derive(Clone, Debug, Serialize)]
-pub struct DynamicWallpaperInfo {
-    /// `gif` 或 `html`
-    pub kind: String,
-    pub path: String,
-    /// HTML 壁纸的本地服务地址（GIF 为 None）
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
+/// 每块显示器对应一个壁纸窗口，标签统一以该前缀开头
+pub(crate) const WALLPAPER_PREFIX: &str = "wallpaper-";
+
+// WebView2 浏览器参数统一由 crate::webview_args::BROWSER_ARGS 提供（全窗口共用同一份，
+// 两处不一致会导致后续窗口因环境参数冲突创建失败）。
+
+/// 启动恢复是否已完成（get_screens 需等待它，避免把恢复中间态返回给前端）
+static RESTORE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// H1 兼容模式：壁纸窗口以 DPI-unaware 上下文创建（见 build_wallpaper_window_unaware）。
+/// 置位后本会话内所有壁纸窗口重建都走 unaware 创建，避免每块屏都失败重试一遍
+static WALLPAPER_DPI_UNAWARE: AtomicBool = AtomicBool::new(false);
+
+/// 事件循环线程切换 DPI 上下文前的原值（0 = NULL，表示切换失败、无需恢复）
+static THREAD_DPI_BEFORE: AtomicIsize = AtomicIsize::new(0);
+
+/// SetParent 被桌面宿主拒绝的错误标记（attach 重试逻辑据此判定）
+const SETPARENT_REJECTED_MARK: &str = "SetParent 返回 NULL";
+
+/// 用户手动暂停（仅冻结画面，不卸载壁纸；会话级，重启后恢复播放）
+static USER_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// 当前是否处于用户暂停
+pub fn user_paused() -> bool {
+    USER_PAUSED.load(Ordering::Relaxed)
 }
 
-static ACTIVE: Mutex<Option<DynamicWallpaperInfo>> = Mutex::new(None);
+/// 切换用户暂停：广播给所有壁纸窗口。
+/// NeoBox 托盘菜单每次弹出时实时读取 [`user_paused`] 生成文案，无需同步菜单项。
+pub fn apply_user_paused(app: &AppHandle, paused: bool) -> Result<(), String> {
+    USER_PAUSED.store(paused, Ordering::Relaxed);
+    app.emit("wallpaper:user-paused", paused)
+        .map_err(|e| format!("发送暂停事件失败: {e}"))
+}
 
-/// HTML 壁纸交互模式：true 时窗口整体可交互（鼠标或键盘任一开启）。
-static INTERACTIVE: Mutex<bool> = Mutex::new(false);
+/// 当前每块屏正在播放的壁纸路径（label -> path），供 UI 展示与删除保护
+fn wallpaper_state() -> &'static Mutex<HashMap<String, String>> {
+    static STATE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-/// 鼠标交互开关（对应设置页「鼠标」）。
-static INTERACTIVE_MOUSE: Mutex<bool> = Mutex::new(false);
+/// 最近一次设置的壁纸路径（托盘「启动动态壁纸」重新应用；清除后仍保留）
+fn last_wallpaper() -> &'static Mutex<Option<String>> {
+    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
 
-/// 键盘交互开关（对应设置页「键盘」）。
-static INTERACTIVE_KEYBOARD: Mutex<bool> = Mutex::new(false);
+/// 启动恢复是否已完成（定时调度线程开跑前置检查用）
+pub(crate) fn restore_done() -> bool {
+    RESTORE_DONE.load(Ordering::Acquire)
+}
 
-/// 交互期间被我们临时启用（`EnableWindow(true)`）的祖先窗口。
-///
-/// Explorer 把壁纸层 `WorkerW` 创建为禁用状态，子窗口因此收不到任何输入。
-/// 开启交互时要临时启用，关闭交互时必须还原成禁用，否则会改变 Explorer
-/// 的窗口状态（影响桌面图标的输入行为）。这里记录句柄以便精确还原。
-static ENABLED_ANCESTOR: Mutex<Option<isize>> = Mutex::new(None);
+/// 当前是否存在任何壁纸窗口（fullscreen 轮询的空转优化用）
+pub(crate) fn has_wallpaper_windows(app: &AppHandle) -> bool {
+    app.webview_windows()
+        .keys()
+        .any(|label| label.starts_with(WALLPAPER_PREFIX))
+}
 
-/// HTML 壁纸使用的本地静态服务器；切走/停止时 drop 掉。
-static SERVER: Mutex<Option<LocalServer>> = Mutex::new(None);
+/// 指定路径是否正被任一屏幕使用
+pub fn is_wallpaper_in_use(path: &str) -> bool {
+    wallpaper_state()
+        .lock()
+        .map(|state| state.values().any(|p| p == path))
+        .unwrap_or(false)
+}
 
-/// 文件扩展名 → 动态壁纸类型（GIF / HTML / 视频）。
-fn dynamic_kind(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "gif" => Some("gif"),
-        "html" | "htm" => Some("html"),
-        "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" => Some("video"),
-        _ => None,
+/// 是否有任一屏幕的壁纸处于活动状态（含仅暂停未卸载的情况）。
+/// 迁移存储位置等操作的前置检查用。
+pub fn any_active(app: &AppHandle) -> bool {
+    let state_active = wallpaper_state()
+        .lock()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    state_active
+        || app
+            .webview_windows()
+            .keys()
+            .any(|label| label.starts_with(WALLPAPER_PREFIX))
+}
+
+/// 清掉内存中的「最近壁纸」记录（迁移存储位置后旧路径已失效）
+pub fn clear_last_wallpaper() {
+    if let Ok(mut last) = last_wallpaper().lock() {
+        *last = None;
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// 最近一次挂载失败的原因。静默启动（开机自启）时主窗口不显示，前端可能
+/// 还没注册监听导致事件丢失，所以存一份供初始化时主动拉取。
+fn last_attach_error() -> &'static Mutex<Option<String>> {
+    static ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ERR.get_or_init(|| Mutex::new(None))
 }
 
-/// 应用内壁纸页面 URL（`http://tauri.localhost/wallpaper-window`）。
-fn app_page_url(app: &tauri::AppHandle) -> String {
-    if tauri::is_dev() {
-        if let Some(dev) = &app.config().build.dev_url {
-            return format!("{}/wallpaper-window", dev.as_str().trim_end_matches('/'));
+fn record_attach_error(msg: &str) {
+    if let Ok(mut e) = last_attach_error().lock() {
+        *e = Some(msg.to_string());
+    }
+}
+
+fn clear_attach_error() {
+    if let Ok(mut e) = last_attach_error().lock() {
+        *e = None;
+    }
+}
+
+/// 查询最近一次挂载失败的原因（从未失败为 None）
+#[tauri::command]
+pub fn get_last_attach_error() -> Option<String> {
+    last_attach_error().lock().ok().and_then(|e| e.clone())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenInfo {
+    pub label: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub wallpaper_path: Option<String>,
+}
+
+pub fn monitor_label(m: &Monitor, index: usize) -> String {
+    if let Some(name) = m.name() {
+        // 优先硬件稳定标识：\\.\DISPLAYn 的编号是枚举序，显示器集合变化
+        // （换接口/扩展坞/驱动更新）后可能重排，用它做持久化 key 会让
+        // 壁纸分配在重启后落到错误的物理屏
+        if let Some(hw) = unsafe { monitor_hw_id(name) } {
+            return format!("{WALLPAPER_PREFIX}{hw}");
+        }
+        // 兜底：拿不到硬件 ID（部分虚拟显示器等）沿用设备名清洗规则
+        if let Some(legacy) = legacy_label_from_name(name) {
+            return legacy;
         }
     }
-    "http://tauri.localhost/wallpaper-window".to_string()
+    format!("{WALLPAPER_PREFIX}{index}")
 }
 
-/// 虚拟屏幕边界（覆盖所有显示器，含负坐标）。
-fn virtual_bounds() -> (i32, i32, i32, i32) {
-    let (mut w, mut h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
+/// 旧版 label 规则（v0.2.6 及之前）：清洗设备名得到 wallpaper-DISPLAYn。
+/// 仅用于启动时读取旧配置里的壁纸分配并迁移到新 key，勿用于新写入
+fn legacy_label_from_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!cleaned.is_empty()).then(|| format!("{WALLPAPER_PREFIX}{cleaned}"))
+}
+
+/// Rust 字符串 → NUL 结尾 UTF-16（Win32 调用前构造，缓冲区须存活于调用期间）
+fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 查显示器的硬件稳定标识。device_name 为 tauri Monitor::name()（\\.\DISPLAYn），
+/// EnumDisplayDevices 二段枚举拿到该显示器 MONITOR 设备，其 DeviceID 形如
+/// `MONITOR\AUS27D2B\{4d36e96e-…}\0002`：中段是 EDID 厂商+型号+序列哈希，
+/// 尾段是设备实例号（区分同型号多屏/不同接口），两者都不随枚举顺序变化。
+/// 取「EDID 标识-实例号」两段拼合（如 AUS27D2B-0002），保持日志与配置可读。
+/// 查不到（虚拟显示器/RDP 会话等）返回 None，调用方走兜底规则。
+unsafe fn monitor_hw_id(device_name: &str) -> Option<String> {
+    let name_w = wide_str(device_name);
+    let mut dd = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
     };
-    if w <= 0 || h <= 0 {
-        unsafe {
-            w = GetSystemMetrics(SM_CXSCREEN);
-            h = GetSystemMetrics(SM_CYSCREEN);
-        }
-    }
-    let (x, y) = if w > 0 && h > 0 {
-        unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-            )
-        }
-    } else {
-        (0, 0)
-    };
-    (x, y, w.max(1), h.max(1))
-}
-
-unsafe fn client_size(host: HWND) -> (i32, i32) {
-    let mut rect = RECT::default();
-    if GetClientRect(host, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top {
-        (rect.right - rect.left, rect.bottom - rect.top)
-    } else {
-        let (_, _, w, h) = virtual_bounds();
-        (w, h)
-    }
-}
-
-/// 读取窗口类名（WorkerW / Progman / SHELLDLL_DefView 等）。
-unsafe fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut buf);
-    if len <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..len as usize])
-}
-
-/// 窗口的屏幕矩形与面积（宽为负或不可见时返回 None）。
-unsafe fn window_area(hwnd: HWND) -> Option<(i32, i32, i64)> {
-    let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() {
+    let ok = EnumDisplayDevicesW(PCWSTR(name_w.as_ptr()), 0, &mut dd, 0);
+    if !ok.as_bool()
+        || dd.StateFlags & windows::Win32::Graphics::Gdi::DISPLAY_DEVICE_ACTIVE == 0
+    {
         return None;
     }
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if w <= 0 || h <= 0 {
+    let id = String::from_utf16_lossy(&dd.DeviceID)
+        .trim_end_matches('\0')
+        .to_string();
+    if id.is_empty() {
         return None;
     }
-    Some((w, h, (w as i64) * (h as i64)))
-}
-
-/// 枚举 WorkerW 时的检索条件与最优结果。
-///
-/// 桌面壁纸层的特征是：**可见、铺满全屏、内部不含 `SHELLDLL_DefView`**。
-/// 含 `SHELLDLL_DefView` 的那个 WorkerW 是桌面图标层，挂进去壁纸会被图标层
-/// 遮住；尺寸很小的 WorkerW 是 Office/触摸键盘等控件用的，一并跳过。
-struct WorkerWSearch {
-    /// true = 必须不含 SHELLDLL_DefView（壁纸层）；false = 必须有（图标层）
-    require_no_defview: bool,
-    min_w: i32,
-    min_h: i32,
-    best: Option<HWND>,
-    best_area: i64,
-}
-
-unsafe extern "system" fn enum_workerw_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let st = &mut *(lparam.0 as *mut WorkerWSearch);
-
-    if class_name(hwnd) != "WorkerW" || !IsWindowVisible(hwnd).as_bool() {
-        return BOOL(1);
-    }
-    let Some((w, h, area)) = window_area(hwnd) else {
-        return BOOL(1);
+    let parts: Vec<&str> = id.split('\\').collect();
+    let key = if parts.len() >= 4 {
+        format!("{}-{}", parts[1], parts[parts.len() - 1])
+    } else {
+        id
     };
-    if w < st.min_w || h < st.min_h {
-        return BOOL(1);
-    }
-
-    let has_defview = FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None).is_ok();
-    if has_defview == st.require_no_defview {
-        // require_no_defview=true 却含 DefView，或反之
-        return BOOL(1);
-    }
-
-    if st.best.is_none() || area > st.best_area {
-        st.best = Some(hwnd);
-        st.best_area = area;
-    }
-    BOOL(1)
+    let cleaned: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// 在顶级窗口里找符合条件的 WorkerW（取面积最大的）。
-unsafe fn find_workerw_top(st: &mut WorkerWSearch) -> Option<HWND> {
-    let _ = EnumWindows(
-        Some(enum_workerw_proc),
-        LPARAM(st as *mut WorkerWSearch as isize),
-    );
-    st.best
-}
-
-/// 在 Progman 的子窗口里找符合条件的 WorkerW。
+/// 枚举显示器。
 ///
-/// Win10 1809+/21H1 实测：壁纸层 WorkerW 会作为 Progman 的**子窗口**出现
-/// （见 [`request_wallpaper_layer`]），而不是顶级窗口，所以必须两个层级都找。
-unsafe fn find_workerw_child_of(progman: HWND, st: &mut WorkerWSearch) -> Option<HWND> {
-    let mut child = FindWindowExW(progman, None, w!("WorkerW"), None);
-    while let Ok(hwnd) = child {
-        if !hwnd.is_invalid() {
-            if IsWindowVisible(hwnd).as_bool() {
-                if let Some((w, h, area)) = window_area(hwnd) {
-                    if w >= st.min_w && h >= st.min_h {
-                        let has_defview =
-                            FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None).is_ok();
-                        if has_defview != st.require_no_defview
-                            && (st.best.is_none() || area > st.best_area)
-                        {
-                            st.best = Some(hwnd);
-                            st.best_area = area;
-                        }
-                    }
+/// 必须走 AppHandle 而不是主窗口：开机自启是静默启动，主窗口（配置里
+/// visible=false）在首次 show() 前根本没有 WebView2，用窗口级 API 会一直报
+/// 「failed to receive message from webview」，导致启动恢复与全屏检测全部失效。
+/// 而挂载壁纸本身就需要显示器列表，依赖主窗口会形成死结。
+fn list_monitors(app: &AppHandle) -> Result<Vec<Monitor>, String> {
+    app.available_monitors()
+        .map_err(|e| format!("枚举显示器失败: {e}"))
+}
+
+/// 确保指定屏幕的壁纸窗口存在（懒创建：只建需要的那块屏，闲置屏不占用 webview）。
+///
+/// 关键点：窗口必须从创建那一刻起就落在自己的显示器上、以该屏的 DPI 初始化。
+/// 因为窗口挂入 WorkerW 成为子窗口后，系统不会再对它补发 DPI 变更消息，
+/// 创建时的 DPI 就是最终渲染 DPI；先建在主屏再挪走会导致渲染比例与
+/// 物理尺寸对不上，出现边缘空白。
+fn ensure_window(app: &AppHandle, label: &str, m: &Monitor) -> Result<(), String> {
+    if app.get_webview_window(label).is_some() {
+        return Ok(());
+    }
+    let scale = m.scale_factor();
+    // tauri builder 的 position/inner_size 接受逻辑坐标：物理值 / DPI 缩放
+    let x = m.position().x as f64 / scale;
+    let y = m.position().y as f64 / scale;
+    let w = m.size().width as f64 / scale;
+    let h = m.size().height as f64 / scale;
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("wallpaper-window".into()))
+        .title("")
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .visible(false)
+        .transparent(true)
+        .shadow(false)
+        .focused(false)
+        .additional_browser_args(BROWSER_ARGS)
+        .position(x, y)
+        .inner_size(w, h);
+    let built = if WALLPAPER_DPI_UNAWARE.load(Ordering::Relaxed) {
+        // H1 兼容模式：以 DPI-unaware 上下文创建壁纸窗口。
+        // 窗口的 DPI 上下文在创建瞬间取自创建线程；事件循环线程平时是
+        // Per-Monitor V2（主窗口需要），而部分 Win11 24H2 机器的桌面宿主
+        // （Progman/WorkerW）不是 PMv2——PMv2 子窗口 SetParent 进非 PMv2 宿主
+        // 会被系统直接拒绝（返回 NULL 且不设错误码，用户实测）。壁纸窗口按
+        // 物理像素定位铺屏、内容无需 DPI 缩放，临时切换即可绕开限制。
+        if let Err(e) = app.run_on_main_thread(|| unsafe {
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            THREAD_DPI_BEFORE.store(old.0 as isize, Ordering::Relaxed);
+        }) {
+            println!("[wallpaper] 切换线程 DPI 上下文失败，按默认上下文创建: {e}");
+            builder.build()
+        } else {
+            // build 会把创建请求投递回事件循环线程执行，此刻线程上下文为 unaware
+            let built = builder.build();
+            // 创建完成立即恢复原上下文（old 为 0 说明切换未生效，无需恢复），
+            // 主窗口、托盘与其他窗口不受影响
+            if let Err(e) = app.run_on_main_thread(|| unsafe {
+                let prev = THREAD_DPI_BEFORE.load(Ordering::Relaxed);
+                if prev != 0 {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT(prev as *mut _));
                 }
+            }) {
+                println!("[wallpaper] 恢复线程 DPI 上下文投递失败（不影响已创建窗口）: {e}");
             }
+            built
         }
-        // FindWindowExW 返回 Err 表示没有更多同类子窗口
-        child = FindWindowExW(progman, hwnd, w!("WorkerW"), None);
-    }
-    st.best
-}
-
-/// 定位 Progman（Program Manager）窗口。
-///
-/// 优先 `FindWindowW`，失败再用 `EnumWindows` 兜底：部分 Win10 机器上
-/// `FindWindowW("Progman")` 会返回 NULL（Explorer 刚重启/句柄瞬变），
-/// 而此时枚举同样能拿到，兜底可避免整条挂载逻辑退化成“贴桌面窗口”。
-unsafe fn find_progman() -> Option<HWND> {
-    if let Ok(hwnd) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-        if !hwnd.is_invalid() {
-            return Some(hwnd);
-        }
-    }
-
-    unsafe extern "system" fn enum_progman(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let slot = &mut *(lparam.0 as *mut Option<HWND>);
-        if class_name(hwnd) == "Progman" {
-            *slot = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-
-    let mut found: Option<HWND> = None;
-    let _ = EnumWindows(
-        Some(enum_progman),
-        LPARAM(&mut found as *mut Option<HWND> as isize),
-    );
-    found
-}
-
-/// 请求 Explorer 创建（或刷新）桌面壁纸层 WorkerW。
-///
-/// `WM_SPAWN_WORKER`(0x052C) 的参数在不同 Windows 版本上并不一致：
-///
-/// | 系统 | 可用参数 |
-/// |---|---|
-/// | Win10 1809~21H1 | `wParam=0xD, lParam=1` |
-/// | Win10 22H2 / Win11 22H2~23H2 | `wParam=0xD, lParam=0` |
-/// | 部分旧版本 | `wParam=0x0, lParam=0/1` |
-///
-/// 只用一种参数会在不匹配的机器上**静默失败**（消息返回成功，但 WorkerW
-/// 始终不出现），表现就是动态壁纸在 Win11 正常、在 Win10 完全不显示。
-/// 这里按顺序逐个尝试，一旦检测到壁纸层就停止；该消息本身幂等，重复发送
-/// 只会让 Explorer 复用已有层，不会产生额外窗口。
-unsafe fn request_wallpaper_layer(progman: HWND, min_w: i32, min_h: i32) -> Option<HWND> {
-    // 先看是否已经存在（例如别家壁纸软件或上次运行已创建）
-    let mut st = WorkerWSearch {
-        require_no_defview: true,
-        min_w,
-        min_h,
-        best: None,
-        best_area: 0,
+    } else {
+        builder.build()
     };
-    if let Some(hwnd) = find_workerw_top(&mut st) {
-        return Some(hwnd);
-    }
-    st.best = None;
-    st.best_area = 0;
-    if let Some(hwnd) = find_workerw_child_of(progman, &mut st) {
-        return Some(hwnd);
-    }
+    built.map_err(|e| format!("创建壁纸窗口 {label} 失败: {e}"))?;
+    Ok(())
+}
 
-    const VARIANTS: [(usize, isize); 4] = [(0xD, 1), (0xD, 0), (0x0, 1), (0x0, 0)];
-    for (wp, lp) in VARIANTS {
-        let _ = SendMessageTimeoutW(
+/// 把窗口的全部后代窗口（WebView2 的各层宿主）强制铺满整个窗口区域。
+/// WebView2 渲染面默认按“客户区”摆放，某些情况下客户区与窗口存在边框差值，
+/// 逐层物理拍平最直接可靠。
+unsafe fn force_fill_children(hwnd: HWND, width: i32, height: i32) {
+    let mut child = match GetWindow(hwnd, GW_CHILD) {
+        Ok(c) if c.0 as usize != 0 => c,
+        _ => return,
+    };
+    let mut guard = 0;
+    while guard < 16 {
+        let _ = SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        force_fill_children(child, width, height);
+        child = match GetWindow(child, GW_HWNDNEXT) {
+            Ok(next) if next.0 as usize != 0 => next,
+            _ => break,
+        };
+        guard += 1;
+    }
+}
+
+/// 挂载失败的统一文案：说明原因 + 给出用户可执行的操作。
+/// 该文案会透传到主窗口底部状态栏（红字），面向普通用户而非开发者。
+fn attach_unavailable(reason: &str) -> String {
+    format!(
+        "{reason}，已停止挂载桌面壁纸（可能与 Wallpaper Engine 等壁纸软件冲突，或 explorer 刚重启）。\
+         请完全退出其他壁纸软件后重试；若仍失败，请重启资源管理器（explorer）后再试"
+    )
+}
+
+/// 读取窗口类名，失败返回 None。
+unsafe fn class_name(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n > 0 {
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    } else {
+        None
+    }
+}
+
+/// 定位壁纸挂载层（必要时先生成），返回 (挂载宿主, 必须保持在其后的窗口)。
+///
+/// 安全底线：壁纸窗口必须始终位于桌面图标层（SHELLDLL_DefView）之后，
+/// 宁可不出壁纸也不能盖住用户的桌面图标。
+///
+/// 桌面窗口层级是未文档化行为，实测至少四种形态并存：
+/// - A：DefView 与 0x052C 生成的 WorkerW 都是 Progman 的子窗口。
+///   Win11 24H2 起 0x052C 不再分离 DefView，WorkerW 直接生成在 Progman
+///   之下、DefView 之后（本机 26H2 与 24H2 虚拟机均实测为此形态）
+/// - B：DefView 被重新挂到顶级 WorkerW 下（Win8+ 发送 0x052C 后、系统启用
+///   幻灯片壁纸时、Wallpaper Engine 等接管后），壁纸挂其后的顶级 WorkerW
+/// - C：DefView 是 Progman 子窗口，但 WorkerW 是顶级窗口、Z 序在 Progman 后
+/// - D（兜底）：0x052C 始终不生成 WorkerW（Win11 24H2 部分机器实测）——
+///   直接以 DefView 宿主为挂载点，把自己压到 DefView 正后方
+///   （见 fallback_behind_defview，效果与 WorkerW 等价）
+///
+/// 因此与同类软件（Wallpaper Engine / Lively / MSDN 官方示例）保持一致：
+/// 先找 DefView 所在的宿主（不预设 Progman 还是 WorkerW），再按兄弟 Z 序、
+/// 顶级 Z 序两步定位挂载点，全程带退避重试（WorkerW 生成存在异步时机，
+/// explorer 忙碌或刚重启时会延迟出现）；两步都失败时启用 D 兜底而不是放弃。
+unsafe fn find_or_spawn_workerw() -> Result<(HWND, Option<HWND>), String> {
+    let progman = FindWindowW(w!("Progman"), PCWSTR::null())
+        .map_err(|_| attach_unavailable("未找到桌面窗口 Progman"))?;
+    // 首轮立即尝试，之后退避重试，给 explorer 留出构建桌面层级的时间
+    for (round, delay_ms) in [0u64, 100, 300, 600, 1000].into_iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        // 幂等操作：WorkerW 已存在时重复发送无副作用。
+        // ABORTIFHUNG：explorer 挂起时立即放弃本轮，而不是白等满 1 秒
+        SetLastError(WIN32_ERROR(0));
+        let sent = SendMessageTimeoutW(
             progman,
-            0x052C,
-            WPARAM(wp),
-            LPARAM(lp),
-            SMTO_NORMAL,
+            WM_SPAWN_WORKERW,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
             1000,
             None,
         );
-        // Explorer 创建 WorkerW 是异步的，给它一点时间再枚举
-        std::thread::sleep(Duration::from_millis(80));
-
-        let mut st = WorkerWSearch {
-            require_no_defview: true,
-            min_w,
-            min_h,
-            best: None,
-            best_area: 0,
-        };
-        if let Some(hwnd) = find_workerw_top(&mut st) {
-            log::info!(
-                "[Wallpaper] 壁纸层已就绪（顶级 WorkerW，0x052C wParam=0x{wp:X} lParam={lp}）: {hwnd:?}"
-            );
-            return Some(hwnd);
-        }
-        st.best = None;
-        st.best_area = 0;
-        if let Some(hwnd) = find_workerw_child_of(progman, &mut st) {
-            log::info!(
-                "[Wallpaper] 壁纸层已就绪（Progman 子 WorkerW，0x052C wParam=0x{wp:X} lParam={lp}）: {hwnd:?}"
-            );
-            return Some(hwnd);
-        }
-    }
-    log::warn!("[Wallpaper] 0x052C 所有参数组合都未能创建壁纸层 WorkerW");
-    None
-}
-
-/// 宿主机窗口：优先承载壁纸的 WorkerW（图标之下），没有则退回桌面窗口。
-unsafe fn find_wallpaper_host() -> Option<HWND> {
-    let (_, _, vw, vh) = virtual_bounds();
-    // 壁纸层至少覆盖半个屏幕，用来排除 135x37 这类控件用 WorkerW
-    let min_w = (vw / 2).max(320);
-    let min_h = (vh / 2).max(240);
-
-    let progman = find_progman();
-    if let Some(progman) = progman {
-        if let Some(layer) = request_wallpaper_layer(progman, min_w, min_h) {
-            return Some(layer);
-        }
-
-        // 兜底 1：图标层（含 SHELLDLL_DefView）后面的那个顶级 WorkerW
-        let mut icons = WorkerWSearch {
-            require_no_defview: false,
-            min_w: 0,
-            min_h: 0,
-            best: None,
-            best_area: 0,
-        };
-        let icons_host = find_workerw_top(&mut icons);
-        if let Some(icons_host) = icons_host {
-            if let Ok(sibling) = FindWindowExW(None, icons_host, w!("WorkerW"), None) {
-                if !sibling.is_invalid() && IsWindowVisible(sibling).as_bool() {
-                    log::info!("[Wallpaper] 用图标层之后的顶层 WorkerW 作宿主: {sibling:?}");
-                    return Some(sibling);
-                }
+        if sent.0 == 0 {
+            let err = GetLastError();
+            if err.0 != 0 {
+                println!(
+                    "[wallpaper] 第 {} 轮 0x052C 发送失败（explorer 忙或挂起，错误码 {}）",
+                    round + 1,
+                    err.0
+                );
             }
         }
+        if let Ok(layer) = locate_host_layer(progman) {
+            return Ok(layer);
+        }
+    }
+    println!("[wallpaper] 五轮重试后仍未找到 WorkerW，改用兜底挂载（DefView 宿主）");
+    fallback_behind_defview(progman)
+}
 
-        // 兜底 2：直接挂 Progman（壁纸在图标层下面）
-        log::warn!("[Wallpaper] 未找到壁纸层 WorkerW，退回 Progman: {progman:?}");
+/// 在各种桌面层级形态下定位可挂载的 WorkerW。
+/// 返回 (WorkerW, None)：宿主天然位于图标层之后，直接挂入即可。
+unsafe fn locate_host_layer(progman: HWND) -> Result<(HWND, Option<HWND>), String> {
+    // 桌面图标层的宿主：形态 A/C 下是 Progman，形态 B 下是一个顶级 WorkerW。
+    // 两种都查不到说明图标层不存在（用户关闭了"显示桌面图标"，
+    // 或 explorer 正在重建桌面），无法安全定位挂载点
+    let defview_host = find_defview_host(progman)
+        .ok_or_else(|| attach_unavailable("未找到桌面图标层 SHELLDLL_DefView"))?;
+    let defview = FindWindowExW(
+        defview_host,
+        HWND::default(),
+        w!("SHELLDLL_DefView"),
+        PCWSTR::null(),
+    )
+    .map_err(|_| attach_unavailable("未找到桌面图标层 SHELLDLL_DefView"))?;
+    // 第一步（形态 A，Win11 24H2+ 实测形态）：兄弟 Z 序 —— DefView 同级的
+    // WorkerW，即宿主的子窗口。24H2 起 0x052C 生成的 WorkerW 就是 Progman
+    // 的子窗口、排在 DefView 之后。
+    // 必须用 FindWindowEx 的 after 链向后枚举，不能用 GetWindow(GW_HWNDNEXT)：
+    // 实测（本机 26H2）对 explorer 线程的子窗口它会立即返回空、且方向存疑，
+    // 形态 A 会静默漏判——这正是 24H2 上部分用户挂载失败的原因之一；
+    // FindWindowEx 链则是 MSDN 示例 / Lively 的通用做法，实测可靠。
+    // 链只向后走，天然保证命中者位于图标层之下；不直接取第一个命中：
+    // 其他壁纸工具可能在图标层后面插入自己的窗口，挂上去等于挂错宿主，
+    // 因此逐一检查类名直到遇到真正的 WorkerW
+    let mut after = defview;
+    for _ in 0..16 {
+        let Ok(next) = FindWindowExW(defview_host, after, PCWSTR::null(), PCWSTR::null())
+        else {
+            break;
+        };
+        if next.0 as usize == 0 {
+            break;
+        }
+        if class_name(next).as_deref() == Some("WorkerW") {
+            println!("[wallpaper] 挂载层形态 A：DefView 同级的 WorkerW");
+            return Ok((next, None));
+        }
+        after = next;
+    }
+    // 第二步（形态 B/C，Win10 ~ Win11 23H2 经典形态）：顶级 Z 序 ——
+    // DefView 宿主之后的第一个顶级 WorkerW。
+    // MSDN 官方示例 / Wallpaper Engine / Lively 的通用做法
+    if let Ok(worker) = FindWindowExW(HWND::default(), defview_host, w!("WorkerW"), PCWSTR::null()) {
+        println!("[wallpaper] 挂载层形态 B/C：DefView 宿主之后的顶级 WorkerW");
+        return Ok((worker, None));
+    }
+    Err(attach_unavailable("桌面图标层之后不存在可挂载的 WorkerW"))
+}
+
+/// 兜底挂载层（形态 D）：WorkerW 完全不生成时，直接以 DefView 的宿主为
+/// 挂载点，返回 (宿主, DefView)。调用方 SetParent 后必须用
+/// SetWindowPos(…, hWndInsertAfter = DefView, …) 把壁纸窗口压到图标层正后方。
+///
+/// 注意与「把窗口挂到 Progman 正面」的区别：那种写法位于图标层之前、会盖住
+/// 桌面图标（整个桌面只剩任务栏可见）；本方案压在 DefView 之后，渲染层级
+/// 与 WorkerW 方案等价——静态壁纸之上、桌面图标之下。
+///
+/// 已知限制：挂载后若用户开关「显示桌面图标」，explorer 会销毁并重建
+/// DefView，新的 DefView 落点不受我们控制，极端时可能落在壁纸窗口之后
+/// （图标被盖住）；重新应用一次壁纸即可恢复正确层级。
+unsafe fn fallback_behind_defview(progman: HWND) -> Result<(HWND, Option<HWND>), String> {
+    let host = find_defview_host(progman).ok_or_else(|| {
+        "未找到桌面图标层 SHELLDLL_DefView（若隐藏了桌面图标，请右键桌面 → 查看 → 勾选「显示桌面图标」后重试；\
+         若 explorer 正在重建桌面，请稍后重试）"
+            .to_string()
+    })?;
+    let defview = FindWindowExW(host, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
+        .map_err(|_| "定位桌面图标层失败，请稍后重试".to_string())?;
+    println!(
+        "[wallpaper] 兜底挂载：宿主 hwnd={:#x}，DefView hwnd={:#x}",
+        host.0 as usize, defview.0 as usize
+    );
+    Ok((host, Some(defview)))
+}
+
+/// 找到桌面图标层 SHELLDLL_DefView 的宿主顶级窗口：
+/// 先看 Progman 直接子窗口（形态 A/C），再枚举顶级 WorkerW（形态 B）。
+unsafe fn find_defview_host(progman: HWND) -> Option<HWND> {
+    if FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
         return Some(progman);
     }
-
-    // 找不到 Progman：从 GetDesktopWindow() 的子窗口里找
-    let desktop = GetDesktopWindow();
-    if !desktop.is_invalid() {
-        if let Ok(prog_child) = FindWindowExW(desktop, None, w!("Progman"), None) {
-            if !prog_child.is_invalid() {
-                log::info!("[Wallpaper] Found Progman as child of desktop: {prog_child:?}");
-                if let Some(layer) = request_wallpaper_layer(prog_child, min_w, min_h) {
-                    return Some(layer);
-                }
-                log::info!("[Wallpaper] No WorkerW, using desktop window: {desktop:?}");
-                return Some(desktop);
-            }
+    let mut after: HWND = HWND::default();
+    while let Ok(worker) = FindWindowExW(HWND::default(), after, w!("WorkerW"), PCWSTR::null()) {
+        if FindWindowExW(worker, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
+            return Some(worker);
         }
-        log::info!("[Wallpaper] Using GetDesktopWindow() as host: {desktop:?}");
-        return Some(desktop);
+        after = worker;
     }
-
     None
 }
 
-/// 把壁纸窗口挂到桌面壁纸层，并铺满宿主机客户区。
+/// 等待壁纸窗口的句柄就绪（安全网）。
 ///
-/// 返回是否成功挂载；失败时窗口仍是普通置底窗口（也可用，只是可能盖住图标）。
-fn attach_to_desktop(win: &WebviewWindow) -> bool {
-    let Ok(raw) = win.hwnd() else {
-        return false;
-    };
-    let hwnd = HWND(raw.0);
-
-    unsafe {
-        // 鼠标穿透 + 不抢焦点 + 不出现在 Alt+Tab / 任务栏
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex | WS_EX_TRANSPARENT.0 as isize
-                | WS_EX_NOACTIVATE.0 as isize
-                | WS_EX_TOOLWINDOW.0 as isize,
-        );
-
-        let Some(host) = find_wallpaper_host() else {
-            // 连 Progman 都找不到：保持顶级窗口，全屏大小，压到最底层
-            let (_, _, cw, ch) = virtual_bounds();
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                cw,
-                ch,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            );
-            log::warn!("[Wallpaper] find_wallpaper_host returned None, using fullscreen fallback");
-            return false;
-        };
-
-        // 成为宿主的子窗口必须带 WS_CHILD，否则 z-order 仍按顶级窗口处理，
-        // 壁纸会浮到桌面图标之上；同时去掉 WS_POPUP（无边框窗口默认是 POPUP）。
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let _ = SetWindowLongPtrW(
-            hwnd,
-            GWL_STYLE,
-            ((style & !WS_POPUP.0) | WS_CHILD.0) as isize,
-        );
-
-        let parent_ok = SetParent(hwnd, host).is_ok();
-        if !parent_ok {
-            // SetParent 失败：恢复样式，保持顶级窗口
-            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-            log::warn!("[Wallpaper] SetParent failed, staying as top-level window");
-        }
-
-        // 获取大小：如果挂载成功用 host 客户区大小，否则用虚拟屏幕大小
-        let (cw, ch) = if parent_ok {
-            client_size(host)
-        } else {
-            let (_, _, w, h) = virtual_bounds();
-            (w, h)
-        };
-
-        // z-order：越低越好，但必须**高于**桌面背景绘制、**低于**图标层。
-        //
-        // 分两种情况：
-        // - 宿主是壁纸层 WorkerW（内部没有 SHELLDLL_DefView）：HWND_BOTTOM 即可，
-        //   该 WorkerW 本身就是壁纸专用的，压到底不会盖住图标。
-        // - 宿主是 Progman（兜底路径，图标层是它的子窗口）：HWND_BOTTOM 会沉到
-        //   桌面背景之下被完全遮住（Win10 实测现象），必须插到 SHELLDLL_DefView
-        //   之后 —— SetWindowPos 的 hWndInsertAfter 在 z-order 中是“放在该窗口
-        //   之前（更靠下）”，把 DefView 传进去正好让壁纸贴在图标层下面。
-        let shell_view = FindWindowExW(host, None, w!("SHELLDLL_DefView"), None);
-        let host_class = class_name(host);
-        let is_progman_host = host_class == "Progman" || host_class == "#32769";
-
-        let insert_after = if is_progman_host {
-            match shell_view {
-                Ok(sv) if !sv.is_invalid() => {
-                    log::info!("[Wallpaper] 插入到 SHELLDLL_DefView 之后（图标层下方）: {sv:?}");
-                    sv
+/// 隐藏创建的窗口，其 WebView2 控制器与窗口句柄由主线程异步补上，`build()` 返回时
+/// 理论上可能还没好。正常情况下环境已被预热（手动启动是主窗口，静默启动是 lib.rs
+/// 的预热窗口），句柄是即时可用的；这里仍重试等待最多约 5 秒，避免在慢机器上
+/// 因为一次竞态就把用户的壁纸弄没了。
+fn wait_hwnd(win: &tauri::WebviewWindow, label: &str) -> Result<HWND, String> {
+    for i in 0..250 {
+        match win.hwnd() {
+            Ok(raw) => return Ok(HWND(raw.0)),
+            Err(e) => {
+                if i == 0 {
+                    println!("[wallpaper] {label}: 窗口句柄未就绪，等待中（{e}）");
                 }
-                _ => {
-                    log::warn!("[Wallpaper] Progman 宿主但未找到 SHELLDLL_DefView，退化为 HWND_BOTTOM");
-                    HWND_BOTTOM
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    Err(format!("等待窗口句柄超时: {label}"))
+}
+
+/// 桌面挂载操作互斥锁：attach 是「WorkerW 探测 → 懒建窗 → SetParent →
+/// 贴合矩形」一长串有状态步骤，用户应用壁纸、启动恢复与热插拔重排
+/// 并发进入会互相踩（如两边同时懒创建同一块屏的窗口，后者报 label
+/// 已存在）。锁中毒用 into_inner 恢复：挂载路径不 panic，即使历史
+/// panic 也不该让后续所有挂载永久失败（与 settings::lock_guard 同款）
+fn desktop_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 挂载入口（加锁串行化）。DPI 兼容重试见 attach_with_dpi_retry。
+fn attach_wallpaper_windows(app: &AppHandle, only: Option<&str>) -> Result<(), String> {
+    let _guard = desktop_lock();
+    attach_with_dpi_retry(app, only)
+}
+
+/// 先按正常流程执行一次；若 SetParent 被桌面宿主以 DPI 上下文
+/// 不兼容为由拒绝（部分 Win11 24H2 机器，见 build_wallpaper_window_unaware），
+/// 则销毁壁纸窗口、切换 DPI-unaware 创建模式后整体重试一次。
+/// 调用方须已持有 desktop_lock（经 attach_wallpaper_windows 进入）。
+fn attach_with_dpi_retry(app: &AppHandle, only: Option<&str>) -> Result<(), String> {
+    match attach_wallpaper_windows_once(app, only) {
+        Err(e)
+            if e.contains(SETPARENT_REJECTED_MARK)
+                && !WALLPAPER_DPI_UNAWARE.swap(true, Ordering::Relaxed) =>
+        {
+            println!(
+                "[wallpaper] SetParent 被桌面宿主拒绝，切换 DPI-unaware 创建模式，重建壁纸窗口重试"
+            );
+            destroy_wallpaper_windows(app, only);
+            // 显式等待销毁完成：destroy 是投递到主线程的异步操作。当前虽然
+            // available_monitors 的同步往返 + 消息 FIFO 会隐式保序，但那依赖
+            // 框架内部实现，升级或重排即可能失效；有界等待确保重建拿到干净状态
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                let still_there = app.webview_windows().into_iter().any(|(name, _)| {
+                    name.starts_with(WALLPAPER_PREFIX) && only.map(|t| name == t).unwrap_or(true)
+                });
+                if !still_there {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            attach_wallpaper_windows_once(app, only)
+        }
+        other => other,
+    }
+}
+
+/// 销毁壁纸窗口（`only` 匹配的那块屏；None 为全部），供 DPI 兼容模式整体重建
+fn destroy_wallpaper_windows(app: &AppHandle, only: Option<&str>) {
+    let labels: Vec<String> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(WALLPAPER_PREFIX))
+        .filter(|(name, _)| only.map(|t| name == t).unwrap_or(true))
+        .map(|(name, _)| name)
+        .collect();
+    for l in labels {
+        stop_html_server(&l);
+        if let Some(win) = app.get_webview_window(&l) {
+            let _ = win.destroy();
+        }
+    }
+}
+
+/// 把每块显示器的壁纸窗口挂到桌面层（WorkerW，或兜底时 DefView 宿主）之下，
+/// 用物理像素精确贴合该屏矩形。
+/// 每屏一个窗口、窗口内铺满视口，因此天然规避跨屏 DPI 换算误差。
+/// `only` 传入时只挂载标签匹配的那块屏（单屏应用壁纸）。
+fn attach_wallpaper_windows_once(app: &AppHandle, only: Option<&str>) -> Result<(), String> {
+    println!(
+        "[wallpaper] attach v4 (force-fill + fallback){}",
+        only.map(|l| format!(" [{l}]")).unwrap_or_default()
+    );
+    unsafe {
+        let (host, behind) = find_or_spawn_workerw()?;
+        let behind_hwnd: HWND = behind.unwrap_or_default();
+        let mut host_rect = RECT::default();
+        GetWindowRect(host, &mut host_rect).map_err(|e| format!("获取桌面区域失败: {e}"))?;
+        println!(
+            "[wallpaper] WorkerW rect: left={} top={} right={} bottom={}",
+            host_rect.left, host_rect.top, host_rect.right, host_rect.bottom
+        );
+
+        for (i, m) in list_monitors(app)?.iter().enumerate() {
+            let label = monitor_label(m, i);
+            if let Some(target) = only {
+                if label != target {
+                    continue;
                 }
             }
-        } else {
-            HWND_BOTTOM
-        };
+            // 懒创建：需要挂载的屏如果没有窗口，先建
+            ensure_window(app, &label, m)?;
+            let Some(win) = app.get_webview_window(&label) else {
+                continue;
+            };
+            let hwnd = wait_hwnd(&win, &label)?;
+            println!(
+                "[wallpaper] {label}: monitor={:?} pos=({},{}) size={}x{} scale={} dpi={}",
+                m.name(),
+                m.position().x,
+                m.position().y,
+                m.size().width,
+                m.size().height,
+                m.scale_factor(),
+                GetDpiForWindow(hwnd),
+            );
 
-        let _ = SetWindowPos(
-            hwnd,
-            insert_after,
-            0,
-            0,
-            cw,
-            ch,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE,
-        );
+            // 无边框弹出窗口 → 子窗口。必须把 tao 为实现阴影而保留的
+            // WS_CAPTION/WS_THICKFRAME 等边框样式连同扩展样式一起剥干净：
+            // 作为子窗口时 tao 的"抹边框"消息处理不再生效，系统会按残留
+            // 样式算出约 8px 非客户区，WebView 只能铺到客户区、四周露边
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as usize;
+            let frames = (WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0)
+                as usize;
+            let new_style = (style & !frames) | WS_CHILD.0 as usize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
 
-        log::info!(
-            "[Wallpaper] 壁纸窗口就绪 host={:?}({}) parent_ok={} size={}x{} insert_after={:?}",
-            host,
-            host_class,
-            parent_ok,
-            cw,
-            ch,
-            insert_after
-        );
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+            let ex_frames =
+                (WS_EX_CLIENTEDGE.0 | WS_EX_WINDOWEDGE.0 | WS_EX_DLGMODALFRAME.0) as usize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !ex_frames) as isize);
 
-        // 挂载过程重写了 GWL_STYLE / GWL_EXSTYLE，并把窗口挂到（默认禁用的）
-        // 壁纸层下，之前设置的交互状态会失效。这里按当前开关重新应用一次，
-        // 否则「HTML 鼠标/键盘」在重新挂载后会静默失效。
-        let mouse = *lock(&INTERACTIVE_MOUSE);
-        let keyboard = *lock(&INTERACTIVE_KEYBOARD);
-        if mouse || keyboard {
-            apply_interactive_state(hwnd, mouse, keyboard);
-            log::info!("[Wallpaper] 挂载后重新应用交互状态 鼠标={mouse} 键盘={keyboard}");
+            // SetParent 陷阱：成功时返回的是「旧父窗口句柄」，而挂载前的壁纸窗口
+            // 是无父无属主的顶级窗口——没有旧父。部分机器（实测某 Win11 24H2）
+            // 此时成功也返回 NULL 且不设错误码，windows-rs 会误判为失败，报出
+            // 「挂载到桌面层失败: 操作成功完成。 (0x0)」而中断流程。
+            // 对错误码 0 的情况改用 GetParent 校验实际父子关系，以事实为准
+            let attached = match SetParent(hwnd, host) {
+                Ok(_) => true,
+                Err(e) if e.code().0 == 0 => {
+                    println!(
+                        "[wallpaper] {label}: SetParent 返回 NULL 且错误码为 0，以 GetParent 校验实际挂载结果"
+                    );
+                    matches!(GetParent(hwnd), Ok(p) if p == host)
+                }
+                Err(e) => return Err(format!("挂载到桌面层失败: {e}")),
+            };
+            if !attached {
+                return Err(format!(
+                    "挂载到桌面层失败: 父子关系未建立（{SETPARENT_REJECTED_MARK}）"
+                ));
+            }
+            // 兜底路径 behind = Some(DefView)：把自己压到图标层正后方，保证不遮挡
+            // 桌面图标；正常 WorkerW 路径 behind = None，保持默认 Z 序
+            SetWindowPos(
+                hwnd,
+                behind_hwnd,
+                m.position().x - host_rect.left,
+                m.position().y - host_rect.top,
+                m.size().width as i32,
+                m.size().height as i32,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            .map_err(|e| format!("调整壁纸窗口位置失败: {e}"))?;
+
+            // tao 窗口过程对 WM_NCCALCSIZE 的处理会让客户区相对窗口
+            // 缩进一圈（本机实测左8/顶1/右8/底8），且无法通过剥离窗口
+            // 样式消除。对策：实测缩进量后反向平移放大宿主窗口，让
+            // 客户区精确覆盖显示器矩形，WebView 铺客户区即严丝合缝
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let mut origin = POINT { x: 0, y: 0 };
+            let _ = ClientToScreen(hwnd, &mut origin);
+            let mut win = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut win);
+            let dx = origin.x - win.left;
+            let dy = origin.y - win.top;
+            let right_gap = (win.right - win.left) - (client.right - client.left) - dx;
+            let bottom_gap = (win.bottom - win.top) - (client.bottom - client.top) - dy;
+            println!(
+                "[wallpaper] {label}: client inset dx={dx} dy={dy} right={right_gap} bottom={bottom_gap}"
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                // 子窗口坐标是父窗口（WorkerW）相对坐标，需换算回虚拟屏幕原点
+                m.position().x - dx - host_rect.left,
+                m.position().y - dy - host_rect.top,
+                m.size().width as i32 + dx + right_gap,
+                m.size().height as i32 + dy + bottom_gap,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            let mut after = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut after);
+            println!(
+                "[wallpaper] {label}: window rect after: left={} top={} right={} bottom={}",
+                after.left, after.top, after.right, after.bottom
+            );
+            // 强制 WebView2 各层宿主铺满客户区（= 显示器矩形）
+            force_fill_children(hwnd, m.size().width as i32, m.size().height as i32);
+
+            // 把窗口可见区域裁剪为客户区：补偿产生的外沿会伸进相邻屏幕，
+            // 压住邻居壁纸窗口的边缘像素（表现为邻屏边缘的细线/空条）。
+            // 注意：补偿完成后客户区恰好等于显示器矩形，直接用显示器尺寸
+            let hrgn = CreateRectRgn(
+                dx,
+                dy,
+                dx + m.size().width as i32,
+                dy + m.size().height as i32,
+            );
+            let _ = SetWindowRgn(hwnd, hrgn, true);
+
+            // HTML 壁纸挂载后重新应用交互状态（上面的样式剥离清掉了扩展样式）
+            let is_html = current_media(&label)
+                .map(|p| gallery::is_html(Path::new(&p)))
+                .unwrap_or(false);
+            if is_html {
+                let it = settings::load(app).html_interaction;
+                apply_interactive_state(hwnd, it.mouse, it.keyboard);
+            }
         }
-
-        true
     }
+    Ok(())
 }
 
-/// 在 Tauri 主线程执行挂载。
-///
-/// 窗口属于主线程；从命令线程直接 `SetParent` 虽然多数情况下能用，但会打乱
-/// 窗口的输入队列/线程归属，保险起见统一切回主线程执行。
-fn attach_to_desktop_on_main(app: &tauri::AppHandle, win: &WebviewWindow) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let target = win.clone();
-    if app
-        .run_on_main_thread(move || {
-            let _ = tx.send(attach_to_desktop(&target));
-        })
-        .is_err()
-    {
-        return false;
-    }
-    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
-}
-
-/// 判断窗口是否仍挂在桌面壁纸层（Explorer 重启后会掉出来）。
-///
-/// 父窗口可能是 `WorkerW`（顶级壁纸层 / Progman 子层）或 `Progman` 本身，
-/// 也可能是 `#32769`（找不到 Progman 时的兜底宿主）。
-fn is_attached(win: &WebviewWindow) -> bool {
-    let Ok(raw) = win.hwnd() else {
-        return false;
-    };
-    unsafe {
-        let Ok(parent) = GetParent(HWND(raw.0)) else {
-            return false;
-        };
-        if parent.is_invalid() {
-            return false;
+/// 隐藏壁纸窗口并脱离桌面层，恢复系统静态壁纸。
+/// `only` 传入时只处理标签匹配的那块屏。
+fn detach_wallpaper_windows(app: &AppHandle, only: Option<&str>) -> Result<(), String> {
+    // 被卸载壁纸的宿主 WorkerW，全部卸完后统一触发重绘
+    let mut hosts: Vec<HWND> = Vec::new();
+    for win in app.webview_windows().values() {
+        if !win.label().starts_with(WALLPAPER_PREFIX) {
+            continue;
         }
-        let class = class_name(parent);
-        matches!(
-            class.as_str(),
-            "WorkerW" | "Progman" | "#32769"
-        )
-    }
-}
-
-/// 创建（或复用）动态壁纸窗口。
-fn ensure_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
-    if let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) {
-        return Ok(win);
-    }
-
-    let win = WebviewWindowBuilder::new(
-        app,
-        WALLPAPER_WINDOW_LABEL,
-        WebviewUrl::App("wallpaper-window".into()),
-    )
-    .title("")
-    .additional_browser_args(BROWSER_ARGS)
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .resizable(false)
-    .maximizable(false)
-    .minimizable(false)
-    .skip_taskbar(true)
-    .focused(false)
-    .visible(false)
-    .build()
-    .map_err(|e| format!("创建动态壁纸窗口失败: {e}"))?;
-
-    let (x, y, w, h) = virtual_bounds();
-
-    // 先用 Tauri API 设置
-    win.set_position(tauri::PhysicalPosition::new(x, y))
-        .map_err(|e| format!("设置动态壁纸窗口位置失败: {e}"))?;
-    win.set_size(tauri::PhysicalSize::new(w as u32, h as u32))
-        .map_err(|e| format!("设置动态壁纸窗口尺寸失败: {e}"))?;
-
-    // 再用 Win32 API 强制设置一遍（确保生效）
-    if let Ok(raw) = win.hwnd() {
+        if let Some(target) = only {
+            if win.label() != target {
+                continue;
+            }
+        }
+        stop_html_server(win.label());
+        let raw = win.hwnd().map_err(|e| format!("获取窗口句柄失败: {e}"))?;
         let hwnd = HWND(raw.0);
         unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            // 必须先隐藏再恢复窗口形态：若在可见状态下 SetWindowRgn(…, true)
+            // 会触发一次整窗重绘，而窗口随即被销毁，个别机器上 DWM 来不及
+            // 回收这一帧，就在桌面顶部留下条状残影（形似窗口标题栏，切换
+            // 系统壁纸才被冲掉）。隐藏后恢复区域无需重绘
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowRgn(hwnd, HRGN::default(), false);
+            // 记录宿主，稍后统一强制重绘
+            if let Ok(host) = GetParent(hwnd) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            // 恢复为顶层无边框窗口，保持下次挂载前的干净状态
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as usize;
+            let new_style = (style & !(WS_CHILD.0 as usize)) | WS_POPUP.0 as usize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+            let _ = SetParent(hwnd, HWND::default());
+        }
+    }
+    // 壁纸窗口消失后，宿主 WorkerW 不会自动重绘其原覆盖区域，可能继续
+    // 显示 DWM 缓存的最后一帧。显式失效整棵宿主树强制立即重绘，确保
+    // 静态壁纸马上透出来（同类软件退出时的通用处理）
+    for host in hosts {
+        unsafe {
+            let _ = RedrawWindow(
+                host,
+                None,
+                HRGN::default(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
     }
-
-    log::info!(
-        "[Wallpaper] 创建动态壁纸窗口 bounds=({x},{y},{w},{h}) actual_size={:?} actual_pos={:?}",
-        win.inner_size(),
-        win.outer_position()
-    );
-
-    Ok(win)
-}
-
-/// 切换窗口内容：窗口始终停留在应用内 `/wallpaper-window` 页面，
-/// 由该页面按 `kind` 渲染 `<img>`（GIF）或 `<iframe>`（HTML）。
-fn switch_content(
-    app: &tauri::AppHandle,
-    win: &WebviewWindow,
-    info: &DynamicWallpaperInfo,
-) -> Result<(), String> {
-    match win.url() {
-        // 已在壁纸页面：只通知页面换内容，避免整页重载造成闪白
-        Ok(url) if url.path().starts_with("/wallpaper-window") => {
-            let _ = app.emit_to(WALLPAPER_WINDOW_LABEL, "wallpaper:changed", info);
-            Ok(())
-        }
-        // 被导航到别处（理论上不会发生）：回到应用内壁纸页面，
-        // 页面挂载后会主动拉取当前状态。
-        Ok(url) if matches!(url.scheme(), "http" | "https") => {
-            navigate(win, &app_page_url(app))
-        }
-        // 首次创建、页面还在加载：交给页面挂载时读取状态
-        _ => Ok(()),
+    if only.is_none() {
+        restore_enabled_ancestors();
     }
-}
-
-fn navigate(win: &WebviewWindow, url: &str) -> Result<(), String> {
-    let parsed = tauri::Url::parse(url).map_err(|e| format!("无效的壁纸地址: {e}"))?;
-    win.navigate(parsed)
-        .map_err(|e| format!("加载壁纸页面失败: {e}"))
-}
-
-/// 显示器/Explorer 变化时的守护线程：挂载丢了就重新挂回去。
-fn spawn_watchdog(app: tauri::AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static RUNNING: AtomicBool = AtomicBool::new(false);
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) else {
-                break;
-            };
-            if lock(&ACTIVE).is_none() {
-                break;
-            }
-            if !is_attached(&win) && !attach_to_desktop_on_main(&app, &win) {
-                // 挂载失败就停掉守护，避免反复触发 Explorer 创建 WorkerW
-                break;
-            }
-        }
-        RUNNING.store(false, Ordering::SeqCst);
-    });
-}
-
-/// 设置动态壁纸（GIF / HTML），窗口不存在时自动创建。
-///
-/// 返回实际生效的 `{ kind, path }`，前端据此更新 UI 与持久化状态。
-#[tauri::command]
-pub async fn set_dynamic_wallpaper(
-    app: tauri::AppHandle,
-    path: String,
-) -> Result<DynamicWallpaperInfo, String> {
-    let kind = dynamic_kind(&path).ok_or_else(|| "仅支持 GIF / HTML 动态壁纸".to_string())?;
-    let file = Path::new(&path);
-    if !file.is_file() {
-        return Err("壁纸文件不存在".to_string());
-    }
-
-    // HTML 壁纸通过本地静态服务提供，相对路径资源才能正常加载
-    let (url, server) = if kind == "html" {
-        let root = file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let server = crate::wallpaper_server::start(root)?;
-        let name = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "无法读取 HTML 文件名".to_string())?;
-        let url = format!(
-            "http://127.0.0.1:{}/{}",
-            server.port(),
-            urlencoding::encode(name)
-        );
-        log::info!("[Wallpaper] HTML 本地服务 {} -> {}", url, file.display());
-        (Some(url), Some(server))
-    } else {
-        (None, None)
-    };
-
-    // 旧的服务（换壁纸/换类型）在 ensure_window 成功后替换，失败时随局部变量 drop
-    let info = DynamicWallpaperInfo {
-        kind: kind.to_string(),
-        path,
-        url,
-    };
-
-    let win = ensure_window(&app)?;
-    *lock(&SERVER) = server;
-    *lock(&ACTIVE) = Some(info.clone());
-
-    if let Err(e) = switch_content(&app, &win, &info) {
-        *lock(&ACTIVE) = None;
-        *lock(&SERVER) = None;
-        log::error!("[Wallpaper] 切换动态壁纸失败: {e}");
-        return Err(e);
-    }
-
-    // 页面在内容（GIF 解码 / HTML iframe）就绪后会调用 wallpaper_window_ready
-    // 再显示窗口，避免透明窗口先闪一帧空白。
-    if win.is_visible().unwrap_or(false) {
-        attach_to_desktop_on_main(&app, &win);
-    }
-    log::info!(
-        "[Wallpaper] 设置动态壁纸 kind={} path={} visible={}",
-        info.kind,
-        info.path,
-        win.is_visible().unwrap_or(false)
-    );
-    spawn_watchdog(app);
-    Ok(info)
-}
-
-/// 壁纸页面首帧就绪后调用：显示窗口并挂到桌面壁纸层。
-///
-/// GIF 页面在图片解码完成前保持窗口隐藏，避免透明窗口先闪出一帧空白/黑底。
-#[tauri::command]
-pub async fn wallpaper_window_ready(app: tauri::AppHandle) -> Result<(), String> {
-    let win = app
-        .get_webview_window(WALLPAPER_WINDOW_LABEL)
-        .ok_or_else(|| "动态壁纸窗口不存在".to_string())?;
-    win.show()
-        .map_err(|e| format!("显示动态壁纸窗口失败: {e}"))?;
-    let attached = attach_to_desktop_on_main(&app, &win);
-    log::info!("[Wallpaper] 壁纸页面就绪 attached={attached}");
     Ok(())
 }
 
-/// 恢复系统静态壁纸，让桌面背景重新绘制。
-///
-/// # 为什么必须做这一步
-///
-/// 动态壁纸窗口挂在 Explorer 的壁纸层 `WorkerW` 下面。该 WorkerW 一旦被
-/// `0x052C` 唤醒用来承载第三方窗口，桌面背景（系统壁纸）就不再由它自己绘制，
-/// 而是交给我们的子窗口。窗口被销毁后这一层**没有任何东西绘制**，桌面就变成
-/// 纯黑 —— Win10 实测：销毁窗口后像素保持不变（残留最后画面）或直接变黑，
-/// 单纯 `RedrawWindow` 刷不出系统壁纸。
-///
-/// 只有重新走一次 `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` 才能让
-/// Explorer 重新把壁纸画回桌面背景层（实测：重设后桌面立刻恢复原样）。
-///
-/// 这个函数是幂等的：没有动态壁纸时调用也无副作用，只是让系统重画一次壁纸。
-pub fn restore_desktop_wallpaper(reason: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
-    };
+/* ------------------------------------------------------------------ */
+/* HTML 壁纸：每屏独立的本地静态服务器 + 交互状态（鼠标 / 键盘）          */
+/* ------------------------------------------------------------------ */
 
+/// 每块屏的 HTML 本地静态服务器：label -> (服务器句柄, URL, 当前 HTML 路径)
+fn html_servers() -> &'static Mutex<HashMap<String, (LocalServer, String, String)>> {
+    static SERVERS: OnceLock<Mutex<HashMap<String, (LocalServer, String, String)>>> = OnceLock::new();
+    SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stop_html_server(label: &str) {
+    if let Ok(mut map) = html_servers().lock() {
+        map.remove(label);
+    }
+}
+
+/// 为 HTML 壁纸确保本地静态服务已启动并返回 URL；非 HTML 返回 None 并停掉旧服务。
+fn ensure_html_url(label: &str, path: &str) -> Result<Option<String>, String> {
+    let p = Path::new(path);
+    if !gallery::is_html(p) {
+        stop_html_server(label);
+        return Ok(None);
+    }
+    if let Ok(map) = html_servers().lock() {
+        if let Some((_, url, cached)) = map.get(label) {
+            if crate::timed::same_path(cached, path) {
+                return Ok(Some(url.clone()));
+            }
+        }
+    }
+    let root = p
+        .parent()
+        .ok_or_else(|| "HTML 壁纸路径异常".to_string())?
+        .to_path_buf();
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "HTML 壁纸文件名异常".to_string())?;
+    let server = crate::wallpaper_server::start(root)?;
+    let url = format!(
+        "http://127.0.0.1:{}/{}",
+        server.port(),
+        urlencoding::encode(name)
+    );
+    if let Ok(mut map) = html_servers().lock() {
+        map.insert(
+            label.to_string(),
+            (server, url.clone(), path.to_string()),
+        );
+    }
+    Ok(Some(url))
+}
+
+/// HTML 交互状态（仅内存，持久化在 settings::HtmlInteraction 中）
+static INTERACTIVE_MOUSE: Mutex<bool> = Mutex::new(false);
+static INTERACTIVE_KEYBOARD: Mutex<bool> = Mutex::new(false);
+/// 交互期间被临时启用的祖先窗口（Explorer 壁纸层默认禁用），退出交互时还原
+static ENABLED_ANCESTORS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+fn restore_enabled_ancestors() {
+    let saved: Vec<isize> = ENABLED_ANCESTORS
+        .lock()
+        .map(|mut v| v.drain(..).collect())
+        .unwrap_or_default();
     unsafe {
-        // 读取当前系统壁纸路径；空字符串同样有效 —— 它会让 Explorer 清空并
-        // 重画壁纸层（纯色背景也会因此恢复）。
-        let mut buf = [0u16; 1024];
-        let got = SystemParametersInfoW(
-            windows::Win32::UI::WindowsAndMessaging::SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok();
-
-        let path = if got {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            String::from_utf16_lossy(&buf[..len])
-        } else {
-            String::new()
-        };
-
-        let mut wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let result = SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_mut_ptr() as *mut core::ffi::c_void),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        );
-
-        match result {
-            Ok(()) => log::info!(
-                "[Wallpaper] 已恢复系统壁纸（{reason}）path='{}'",
-                if path.is_empty() { "<空>" } else { &path }
-            ),
-            Err(e) => log::warn!("[Wallpaper] 恢复系统壁纸失败（{reason}）: {e:?}"),
+        for raw in saved {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() {
+                let _ = EnableWindow(hwnd, false);
+            }
         }
     }
-}
-
-/// 停止动态壁纸并销毁壁纸窗口，同时恢复系统静态壁纸（避免桌面黑屏）。
-#[tauri::command]
-pub async fn stop_dynamic_wallpaper(app: tauri::AppHandle) -> Result<(), String> {
-    *lock(&ACTIVE) = None;
-    *lock(&SERVER) = None;
-    if let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) {
-        win.destroy()
-            .map_err(|e| format!("关闭动态壁纸窗口失败: {e}"))?;
-    }
-    // 窗口销毁后壁纸层失去内容来源，必须让 Explorer 重画系统壁纸，
-    // 否则桌面会停在黑屏/最后一次画面（Win10 上必现）。
-    restore_desktop_wallpaper("停止动态壁纸");
-    Ok(())
-}
-
-/// 退出时的兜底清理：销毁壁纸窗口并恢复系统壁纸。
-///
-/// 与 [`stop_dynamic_wallpaper`] 的区别是这里拿不到命令上下文、也不返回错误，
-/// 只保证进程退出时桌面不留黑屏（含托盘退出、任务管理器结束前的正常退出路径）。
-pub fn cleanup_on_exit(app: &tauri::AppHandle) {
-    let had_dynamic = lock(&ACTIVE).is_some();
-    *lock(&ACTIVE) = None;
-    *lock(&SERVER) = None;
-
-    if let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) {
-        let _ = win.destroy();
-    }
-
-    if had_dynamic {
-        restore_desktop_wallpaper("退出程序");
-    }
-}
-
-/// HTML 壁纸交互设置，由主窗口写入、壁纸窗口读取。
-///
-/// # 为什么必须走后端而不是 localStorage
-///
-/// 壁纸窗口是**独立的 WebView 页面**（`http://tauri.localhost/wallpaper-window`），
-/// 与主窗口不是同一个 JS 运行时。虽然 origin 相同，但 WebView2 里不同窗口
-/// 的 localStorage 并不共享，壁纸窗口读到的永远是空值，于是设置页里的
-/// 「鼠标 / 键盘」开关对壁纸完全不起作用 —— 表现为 HTML 壁纸永远无法交互。
-///
-/// 因此设置统一存在后端：主窗口调用 [`set_html_interaction`] 写入并立即应用到
-/// 当前壁纸窗口，壁纸窗口启动时用 [`get_html_interaction`] 拉取。
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct HtmlInteraction {
-    pub mouse: bool,
-    pub keyboard: bool,
-    pub audio: bool,
-}
-
-impl Default for HtmlInteraction {
-    fn default() -> Self {
-        // 与设置页默认值保持一致：鼠标开、键盘关、音频开
-        Self {
-            mouse: true,
-            keyboard: false,
-            audio: true,
-        }
-    }
-}
-
-static HTML_INTERACTION: Mutex<Option<HtmlInteraction>> = Mutex::new(None);
-
-fn current_html_interaction() -> HtmlInteraction {
-    lock(&HTML_INTERACTION).unwrap_or_default()
-}
-
-/// 主窗口写入 HTML 壁纸交互设置，并立即应用到正在播放的壁纸窗口。
-///
-/// 返回实际生效的设置（后端为准），前端据此更新 UI。
-#[tauri::command]
-pub async fn set_html_interaction(
-    app: tauri::AppHandle,
-    mouse: bool,
-    keyboard: bool,
-    audio: bool,
-) -> Result<HtmlInteraction, String> {
-    let settings = HtmlInteraction {
-        mouse,
-        keyboard,
-        audio,
-    };
-    *lock(&HTML_INTERACTION) = Some(settings);
-    *lock(&INTERACTIVE_MOUSE) = mouse;
-    *lock(&INTERACTIVE_KEYBOARD) = keyboard;
-    *lock(&INTERACTIVE) = mouse || keyboard;
-
-    if let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) {
-        if let Ok(raw) = win.hwnd() {
-            apply_interactive_state(HWND(raw.0), mouse, keyboard);
-        }
-        // 通知壁纸窗口更新音频静音等前端侧状态
-        let _ = app.emit_to(WALLPAPER_WINDOW_LABEL, "wallpaper:interaction", settings);
-    }
-    log::info!("[Wallpaper] HTML 交互设置已更新 鼠标={mouse} 键盘={keyboard} 音频={audio}");
-    Ok(settings)
-}
-
-/// 壁纸窗口启动时读取 HTML 交互设置。
-#[tauri::command]
-pub fn get_html_interaction() -> HtmlInteraction {
-    current_html_interaction()
-}
-
-/// 动态切换壁纸窗口的鼠标/键盘交互能力。
-///
-/// # 为什么不能只改 `WS_EX_TRANSPARENT`
-///
-/// 壁纸窗口是挂在 Explorer 壁纸层 `WorkerW` 下的 **`WS_CHILD` 子窗口**。
-/// 子窗口的输入能力由三层决定，缺一层都收不到事件：
-///
-/// 1. **自身 `WS_EX_TRANSPARENT`** —— 置 true 时鼠标点击直接穿透到下层
-///    （桌面图标），这是“不可交互”状态的实现方式；
-/// 2. **祖先链的 `IsWindowEnabled`** —— Explorer 把壁纸层 `WorkerW` 创建为
-///    **禁用状态**（实测 `IsWindowEnabled(layer) == false`）。子窗口会继承
-///    祖先的禁用状态，此时即使清掉 `WS_EX_TRANSPARENT`，鼠标也进不来；
-///    必须在交互期间 `EnableWindow(layer, true)`，退出交互时还原；
-/// 3. **键盘焦点** —— `WS_EX_NOACTIVATE` 会让窗口永远拿不到焦点，
-///    键盘事件无从谈起；且 `WS_CHILD` 窗口需要把焦点显式 `SetFocus`
-///    到 WebView 内部窗口才有键盘输入。
-///
-/// 因此这里按 `mouse` / `keyboard` 两个开关分别处理，并在挂载时把
-/// 当前状态重新应用一次（挂载会重建样式，之前设置的会被覆盖）。
-#[tauri::command]
-pub async fn set_wallpaper_interactive(
-    app: tauri::AppHandle,
-    mouse: Option<bool>,
-    keyboard: Option<bool>,
-) -> Result<(), String> {
-    let mouse = mouse.unwrap_or_else(|| *lock(&INTERACTIVE_MOUSE));
-    let keyboard = keyboard.unwrap_or_else(|| *lock(&INTERACTIVE_KEYBOARD));
-    *lock(&INTERACTIVE_MOUSE) = mouse;
-    *lock(&INTERACTIVE_KEYBOARD) = keyboard;
-    // 兼容旧前端：任一开关为真即认为窗口整体可交互
-    *lock(&INTERACTIVE) = mouse || keyboard;
-
-    let Some(win) = app.get_webview_window(WALLPAPER_WINDOW_LABEL) else {
-        return Ok(());
-    };
-    let raw = win.hwnd().map_err(|e| format!("获取窗口句柄失败: {e}"))?;
-    apply_interactive_state(HWND(raw.0), mouse, keyboard);
-    log::info!(
-        "[Wallpaper] 交互状态 鼠标={} 键盘={}",
-        if mouse { "开" } else { "关" },
-        if keyboard { "开" } else { "关" }
-    );
-    Ok(())
 }
 
 /// 把鼠标/键盘交互状态实际应用到壁纸窗口（含祖先链修复与焦点处理）。
+/// 移植自 NeoBox 旧版 HTML 壁纸交互实现，针对每屏独立窗口适配。
 pub fn apply_interactive_state(hwnd: HWND, mouse: bool, keyboard: bool) {
     let interactive = mouse || keyboard;
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let ex = if mouse {
-            // 允许鼠标：去掉穿透
             ex & !WS_EX_TRANSPARENT.0 as isize
         } else {
             ex | WS_EX_TRANSPARENT.0 as isize
         };
         let ex = if keyboard || mouse {
-            // 需要接收输入就不能是 NOACTIVATE，否则永远无法获得焦点
             ex & !WS_EX_NOACTIVATE.0 as isize
         } else {
             ex | WS_EX_NOACTIVATE.0 as isize
         };
-        // 始终不占任务栏/Alt+Tab
         let ex = ex | WS_EX_TOOLWINDOW.0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
 
@@ -1005,30 +897,21 @@ pub fn apply_interactive_state(hwnd: HWND, mouse: bool, keyboard: bool) {
         let parent = GetParent(hwnd).unwrap_or_default();
         if !parent.is_invalid() {
             if interactive {
-                // 只启用真正阻断输入的祖先（实测壁纸层 WorkerW 为禁用）
                 if !IsWindowEnabled(parent).as_bool() {
                     let _ = EnableWindow(parent, true);
-                    *lock(&ENABLED_ANCESTOR) = Some(parent.0 as isize);
-                    log::info!("[Wallpaper] 已临时启用壁纸层宿主窗口以接收输入: {parent:?}");
+                    if let Ok(mut v) = ENABLED_ANCESTORS.lock() {
+                        if !v.contains(&(parent.0 as isize)) {
+                            v.push(parent.0 as isize);
+                        }
+                    }
+                    println!("[Wallpaper] 已临时启用壁纸层宿主窗口以接收输入: {parent:?}");
                 }
-            } else if let Some(saved) = lock(&ENABLED_ANCESTOR).take() {
-                // 还原：Explorer 原本就是禁用的，退出交互后要恢复
-                let saved = HWND(saved as *mut core::ffi::c_void);
-                if !saved.is_invalid() && IsWindow(saved).as_bool() {
-                    let _ = EnableWindow(saved, false);
-                    log::info!("[Wallpaper] 已还原壁纸层宿主窗口的禁用状态: {saved:?}");
-                }
+            } else {
+                restore_enabled_ancestors();
             }
         }
 
         // --- z-order：交互时必须盖过桌面图标层，否则点击被图标层吃掉 ---
-        //
-        // 桌面图标层是**另一个** WorkerW 里的 SHELLDLL_DefView，它在 z-order 中
-        // 位于壁纸层之上。只去掉 WS_EX_TRANSPARENT 并不够：鼠标落点先命中
-        // SysListView32（图标层），壁纸窗口根本收不到事件（Win10 实测）。
-        //
-        // 交互期间把壁纸窗口提到图标层之上（HWND_TOP），退出交互时再压回
-        // 图标层之下（恢复“壁纸在图标后面”的正常观感）。
         if interactive {
             let _ = SetWindowPos(
                 hwnd,
@@ -1039,7 +922,6 @@ pub fn apply_interactive_state(hwnd: HWND, mouse: bool, keyboard: bool) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            log::info!("[Wallpaper] 交互模式：壁纸窗口已提到图标层之上");
         } else {
             let _ = SetWindowPos(
                 hwnd,
@@ -1050,7 +932,6 @@ pub fn apply_interactive_state(hwnd: HWND, mouse: bool, keyboard: bool) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            log::info!("[Wallpaper] 非交互模式：壁纸窗口已压回图标层之下");
         }
 
         // --- 键盘：把焦点交给 WebView 内部窗口 ---
@@ -1060,22 +941,17 @@ pub fn apply_interactive_state(hwnd: HWND, mouse: bool, keyboard: bool) {
     }
 }
 
-/// 把键盘焦点送到壁纸窗口内嵌的 WebView 子窗口。
-///
-/// Tauri/WRY 的窗口是 `WS_CHILD` 容器，真正接收键盘的是它下面的
-/// `Chrome_WidgetWin_0/1` 或 `WRY_WEBVIEW` 子窗口，逐层找第一个可见子窗口聚焦。
+/// 把键盘焦点送到壁纸窗口内嵌的 WebView 子窗口（逐层找第一个可见且启用的子窗口）。
 unsafe fn focus_webview_child(hwnd: HWND) {
-    // 子窗口无法自己成为前台，需要先让它的顶层祖先成为前台
     let root = GetAncestor(hwnd, GA_ROOT);
     if !root.is_invalid() {
-        let _ = SetForegroundWindow(root);
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(root);
     }
     let _ = SetActiveWindow(hwnd);
 
     let mut target = hwnd;
-    // 最多下探数层，找到最内层可见子窗口
     for _ in 0..4 {
-        let mut child = FindWindowExW(target, None, None, None);
+        let mut child = FindWindowExW(target, None, PCWSTR::null(), PCWSTR::null());
         let mut found = HWND(std::ptr::null_mut());
         while let Ok(c) = child {
             if c.is_invalid() {
@@ -1084,7 +960,7 @@ unsafe fn focus_webview_child(hwnd: HWND) {
             if IsWindowVisible(c).as_bool() && IsWindowEnabled(c).as_bool() {
                 found = c;
             }
-            child = FindWindowExW(target, c, None, None);
+            child = FindWindowExW(target, c, PCWSTR::null(), PCWSTR::null());
         }
         if found.is_invalid() {
             break;
@@ -1092,68 +968,744 @@ unsafe fn focus_webview_child(hwnd: HWND) {
         target = found;
     }
     let _ = SetFocus(target);
-    log::info!("[Wallpaper] 键盘焦点已交给窗口 {target:?}（顶层 {root:?}）");
 }
 
-/// 查询当前动态壁纸（前端页面挂载/恢复时使用）。
+/// HTML 交互设置命令：写入持久化并应用到所有正在显示 HTML 壁纸的窗口
 #[tauri::command]
-pub fn get_dynamic_wallpaper() -> Option<DynamicWallpaperInfo> {
-    lock(&ACTIVE).clone()
-}
-
-/// 设置系统壁纸（Windows SystemParametersInfoW SPI_SETDESKWALLPAPER）
-#[tauri::command]
-pub fn set_wallpaper(path: String) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+pub async fn set_html_interaction(
+    app: AppHandle,
+    mouse: bool,
+    keyboard: bool,
+    audio: bool,
+) -> Result<HtmlInteraction, String> {
+    let value = HtmlInteraction {
+        mouse,
+        keyboard,
+        audio,
     };
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_ptr() as *mut core::ffi::c_void),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
-        .map_err(|e| format!("设置壁纸失败: {e:?}"))?;
+    settings::update_html_interaction(&app, value);
+    if let Ok(mut m) = INTERACTIVE_MOUSE.lock() {
+        *m = mouse;
+    }
+    if let Ok(mut k) = INTERACTIVE_KEYBOARD.lock() {
+        *k = keyboard;
+    }
+    for (label, win) in app.webview_windows() {
+        if !label.starts_with(WALLPAPER_PREFIX) {
+            continue;
+        }
+        let is_html = current_media(&label)
+            .map(|p| gallery::is_html(Path::new(&p)))
+            .unwrap_or(false);
+        if !is_html {
+            continue;
+        }
+        if let Ok(raw) = win.hwnd() {
+            apply_interactive_state(HWND(raw.0), mouse, keyboard);
+        }
+    }
+    let _ = app.emit("wallpaper:interaction", value);
+    println!("[Wallpaper] HTML 交互设置已更新 鼠标={mouse} 键盘={keyboard} 音频={audio}");
+    Ok(value)
+}
+
+/// 壁纸窗口启动时读取 HTML 交互设置
+#[tauri::command]
+pub fn get_html_interaction(app: AppHandle) -> HtmlInteraction {
+    settings::load(&app).html_interaction
+}
+
+/// 壁纸窗口侧兜底应用交互状态（只改窗口样式，不改持久化设置）
+#[tauri::command]
+pub async fn set_wallpaper_interactive(
+    app: AppHandle,
+    label: Option<String>,
+    mouse: Option<bool>,
+    keyboard: Option<bool>,
+) -> Result<(), String> {
+    let cur = settings::load(&app).html_interaction;
+    let mouse = mouse.unwrap_or(cur.mouse);
+    let keyboard = keyboard.unwrap_or(cur.keyboard);
+    if let Ok(mut m) = INTERACTIVE_MOUSE.lock() {
+        *m = mouse;
+    }
+    if let Ok(mut k) = INTERACTIVE_KEYBOARD.lock() {
+        *k = keyboard;
+    }
+    let labels: Vec<String> = match label {
+        Some(l) => vec![l],
+        None => app
+            .webview_windows()
+            .keys()
+            .filter(|l| l.starts_with(WALLPAPER_PREFIX))
+            .cloned()
+            .collect(),
+    };
+    for l in labels {
+        let is_html = current_media(&l)
+            .map(|p| gallery::is_html(Path::new(&p)))
+            .unwrap_or(false);
+        if !is_html {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&l) {
+            if let Ok(raw) = win.hwnd() {
+                apply_interactive_state(HWND(raw.0), mouse, keyboard);
+            }
+        }
     }
     Ok(())
 }
 
-/// 读取系统当前壁纸路径（SPI_GETDESKWALLPAPER，可反映其他应用/系统设置中的修改）
-#[tauri::command]
-pub fn get_current_wallpaper() -> Result<Option<String>, String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    let mut buf = [0u16; 1024];
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .map_err(|e| format!("读取当前壁纸失败: {e:?}"))?;
+/* ------------------------------------------------------------------ */
+/* 媒体信息与事件                                                      */
+/* ------------------------------------------------------------------ */
+
+/// 构造某块屏当前媒体的前端信息（HTML 壁纸会顺带确保本地服务已启动）
+fn build_media_info(app: &AppHandle, label: &str, path: &str) -> Result<MediaInfo, String> {
+    let kind = gallery::media_kind(Path::new(path)).to_string();
+    let url = ensure_html_url(label, path)?;
+    let it = settings::load(app).html_interaction;
+    Ok(MediaInfo {
+        path: path.to_string(),
+        kind,
+        url,
+        fullscreen_paused: crate::fullscreen::is_paused(label),
+        user_paused: user_paused(),
+        mouse: it.mouse,
+        keyboard: it.keyboard,
+        audio: it.audio,
+    })
+}
+
+/// 通知指定屏幕的壁纸窗口切换媒体（图片 / GIF / 视频 / HTML）
+fn set_video_on_window(app: &AppHandle, label: &str, path: String) -> Result<(), String> {
+    let info = build_media_info(app, label, &path)?;
+    app.emit_to(label, "wallpaper:media", info)
+        .map_err(|e| format!("发送媒体信息失败: {e}"))
+}
+
+/// 批量 set/unset 的结果：因启用定时切换而被跳过的屏幕 label（前端提示用）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOutcome {
+    pub skipped_timed: Vec<String>,
+}
+
+/// 单屏应用核心：懒建窗 + 挂载 + 发媒体事件（手动应用与定时调度共用）
+///
+/// 先在内存态登记 path 再挂载：窗口是在挂载过程中创建的，壁纸页面加载后
+/// 会立刻 invoke get_wallpaper_media 拉取自己的媒体，晚一步登记就会出现
+/// 页面拿到 None、又错过随后 media 事件的竞态（表现为黑屏）
+fn attach_and_play(app: &AppHandle, label: &str, path: &str) -> Result<(), String> {
+    if let Ok(mut state) = wallpaper_state().lock() {
+        state.insert(label.to_string(), path.to_string());
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = String::from_utf16_lossy(&buf[..len]);
-    if s.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(s))
+    if let Err(e) = attach_wallpaper_windows(app, Some(label)) {
+        if let Ok(mut state) = wallpaper_state().lock() {
+            state.remove(label);
+        }
+        return Err(e);
+    }
+    if let Err(e) = set_video_on_window(app, label, path.to_string()) {
+        if let Ok(mut state) = wallpaper_state().lock() {
+            state.remove(label);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 调度器用：让 label 屏播放 path（挂载 + 发事件 + 登记内存态）。
+/// 不写 assignments / last_wallpaper：定时态不是手动分配，也不该污染
+/// 托盘「启动桌面壁纸」的最近记录
+pub(crate) fn sched_apply(app: &AppHandle, label: &str, path: &str) -> Result<(), String> {
+    attach_and_play(app, label, path)
+}
+
+/// 调度器用：卸下 label 屏（脱离桌面层 + 销毁窗口 + 清内存态）。
+/// 不动 assignments——那是手动分配的持久记忆，与定时态无关
+pub(crate) fn sched_teardown(app: &AppHandle, label: &str) {
+    stop_html_server(label);
+    let _ = detach_wallpaper_windows(app, Some(label));
+    restore_enabled_ancestors();
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.destroy();
+    }
+    if let Ok(mut state) = wallpaper_state().lock() {
+        state.remove(label);
     }
 }
 
-/// 支持的壁纸文件扩展名（静态图片 + 动态壁纸）
-const WALLPAPER_EXTS: [&str; 16] = [
-    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "jfif", "html", "htm",
-    "mp4", "webm", "mov", "mkv", "avi", "m4v",
-];
+/// 调度器用：label 屏当前播放的素材路径（无壁纸为 None）
+pub(crate) fn current_media(label: &str) -> Option<String> {
+    wallpaper_state()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(label).cloned())
+}
+
+/// 当前连接显示器的 label 列表（调度器「屏未连接跳过」判定用）
+pub(crate) fn monitor_labels(app: &AppHandle) -> Result<Vec<String>, String> {
+    Ok(list_monitors(app)?
+        .iter()
+        .enumerate()
+        .map(|(i, m)| monitor_label(m, i))
+        .collect())
+}
+
+/// 批量应用的持久化：定时屏的旧分配原样保留（restore 跳过定时屏，值无意义
+/// 但动了徒增配置 diff），其余屏 = 本次已应用成功的集合。部分失败时也如实
+/// 写入已成功部分，保证重启恢复与实际播放一致
+fn persist_batch_assignments(
+    app: &AppHandle,
+    timed: &HashSet<String>,
+    applied: &[String],
+    path: &str,
+) {
+    settings::update_assignments(app, |m| {
+        m.retain(|k, _| timed.contains(k));
+        for l in applied {
+            m.insert(l.clone(), path.to_string());
+        }
+    });
+}
+
+/// 记录最近一次壁纸，供托盘「启动桌面壁纸」重新应用
+fn remember_last(path: &str) {
+    if let Ok(mut last) = last_wallpaper().lock() {
+        *last = Some(path.to_string());
+    }
+}
+
+/// 在指定屏幕（label）上应用壁纸；label 为 None 时应用到所有屏幕。
+/// 注意必须为 async：同步命令在主线程执行，而懒创建窗口需要投递回主线程，
+/// 会造成自等死锁；async 命令在线程池执行，无此问题。
+///
+/// 定时切换守卫：启用定时规则的屏幕由调度器接管——单屏直接拒绝（引导去
+/// 定时页），批量跳过并在返回值中列出（前端提示）。
+#[tauri::command]
+pub async fn set_wallpaper_on(
+    app: AppHandle,
+    path: String,
+    label: Option<String>,
+) -> Result<BatchOutcome, String> {
+    // 结构异常视频防御：这类文件（如 smart-cut 剪辑产物）在片尾没有关键帧，
+    // 直接播放数秒后管线停滞、画面冻结。前端会在壁纸页拦截，这里是后端兜底
+    if let Some(reason) = crate::gallery::kf_risk_of(&app, &path) {
+        return Err(format!(
+            "{reason}，直接播放会在循环时冻结。请在壁纸页右键该素材，使用「一键修复」"
+        ));
+    }
+    let timed = crate::timed::enabled_labels(&app);
+    if let Some(l) = &label {
+        if timed.contains(l) {
+            return Err("该屏幕已启用定时切换，请在壁纸页的「定时切换」中关闭规则后再手动应用".into());
+        }
+        attach_and_play(&app, l, &path)?;
+        let mut state = wallpaper_state()
+            .lock()
+            .map_err(|_| "状态锁异常".to_string())?;
+        state.insert(l.clone(), path.clone());
+        drop(state);
+        settings::update_assignments(&app, |m| {
+            m.insert(l.clone(), path.clone());
+        });
+        remember_last(&path);
+        clear_attach_error();
+        return Ok(BatchOutcome {
+            skipped_timed: vec![],
+        });
+    }
+    // 应用到全部：定时屏跳过（调度器继续管理）
+    let mut labels = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, m) in list_monitors(&app)?.iter().enumerate() {
+        let l = monitor_label(m, i);
+        if timed.contains(&l) {
+            skipped.push(l);
+        } else {
+            labels.push(l);
+        }
+    }
+    if labels.is_empty() && !skipped.is_empty() {
+        return Err("所有屏幕都已启用定时切换，请在「定时切换」页调整".into());
+    }
+    // 清掉已断连屏的陈旧内存态（原 state.clear() 的职责收窄为：保留定时屏）
+    if let Ok(mut state) = wallpaper_state().lock() {
+        let keep: HashSet<String> = labels.iter().chain(skipped.iter()).cloned().collect();
+        state.retain(|k, _| keep.contains(k));
+    }
+    // 逐屏应用：emit 成功即提交内存态（内存与实际播放保持一致）；中途失败
+    // 时把已成功部分写入持久分配再返回错误，避免三者互相矛盾
+    let mut applied: Vec<String> = Vec::new();
+    for l in &labels {
+        if let Err(e) = attach_and_play(&app, l, &path) {
+            persist_batch_assignments(&app, &timed, &applied, &path);
+            return Err(e);
+        }
+        if let Ok(mut state) = wallpaper_state().lock() {
+            state.insert(l.clone(), path.clone());
+        }
+        applied.push(l.clone());
+    }
+    persist_batch_assignments(&app, &timed, &applied, &path);
+    remember_last(&path);
+    // 本次挂载成功，启动恢复阶段残留的失败原因不再有效
+    clear_attach_error();
+    Ok(BatchOutcome {
+        skipped_timed: skipped,
+    })
+}
+
+/// 托盘：把最近一次设置的壁纸重新应用到全部屏幕（定时屏由守卫自动跳过）
+pub async fn reapply_last(app: &AppHandle) -> Result<(), String> {
+    let Some(path) = last_wallpaper()
+        .lock()
+        .map_err(|_| "状态锁异常".to_string())?
+        .clone()
+    else {
+        return Err("本次运行尚未设置过桌面壁纸".into());
+    };
+    let outcome = set_wallpaper_on(app.clone(), path, None).await?;
+    if !outcome.skipped_timed.is_empty() {
+        println!(
+            "[tray] 启动桌面壁纸：定时切换中的屏幕已跳过 {:?}",
+            outcome.skipped_timed
+        );
+    }
+    Ok(())
+}
+
+/// 退出前把壁纸窗口从桌面层卸下，恢复系统静态壁纸
+pub fn shutdown_cleanup(app: &AppHandle) {
+    let _ = detach_wallpaper_windows(app, None);
+}
+
+/// setup 里调用：后台线程执行启动恢复。
+/// 不能留在 setup 里同步跑——建窗口会泵消息队列，主窗口页面可能趁隙
+/// 调用 get_screens 拿到恢复到一半的状态。
+pub fn start_restore(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        restore_from_settings(&app);
+        RESTORE_DONE.store(true, Ordering::Release);
+        // 清理被中断转码残留的临时文件（早于任何新转码启动）
+        crate::transcode::cleanup_temp_files(&app);
+        // 存量视频的元数据回填（缺 sidecar 的补探测），完成后广播刷新
+        gallery::backfill_meta(&app);
+    });
+}
+
+/// 启动时按持久化的分配恢复每屏壁纸（文件已删除或屏幕不存在的项自动跳过）
+pub fn restore_from_settings(app: &AppHandle) {
+    // 新会话开始，先清掉上一轮可能残留的失败原因
+    clear_attach_error();
+    let settings = settings::load(app);
+    if settings.wallpaper_assignments.is_empty() {
+        return;
+    }
+    println!(
+        "[wallpaper] 恢复上次的壁纸分配（{} 项）",
+        settings.wallpaper_assignments.len()
+    );
+    // 启用定时规则的屏交给调度器：开机由它直挂当前时段的素材，不先恢复旧
+    // 分配再等切换（避免闪一下旧素材；调度线程等 RESTORE_DONE 后才开始 tick）
+    let timed_labels = crate::timed::enabled_labels(app);
+    let mut last_path: Option<String> = None;
+    let monitors = match list_monitors(app) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("[wallpaper] 恢复失败：{e}");
+            return;
+        }
+    };
+    for (i, m) in monitors.iter().enumerate() {
+        let label = monitor_label(m, i);
+        let mut path = settings.wallpaper_assignments.get(&label).cloned();
+        if path.is_none() {
+            // v0.2.6 及之前用 DISPLAYn 序号做 key：升级后首次启动把旧分配
+            // 迁移到新硬件标识 key，避免用户的壁纸分配静默丢失
+            if let Some(legacy) = m.name().and_then(|n| legacy_label_from_name(n)) {
+                if let Some(p) = settings.wallpaper_assignments.get(&legacy).cloned() {
+                    settings::update_assignments(app, |map| {
+                        map.remove(&legacy);
+                        map.insert(label.clone(), p.clone());
+                    });
+                    println!("[wallpaper] 分配 key 迁移：{legacy} → {label}");
+                    path = Some(p);
+                }
+            }
+        }
+        let Some(path) = path else {
+            continue;
+        };
+        if timed_labels.contains(&label) {
+            println!("[wallpaper] {label} 已启用定时切换，跳过启动恢复（交给调度器）");
+            continue;
+        }
+        if !std::path::Path::new(&path).is_file() {
+            println!("[wallpaper] 跳过 {label}：文件不存在 {path}");
+            continue;
+        }
+        // 结构异常视频：不挂载（挂上也会数秒后冻结），提示用户去画廊修复
+        if let Some(reason) = gallery::kf_risk_of(app, &path) {
+            println!("[wallpaper] 跳过 {label}：{reason}（{path}）");
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path);
+            let msg = format!(
+                "已跳过「{name}」：{reason}。请在壁纸页右键该素材，使用「一键修复」后再应用"
+            );
+            record_attach_error(&msg);
+            let _ = app.emit("wallpaper:attach-error", &msg);
+            continue;
+        }
+        // 先登记内存态再挂载：窗口在挂载过程中才创建，页面挂载后立刻 invoke
+        // get_wallpaper_media 拉取自己的壁纸，必须在那之前就查得到
+        if let Ok(mut state) = wallpaper_state().lock() {
+            state.insert(label.clone(), path.clone());
+        }
+        // 挂载（内部懒创建窗口）；页面加载完成会通过 get_wallpaper_media 拉取自己的壁纸
+        if let Err(e) = attach_wallpaper_windows(app, Some(&label)) {
+            if let Ok(mut state) = wallpaper_state().lock() {
+                state.remove(&label);
+            }
+            println!("[wallpaper] 恢复 {label} 挂载失败: {e}");
+            let msg = format!("启动恢复桌面壁纸失败：{e}");
+            record_attach_error(&msg);
+            // 后台线程静默失败用户无从感知，广播给主窗口状态栏红字提示
+            let _ = app.emit("wallpaper:attach-error", &msg);
+            continue;
+        }
+        // 窗口若已就绪则同步刷新媒体（HTML 壁纸会启动本地静态服务）
+        let _ = set_video_on_window(app, &label, path.clone());
+        last_path = Some(path.clone());
+        println!("[wallpaper] 已恢复 {label}");
+    }
+    // 托盘「启动动态壁纸」可重新应用恢复的壁纸
+    if let (Some(p), Ok(mut last)) = (last_path, last_wallpaper().lock()) {
+        *last = Some(p);
+    }
+}
+
+// ---- 显示器热插拔 / 布局变化监视 ----
+
+/// 一份显示器配置快照：(label, x, y, w, h)，按 label 排序后比较
+type DisplayState = Vec<(String, i32, i32, u32, u32)>;
+
+struct DisplayWatch {
+    /// 最近一次观测到的配置（轮询每 2s 刷新一次）
+    current: DisplayState,
+    /// 配置已连续稳定的轮数（模式切换/布局拖动期间会反复抖动，等它停）
+    stable_ticks: u32,
+    /// 已应用（建窗/重排/销毁）过的配置；稳定后与 current 不同才行动
+    applied: Option<DisplayState>,
+}
+
+fn display_watch_state() -> &'static Mutex<Option<DisplayWatch>> {
+    static STATE: OnceLock<Mutex<Option<DisplayWatch>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn display_state_of(monitors: &[Monitor]) -> DisplayState {
+    let mut v: DisplayState = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let size = m.size();
+            (
+                monitor_label(m, i),
+                m.position().x,
+                m.position().y,
+                size.width,
+                size.height,
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// 每轮全屏检测时顺带调用（复用同一份显示器枚举，不另起线程）。
+/// 显示器集合或布局变化后，等配置连续 2 轮稳定再重排壁纸窗口：
+///
+/// - 新插入且配置里有分配的屏：自动挂载并补发媒体（复用启动恢复的校验）
+/// - 消失的屏：卸载并销毁窗口（分配保留在配置里，重新插入自动恢复）
+/// - 位置/尺寸变化的屏：重新贴合矩形（不打断正在播放的视频）
+///
+/// 行动后无论成败都记录 applied，避免每 2 秒重试风暴；失败原因见日志。
+/// attach 内部有 desktop_lock，与用户同时点「应用」串行化
+pub fn handle_display_change(app: &AppHandle, monitors: &[Monitor]) {
+    // 启动恢复未完成时不介入：基线尚未就绪，重排会与恢复流程互相踩
+    if !RESTORE_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    let observed = display_state_of(monitors);
+    // 空列表视为瞬态（驱动重置/切换中）直接忽略：不动基线也不行动，
+    // 等它回来——若与之前一致则什么都不发生；真把全部窗口销毁掉，恢复
+    // 时视频要整个重启（可见闪烁），代价远大于等待
+    if observed.is_empty() {
+        return;
+    }
+    // 临界区内只更新判定状态，窗口操作全部放在锁外
+    let act = {
+        let mut watch = match display_watch_state().lock() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let watch = watch.get_or_insert_with(|| DisplayWatch {
+            current: observed.clone(),
+            stable_ticks: 0,
+            // 首次观测视为已应用：启动恢复刚跑完，现状就是目标状态
+            applied: Some(observed.clone()),
+        });
+        if watch.current != observed {
+            watch.current = observed.clone();
+            watch.stable_ticks = 0;
+            false
+        } else {
+            watch.stable_ticks = watch.stable_ticks.saturating_add(1);
+            watch.stable_ticks >= 2 && watch.applied.as_deref() != Some(&observed)
+        }
+    };
+    if !act {
+        return;
+    }
+    println!("[wallpaper] 显示器配置已变化并稳定，重排壁纸窗口");
+
+    // 1) 消失的屏：卸载销毁（不走 attach 的锁——销毁与挂载不会争夺同一资源）
+    let labels_now: HashSet<String> = observed.iter().map(|(l, ..)| l.clone()).collect();
+    let orphaned: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|l| l.starts_with(WALLPAPER_PREFIX) && !labels_now.contains(*l))
+        .cloned()
+        .collect();
+    for label in &orphaned {
+        let _ = detach_wallpaper_windows(app, Some(label));
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.destroy();
+        }
+        if let Ok(mut state) = wallpaper_state().lock() {
+            state.remove(label);
+        }
+        println!("[wallpaper] 显示器已移除，销毁其壁纸窗口：{label}");
+    }
+
+    // 2) 逐屏对齐：有分配的屏挂载/重贴；无分配的闲置屏不建窗
+    let assignments = settings::load(app).wallpaper_assignments;
+    for (label, _, _, _, _) in &observed {
+        let Some(path) = assignments.get(label) else {
+            continue;
+        };
+        if !std::path::Path::new(path).is_file() {
+            continue;
+        }
+        // 与启动恢复同一套结构异常拦截（挂上也会数秒后冻结）
+        if let Some(reason) = gallery::kf_risk_of(app, path) {
+            println!("[wallpaper] 热插拔恢复跳过 {label}：{reason}");
+            continue;
+        }
+        let playing = wallpaper_state()
+            .lock()
+            .map(|s| s.contains_key(label))
+            .unwrap_or(false);
+        if let Err(e) = attach_wallpaper_windows(app, Some(label)) {
+            println!("[wallpaper] 热插拔重排 {label} 失败: {e}");
+            continue;
+        }
+        if !playing {
+            // 新挂载的窗口补发媒体；已存在的只被重新定位，不打断播放
+            if let Err(e) = set_video_on_window(app, label, path.clone()) {
+                println!("[wallpaper] 热插拔补发媒体失败 {label}: {e}");
+                continue;
+            }
+            if let Ok(mut state) = wallpaper_state().lock() {
+                state.insert(label.clone(), path.clone());
+            }
+        }
+    }
+
+    // 3) 记录已应用状态，并让主窗口刷新屏幕列表（使用中徽标等同步更新）
+    if let Ok(mut watch) = display_watch_state().lock() {
+        if let Some(w) = watch.as_mut() {
+            w.applied = Some(observed);
+        }
+    }
+    let _ = app.emit("wallpaper:screens-changed", ());
+}
+
+/// 壁纸页面就绪后拉取本屏的媒体分配（懒创建窗口时 emit 会早于页面监听注册而丢失）。
+/// 返回 None 表示本屏当前无壁纸。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub path: String,
+    /// "video" | "image" | "html"
+    pub kind: String,
+    /// HTML 壁纸的本地静态服务地址（非 HTML 为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// 拉取时该屏是否正处于铺满暂停（新建窗口需要补上这个状态）
+    pub fullscreen_paused: bool,
+    /// 拉取时是否处于用户暂停
+    pub user_paused: bool,
+    /// HTML 交互设置（鼠标 / 键盘 / 音频）
+    pub mouse: bool,
+    pub keyboard: bool,
+    pub audio: bool,
+}
+
+#[tauri::command]
+pub fn get_wallpaper_media(app: AppHandle, label: String) -> Option<MediaInfo> {
+    let path = current_media(&label)?;
+    match build_media_info(&app, &label, &path) {
+        Ok(info) => Some(info),
+        Err(e) => {
+            println!("[wallpaper] {label}: 构造媒体信息失败: {e}");
+            None
+        }
+    }
+}
+
+/// 查询用户暂停状态
+#[tauri::command]
+pub fn get_user_paused() -> bool {
+    user_paused()
+}
+
+/// 切换用户暂停（仅冻结画面，不卸载壁纸）
+#[tauri::command]
+pub fn set_user_paused(app: AppHandle, paused: bool) -> Result<(), String> {
+    apply_user_paused(&app, paused)
+}
+
+/// 在指定屏幕（label）上恢复静态壁纸；label 为 None 时清除所有屏幕。
+/// 清除后销毁对应窗口：闲置屏不再保留 webview（内存优化）。
+/// 定时切换守卫：定时屏单屏清除拒绝（引导去定时页），批量跳过定时屏
+/// 并在返回值中列出。
+#[tauri::command]
+pub async fn unset_wallpaper_on(
+    app: AppHandle,
+    label: Option<String>,
+) -> Result<BatchOutcome, String> {
+    let timed = crate::timed::enabled_labels(&app);
+    let mut state = wallpaper_state()
+        .lock()
+        .map_err(|_| "状态锁异常".to_string())?;
+    if let Some(l) = &label {
+        if timed.contains(l) {
+            return Err("该屏幕已启用定时切换，请在壁纸页的「定时切换」中关闭规则后再清除".into());
+        }
+        let _ = app.emit_to(l, "wallpaper:clear", ());
+        state.remove(l);
+        drop(state);
+        // 卸下并销毁窗口，彻底释放该屏的 webview 资源
+        detach_wallpaper_windows(&app, Some(l))?;
+        stop_html_server(l);
+        restore_enabled_ancestors();
+        if let Some(win) = app.get_webview_window(l) {
+            let _ = win.destroy();
+        }
+        settings::update_assignments(&app, |m| {
+            m.remove(l);
+        });
+        clear_attach_error();
+        return Ok(BatchOutcome {
+            skipped_timed: vec![],
+        });
+    }
+    // 批量：定时屏保留（调度器继续管理），其余卸载销毁。
+    // skipped 只报「正在显示且被保留」的定时屏——没在播的定时屏谈不上跳过
+    let mut skipped = Vec::new();
+    for l in state.keys() {
+        if timed.contains(l) {
+            skipped.push(l.clone());
+        }
+    }
+    let targets: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|name| name.starts_with(WALLPAPER_PREFIX) && !timed.contains(*name))
+        .cloned()
+        .collect();
+    for t in &targets {
+        let _ = app.emit_to(t, "wallpaper:clear", ());
+    }
+    state.retain(|k, _| timed.contains(k));
+    drop(state);
+    for t in &targets {
+        detach_wallpaper_windows(&app, Some(t))?;
+        stop_html_server(t);
+        if let Some(win) = app.get_webview_window(t) {
+            let _ = win.destroy();
+        }
+    }
+    restore_enabled_ancestors();
+    // 定时屏的旧分配保留，其余清空
+    settings::update_assignments(&app, |m| {
+        m.retain(|k, _| timed.contains(k));
+    });
+    // 用户主动清除了壁纸：此前启动恢复残留的失败原因不再有意义，
+    // 避免主窗口下次初始化时又拉出陈旧的红字报错
+    clear_attach_error();
+    Ok(BatchOutcome {
+        skipped_timed: skipped,
+    })
+}
+
+/// 取消动态壁纸，恢复静态壁纸（全屏）。
+#[tauri::command]
+pub async fn unset_wallpaper(app: AppHandle) -> Result<BatchOutcome, String> {
+    unset_wallpaper_on(app, None).await
+}
+
+/// 列出所有显示器及其当前壁纸状态。
+/// async + 等待启动恢复完成，保证前端拿到的状态是完整的。
+#[tauri::command]
+pub async fn get_screens(app: AppHandle) -> Result<Vec<ScreenInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !RESTORE_DONE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        build_screens(&app)
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+fn build_screens(app: &AppHandle) -> Result<Vec<ScreenInfo>, String> {
+    let state = wallpaper_state()
+        .lock()
+        .map_err(|_| "状态锁异常".to_string())?;
+    let mut out = Vec::new();
+    for (i, m) in list_monitors(app)?.iter().enumerate() {
+        let label = monitor_label(m, i);
+        let size = m.size();
+        out.push(ScreenInfo {
+            name: m
+                .name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("显示器 {}", i + 1)),
+            wallpaper_path: state.get(&label).cloned(),
+            label,
+            width: size.width,
+            height: size.height,
+        });
+    }
+    Ok(out)
+}
+
+/* ------------------------------------------------------------------ */
+/* 保留自旧版 NeoBox 壁纸模块的命令：图片编辑保存 / 文件夹扫描            */
+/* ------------------------------------------------------------------ */
 
 /// 保存壁纸编辑结果（data_url 覆盖/另存为指定路径）
 #[tauri::command]
 pub fn save_wallpaper_edit(path: String, data_url: String) -> Result<(), String> {
+    use base64::Engine as _;
     let b64 = data_url
         .split(',')
         .nth(1)
@@ -1161,7 +1713,7 @@ pub fn save_wallpaper_edit(path: String, data_url: String) -> Result<(), String>
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .map_err(|e| format!("图片数据解码失败: {e}"))?;
-    if let Some(parent) = std::path::Path::new(&path).parent() {
+    if let Some(parent) = Path::new(&path).parent() {
         if !parent.exists() {
             return Err("目标文件夹不存在".to_string());
         }
@@ -1170,12 +1722,17 @@ pub fn save_wallpaper_edit(path: String, data_url: String) -> Result<(), String>
     Ok(())
 }
 
-/// 扫描壁纸文件夹，返回支持的图片/网页文件绝对路径。
+/// 是否为壁纸扫描可收集的媒体扩展名
+fn is_wallpaper_media_ext(ext: &str) -> bool {
+    let p = Path::new("x").with_extension(ext);
+    gallery::is_image(&p) || gallery::is_video(&p) || gallery::is_html(&p)
+}
+
+/// 扫描壁纸文件夹，返回支持的图片 / 视频 / 网页文件绝对路径。
 /// `recursive` 为 true 时递归包含子文件夹。
 ///
 /// 必须是 async 命令：同步命令由 Tauri 在主线程执行，递归 `walkdir` 扫描
-/// 图库（几万条目、机械硬盘）会把主线程连同整个 UI 一起卡死，
-/// 表现为「一打开壁纸页就转圈、连标题栏都不响应」。
+/// 图库（几万条目、机械硬盘）会把主线程连同整个 UI 一起卡死。
 /// 这里把真正的遍历丢进 `spawn_blocking`，主线程只等待结果。
 #[tauri::command]
 pub async fn scan_wallpaper_folder(
@@ -1183,34 +1740,32 @@ pub async fn scan_wallpaper_folder(
     recursive: Option<bool>,
 ) -> Result<Vec<String>, String> {
     log::info!("[Wallpaper] scan 开始: dir={dir} recursive={recursive:?}");
-    let out = tokio::task::spawn_blocking(move || scan_wallpaper_folder_sync(&dir, recursive.unwrap_or(false)))
-        .await
-        .map_err(|e| format!("扫描任务异常: {e}"))?;
+    let out = tokio::task::spawn_blocking(move || {
+        scan_wallpaper_folder_sync(&dir, recursive.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("扫描任务异常: {e}"))?;
     if let Ok(ref files) = out {
         log::info!("[Wallpaper] scan 完成: {} 个文件", files.len());
     }
     out
 }
 
-/// 同步扫描实现（只在阻塞线程池里跑，绝不直接暴露给前端调用）。
 fn scan_wallpaper_folder_sync(dir: &str, recursive: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let root = Path::new(dir);
     if !root.is_dir() {
         return Err("文件夹不存在".to_string());
     }
-
     let visit = |path: &Path, out: &mut Vec<String>| {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let ext_lower = ext.to_ascii_lowercase();
-            if WALLPAPER_EXTS.contains(&ext_lower.as_str()) {
+            if is_wallpaper_media_ext(&ext.to_ascii_lowercase()) {
                 if let Some(s) = path.to_str() {
                     out.push(s.to_string());
                 }
             }
         }
     };
-
     if recursive {
         for entry in walkdir::WalkDir::new(root)
             .follow_links(false)
@@ -1232,196 +1787,4 @@ fn scan_wallpaper_folder_sync(dir: &str, recursive: bool) -> Result<Vec<String>,
     }
     out.sort();
     Ok(out)
-}
-
-/// 缩略图最长边（px）。网格里每格只有约 120–200 px 宽，
-/// 生成 256 px 已足够清晰，同时把解码/传输量压到原图的 1/50 左右。
-const WALLPAPER_THUMB_EDGE: u32 = 256;
-
-/// 缩略图缓存目录名（位于 `app_data_dir` 下）
-const WALLPAPER_THUMB_DIR: &str = "wallpaper_thumbnails";
-
-/// 批量生成壁纸缩略图（带磁盘缓存）。
-///
-/// 为什么必须走缩略图：网格原来用 `convertFileSrc` 直接加载**原始图片**。
-/// 4K 壁纸单张解码就要 30–60 ms、占几十 MB 内存，一屏几十张时会长时间卡住
-/// 渲染线程 —— 这就是「打开壁纸管理页严重卡顿」的主因。
-///
-/// 返回 `原路径 -> 缩略图缓存绝对路径`；无法生成（视频/HTML/损坏文件）的项
-/// 不在返回里，前端据此回退到图标占位。
-#[tauri::command]
-pub async fn get_wallpaper_thumbnails(
-    app: tauri::AppHandle,
-    paths: Vec<String>,
-) -> Result<std::collections::HashMap<String, String>, String> {
-    if paths.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let cache_dir = app
-        .path()
-        .app_data_dir()
-        .map(|d| d.join(WALLPAPER_THUMB_DIR))
-        .map_err(|e| format!("获取缓存目录失败: {e}"))?;
-    log::info!(
-        "[Wallpaper] 缩略图请求: {} 个路径, 缓存目录={}",
-        paths.len(),
-        cache_dir.display()
-    );
-
-    // 解码 + 缩放是纯 CPU 活，必须离开主线程；同时限制并发，
-    // 避免几十张大图同时解码把内存和磁盘 IO 打满（低端/虚拟机环境更明显）。
-    let count = paths.len();
-    let out = tokio::task::spawn_blocking(move || build_wallpaper_thumbnails(&cache_dir, &paths))
-        .await
-        .map_err(|e| format!("缩略图任务异常: {e}"))?;
-    if let Ok(ref map) = out {
-        log::info!("[Wallpaper] 缩略图完成: {}/{} 成功", map.len(), count);
-    }
-    out
-}
-
-/// 多线程生成壁纸缩略图，返回成功项映射。
-fn build_wallpaper_thumbnails(
-    cache_dir: &Path,
-    paths: &[String],
-) -> Result<std::collections::HashMap<String, String>, String> {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    if let Err(e) = std::fs::create_dir_all(cache_dir) {
-        return Err(format!("创建缩略图缓存目录失败: {e}"));
-    }
-
-    // 只处理静态图片；GIF/视频/HTML 由前端走各自的预览方式（视频用 Shell 缩略图）。
-    let targets: Vec<(String, PathBuf)> = paths
-        .iter()
-        .filter(|p| {
-            Path::new(p)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| {
-                    let e = e.to_ascii_lowercase();
-                    matches!(
-                        e.as_str(),
-                        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "jfif"
-                    )
-                })
-                .unwrap_or(false)
-        })
-        .map(|p| (p.clone(), wallpaper_thumb_cache_path(cache_dir, p)))
-        .collect();
-
-    if targets.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let all = Arc::new(targets);
-    let index = Arc::new(AtomicUsize::new(0));
-    let results: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-
-    // 并发数取 CPU 一半（至少 2），留出余量给 UI 线程和文件缓存
-    let workers = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(2))
-        .unwrap_or(2)
-        .min(all.len())
-        .min(8);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let all = Arc::clone(&all);
-            let index = Arc::clone(&index);
-            let results = Arc::clone(&results);
-            scope.spawn(move || loop {
-                let i = index.fetch_add(1, Ordering::SeqCst);
-                let Some((src, cache)) = all.get(i) else {
-                    break;
-                };
-                if let Some(thumb) = resolve_wallpaper_thumbnail(src, cache) {
-                    if let Ok(mut guard) = results.lock() {
-                        guard.insert(src.clone(), thumb);
-                    }
-                }
-            });
-        }
-    });
-
-    let out = results
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    Ok(out)
-}
-
-/// 缩略图缓存路径：按路径 + 大小 + 修改时间哈希命名。
-///
-/// 把 size/mtime 一并纳入哈希，图片被覆盖或编辑后缓存自动失效，
-/// 避免像纯路径哈希那样一直显示旧图。
-fn wallpaper_thumb_cache_path(cache_dir: &Path, src: &str) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    src.to_ascii_lowercase().hash(&mut hasher);
-    if let Ok(meta) = std::fs::metadata(src) {
-        meta.len().hash(&mut hasher);
-        if let Ok(modified) = meta.modified() {
-            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
-                dur.as_secs().hash(&mut hasher);
-            }
-        }
-    }
-    cache_dir.join(format!("{:016x}.jpg", hasher.finish()))
-}
-
-/// 命中缓存直接返回；否则解码缩放后写入缓存。失败返回 None（前端回退图标）。
-fn resolve_wallpaper_thumbnail(src: &str, cache: &Path) -> Option<String> {
-    if cache.is_file() {
-        return Some(cache.to_string_lossy().into_owned());
-    }
-    match generate_wallpaper_thumbnail(src, cache) {
-        Ok(()) => Some(cache.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::debug!("[Wallpaper] 缩略图生成失败 {src}: {e}");
-            None
-        }
-    }
-}
-
-/// 解码图片 → 等比缩放到 `WALLPAPER_THUMB_EDGE` → 存 JPEG。
-///
-/// 用 JPEG 而不是 PNG：照片类壁纸 PNG 会大 5–10 倍，磁盘缓存和
-/// asset 协议传输都会变慢，而缩略图场景 82% 质量肉眼无差别。
-fn generate_wallpaper_thumbnail(src: &str, dst: &Path) -> Result<(), String> {
-    // 按内容魔数探测格式，改名文件（.jpg 实为 PNG）也能正确解码
-    let reader = image::ImageReader::open(src)
-        .map_err(|e| format!("打开图片失败: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("识别图片格式失败: {e}"))?;
-    let img = reader.decode().map_err(|e| format!("解码图片失败: {e}"))?;
-
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        return Err("图片尺寸为 0".to_string());
-    }
-    // 等比缩放：先算目标边长，再按比例定另一边，避免拉伸变形
-    let scaled = if w.max(h) <= WALLPAPER_THUMB_EDGE {
-        img
-    } else {
-        let ratio = WALLPAPER_THUMB_EDGE as f32 / w.max(h) as f32;
-        let nw = ((w as f32 * ratio).round() as u32).max(1);
-        let nh = ((h as f32 * ratio).round() as u32).max(1);
-        img.resize(nw, nh, image::imageops::FilterType::Triangle)
-    };
-
-    // 先写临时文件再 rename，避免进程被中断后留下半张损坏的缓存图
-    let tmp = dst.with_extension("jpg.tmp");
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("创建缩略图失败: {e}"))?;
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 82);
-    scaled
-        .write_with_encoder(enc)
-        .map_err(|e| format!("写入缩略图失败: {e}"))?;
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("提交缩略图失败: {e}")
-    })?;
-    Ok(())
 }

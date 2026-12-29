@@ -672,3 +672,20 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+================================================================================
+第三方组件与许可说明（Third-Party Notices）
+
+NeoBox 整体以 GNU General Public License v3.0（GPL-3.0）发布。
+以下第三方组件同样以开源许可授权，并与 GPL-3.0 兼容；NeoBox 对其所作的修改
+仍按 GPL-3.0 条款提供。
+
+1. 幻梦桌面 LivePaper（zm）— Apache License 2.0
+   版权归 defeatedperson 及 zm 项目贡献者所有。
+   项目地址：https://github.com/defeatedperson/zm
+   许可全文：licenses/Apache-2.0.txt
+   NeoBox 的桌面壁纸子系统（src-tauri/src/wallpaper.rs、fullscreen.rs、timed.rs、
+   timed_sched.rs、transcode.rs、mfthumb.rs、probe.rs、kfcheck.rs、av1.rs、
+   settings.rs、gallery.rs 及其前端壁纸页面）改编自 zm，并按 GPL-3.0 发布。
+   修改说明与文件清单详见 THIRD_PARTY_NOTICES.md。
+================================================================================
