@@ -1,12 +1,34 @@
 # Third-Party Notices（第三方组件与许可说明）
 
 NeoBox 本身以 **GNU General Public License v3.0（GPL-3.0）** 发布（见根目录 `LICENSE`）。
-NeoBox 包含改编自下列第三方开源项目的代码；各组件原版权与许可声明在此保留。
-第三方组件的许可均与 GPL-3.0 兼容，具体兼容性说明见各节。
+NeoBox 是 **NexBox** 的衍生分支，并包含改编自下列第三方开源项目的代码；各原项目的版权与
+许可声明在此保留。第三方组件的许可均与 GPL-3.0 兼容，具体兼容性说明见各节。
 
 ---
 
-## 1. 幻梦桌面 LivePaper（zm）
+## 1. NexBox（原始项目）
+
+- **原作者 / 版权方**：MuLiuSaMa 及 NexBox 项目贡献者
+- **项目地址**：https://github.com/MuLiuSaMa/NexBox
+- **官网**：https://nexbox.cn
+- **许可协议**：GNU General Public License v3.0（GPL-3.0，全文见根目录 `LICENSE` 与 `licenses/GPL-3.0.txt`）
+- **与 GPL-3.0 的关系**：与 NeoBox 使用同一协议（GPL-3.0）。NeoBox 作为 NexBox 的衍生分支，
+  保留原项目的版权与许可声明，衍生作品的修改部分同样以 GPL-3.0 发布。
+
+### NeoBox 与 NexBox 的关系
+
+NeoBox 基于 [NexBox](https://github.com/MuLiuSaMa/NexBox) 派生而来：
+
+- **保留并持续维护**：硬件监控、系统优化、桌面工具等模块，以及原有的界面与交互基础
+  （React 19 + Tauri 2 + Rust + TypeScript 技术栈）。
+- **移出**：游戏库、Steam / Epic 管理、手机远程控制等模块。
+- **修改**：在上述基础上持续修复缺陷、新增功能与文档；改动部分同样以 GPL-3.0 发布。
+- **保留声明**：根目录 `LICENSE` 与原始 NexBox 的 GPL-3.0 协议一致，原版权归 MuLiuSaMa
+  及 NexBox 项目贡献者所有；「设置 → 关于 → 鸣谢」中也保留了对 NexBox 的致谢与协议入口。
+
+---
+
+## 2. 幻梦桌面 LivePaper（zm）
 
 - **原作者 / 版权方**：defeatedperson 及 zm 项目贡献者
 - **项目地址**：https://github.com/defeatedperson/zm
@@ -60,7 +82,7 @@ NeoBox 仓库内的以下文件包含 zm 的衍生代码：
 
 ---
 
-## 2. Cloudy
+## 3. Cloudy
 
 - **原作者 / 版权方**：nya-owo 及 Cloudy 项目贡献者
 - **项目地址**：https://github.com/nya-owo/cloudy

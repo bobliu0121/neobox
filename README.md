@@ -153,13 +153,13 @@ npm run build:portable
 
 ## 致谢与许可
 
-本项目源自 [NexBox](https://github.com/MuLiuSaMa/NexBox)（作者：MuLiuSaMa），遵循 **GPL-3.0** 协议。本分支移除了游戏库、Steam / Epic、手机远程控制等模块，保留并持续维护硬件监控、系统优化与桌面工具。原作版权归原作者所有，本分支修改同样以 GPL-3.0 发布。
+本项目源自 [NexBox](https://github.com/MuLiuSaMa/NexBox)（作者：MuLiuSaMa，同样以 **GPL-3.0** 协议发布），NeoBox 为其衍生分支，遵循 **GPL-3.0** 协议。本分支移除了游戏库、Steam / Epic、手机远程控制等模块，保留并持续维护硬件监控、系统优化与桌面工具。原作版权归原作者所有，本分支修改同样以 GPL-3.0 发布。
 
 音乐模块的「分析」播放样式、音量均衡、歌曲过渡与音效功能（以及桌面壁纸模块）移植/改编自以下开源项目，相关版权与许可声明予以保留：
 
 - [cloudy](https://github.com/nya-owo/cloudy)（nya-owo，**AGPL-3.0**）：音乐模块「分析」视图、音量均衡、歌曲过渡与音效 DSP 移植自 cloudy，已按 AGPL-3.0 保留声明；相关部分继续受 AGPL-3.0 约束。
 - [幻梦桌面 LivePaper（zm）](https://github.com/defeatedperson/zm)（defeatedperson，**Apache-2.0**）：壁纸模块多屏、定时切换、视频封面/优化等底层实现改编自 zm。
 
-详细文件清单与修改说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，第三方许可全文见 [licenses/](licenses/)。NeoBox 整体仍以 GPL-3.0 分发，亦可在「设置 → 关于 → 鸣谢」查看。
+详细文件清单与修改说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，各许可全文见 [licenses/](licenses/)（GPL-3.0 / Apache-2.0 / AGPL-3.0）。NeoBox 整体仍以 GPL-3.0 分发，亦可在「设置 → 关于 → 鸣谢 → 查看协议」查看。
 
 许可证：[GPL-3.0](LICENSE)

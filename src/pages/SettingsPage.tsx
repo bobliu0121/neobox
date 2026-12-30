@@ -75,7 +75,8 @@ import { FileDropOverlay } from "@/components/ui/file-drop-overlay";
 import { LiquidGlassButton } from "@/components/special/liquid-glass-button";
 import { LiquidGlassMenuItem } from "@/components/special/liquid-glass-menu-item";
 // 第三方组件许可全文（构建期以 ?raw 内联）
-// 幻梦桌面 LivePaper（zm）Apache-2.0 与 Cloudy AGPL-3.0
+// NexBox（原始项目，GPL-3.0）、幻梦桌面 LivePaper（zm，Apache-2.0）与 Cloudy（AGPL-3.0）
+import gplLicenseText from "@/assets/licenses/gpl-3.0.txt?raw";
 import apacheLicenseText from "@/assets/licenses/apache-2.0.txt?raw";
 import agplLicenseText from "@/assets/licenses/agpl-3.0.txt?raw";
 import { ThemeSwitch } from "@/components/special/theme-switch";
@@ -2740,7 +2741,7 @@ function AboutSettings() {
     {
       key: "nexbox",
       title: "NexBox",
-      subtitle: "MuLiuSaMa · github.com/MuLiuSaMa/NexBox",
+      subtitle: "MuLiuSaMa · github.com/MuLiuSaMa/NexBox · GPL-3.0",
       desc: t("settings.aboutSettings.ackNexboxDesc"),
       url: ORIGIN_REPO_URL,
       icon: <LuGitFork size={20} />,
@@ -2762,10 +2763,17 @@ function AboutSettings() {
       icon: <LuMonitorPlay size={20} />,
     },
   ];
-  // 「查看协议」弹窗：展示第三方组件许可全文与改编说明（zm: Apache-2.0 / cloudy: AGPL-3.0）
-  const [licenseModal, setLicenseModal] = useState<"zm" | "cloudy" | null>(null);
+  // 「查看协议」弹窗：展示第三方 / 原始项目许可全文与说明
+  // nexbox: GPL-3.0（原始项目）/ zm: Apache-2.0 / cloudy: AGPL-3.0
+  const [licenseModal, setLicenseModal] = useState<"nexbox" | "zm" | "cloudy" | null>(null);
   const licenseModalInfo =
-    licenseModal === "cloudy"
+    licenseModal === "nexbox"
+      ? {
+          title: t("settings.aboutSettings.licenseTitleNexbox"),
+          desc: t("settings.aboutSettings.ackNexboxDesc"),
+          text: gplLicenseText,
+        }
+      : licenseModal === "cloudy"
       ? {
           title: t("settings.aboutSettings.licenseTitleCloudy"),
           desc: t("settings.aboutSettings.ackCloudyDesc"),
@@ -3325,14 +3333,14 @@ function AboutSettings() {
                   <Text fontSize="xs" color={subLabelColor} mt={1} lineHeight={1.6} whiteSpace="normal">
                     {item.desc}
                   </Text>
-                  {(item.key === "zm" || item.key === "cloudy") && (
+                  {(item.key === "nexbox" || item.key === "zm" || item.key === "cloudy") && (
                     <Button
                       size="xs"
                       mt={2}
                       variant="outline"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setLicenseModal(item.key as "zm" | "cloudy");
+                        setLicenseModal(item.key as "nexbox" | "zm" | "cloudy");
                       }}
                     >
                       {t("settings.aboutSettings.ackZmLicense")}
