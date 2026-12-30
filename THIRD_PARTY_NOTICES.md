@@ -1,7 +1,8 @@
 # Third-Party Notices（第三方组件与许可说明）
 
 NeoBox 本身以 **GNU General Public License v3.0（GPL-3.0）** 发布（见根目录 `LICENSE`）。
-下列第三方组件采用与 GPL-3.0 兼容的开源许可，NeoBox 对其的修改与衍生作品继续按 GPL-3.0 提供。
+NeoBox 包含改编自下列第三方开源项目的代码；各组件原版权与许可声明在此保留。
+第三方组件的许可均与 GPL-3.0 兼容，具体兼容性说明见各节。
 
 ---
 
@@ -56,6 +57,51 @@ NeoBox 仓库内的以下文件包含 zm 的衍生代码：
 7. **语言与界面**：前端以 React + Chakra UI 重写，文案通过 i18next 提供中 / 繁 / 英三语；
    保留 zm 的功能逻辑。
 8. **保留的版权声明**：本文件及根目录 `LICENSE` 末尾的说明保留了 zm 的原版权与许可声明。
+
+---
+
+## 2. Cloudy
+
+- **原作者 / 版权方**：nya-owo 及 Cloudy 项目贡献者
+- **项目地址**：https://github.com/nya-owo/cloudy
+- **官网**：https://cloudy-music.cn
+- **许可协议**：GNU Affero General Public License v3.0（AGPL-3.0，全文见 `licenses/AGPL-3.0.txt`）
+- **与 GPL-3.0 的兼容性**：AGPL-3.0 与 GPL-3.0 兼容。依据 GPL-3.0 第 13 条，NeoBox 可与
+  AGPL-3.0 作品组合成一个作品发布；NeoBox 整体以 GPL-3.0 分发，但源自 Cloudy 的部分继续
+  受 AGPL-3.0 约束（包括其第 13 条关于网络交互的要求）。NeoBox 保留 Cloudy 的原版权声明、
+  许可声明与修改说明，相关源码随本仓库一并提供。
+
+### NeoBox 中移植/改编自 Cloudy 的部分
+
+NeoBox 音乐模块的「分析」播放样式、音量均衡、歌曲过渡与音效功能，移植自 Cloudy（Go）的
+`internal/player/`（`effects.go`、`reverb.go`、`spatial.go`、`loudness.go`、`loudcurve.go`、
+`analysis.go`、`transition.go`、`gapless.go`、`automix.go`）与 `internal/app/`
+（`ui_analysis.go`、`ui_effects.go`）等模块，并以 TypeScript / AudioWorklet 重写。
+
+| 文件 | 说明 |
+| --- | --- |
+| `public/audio-fx-worklet.js` | AudioWorklet 音效 DSP 链，逐样本移植自 Cloudy `internal/player/effects.go` 的 shaper（均衡、低音、声场、人声、混响、延迟等，处理顺序与 `shaper.sample` 一致） |
+| `src/lib/audio-effects.ts` | 音效参数模型、预设与串联逻辑，移植自 `internal/player/effects.go` 与 `internal/app/ui_effects.go`（含 `effectPresets` / `usePreset`） |
+| `src/lib/loudness-normalize.ts` | 音量均衡（整首响度对齐、峰值限幅、约 2 秒余弦缓动），移植自 Cloudy 的 loudness normalization / `loudGain()` |
+| `src/lib/song-transition.ts` | 歌曲过渡（淡入淡出 / 交叉过渡 / 智能混音）规则，移植自 `internal/player/transition.go`、`gapless.go`、`automix.go`（含 `readEnvelope` / `endOf` / `startOf`、`fadeRoom`、响度/斜率/人声/歌词约束） |
+| `src/lib/music-analysis.ts` | 实时音频分析引擎（响度、频谱等），移植自 Cloudy `internal/player/analysis.go` 等 |
+| `src/components/MusicAnalysisView.tsx` | 「分析」播放样式视图，移植自 `internal/app/ui_analysis.go`（布局坐标与视图状态字段对齐） |
+| `src/components/MusicEffectsModal.tsx` | 音效与歌曲过渡设置面板，移植自 `internal/app/ui_effects.go` |
+| `src/stores/music-store.ts` | 音量均衡等音乐状态接入（移植自 Cloudy 的响度均衡逻辑） |
+
+### 对 Cloudy 源码的主要修改说明（AGPL-3.0 要求保留修改声明）
+
+1. **语言与运行环境**：由 Go 原生播放器（MyGo 绘制、多解码器管线）重写为 TypeScript + Web Audio
+   / AudioWorklet，运行在 NeoBox 的 Tauri 2 WebView2 单 `<audio>` 架构中。
+2. **DSP 迁移**：音效 DSP 逐样本移植到工作线程 `public/audio-fx-worklet.js`，主线程只负责参数
+   与链路编排；预设、频段与常量保持与 Cloudy 一致。
+3. **功能取舍**：受 WebView2 单 `<audio>` 架构限制，未移植双解码器帧级交叉淡化、鼓点网格对齐、
+   变速 / 变调、回声与分轨等功能；歌曲过渡简化为单播放器上的淡入淡出 / 交叉过渡 / 智能混音
+   （时长、起点、风格按 Cloudy 的响度 / 斜率 / 人声 / 歌词规则决定）。
+4. **界面重写**：「分析」视图与音效面板以 React + Chakra UI 重写并融入 NeoBox 界面，文案通过
+   i18next 提供中 / 繁 / 英三语；保留 Cloudy 的设计布局、交互与参数语义。
+5. **保留的版权声明**：本文件及根目录 `LICENSE` 末尾的说明保留了 Cloudy 的原版权与许可声明；
+   若后续修改移植自 Cloudy 的代码，应继续在此记录。
 
 ---
 

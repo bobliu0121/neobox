@@ -677,8 +677,8 @@ Public License instead of this License.  But first, please read
 第三方组件与许可说明（Third-Party Notices）
 
 NeoBox 整体以 GNU General Public License v3.0（GPL-3.0）发布。
-以下第三方组件同样以开源许可授权，并与 GPL-3.0 兼容；NeoBox 对其所作的修改
-仍按 GPL-3.0 条款提供。
+NeoBox 包含改编自以下开源项目的代码，其原版权与许可声明在此保留；
+各第三方组件的许可均与 GPL-3.0 兼容，详细修改说明与文件清单见 THIRD_PARTY_NOTICES.md。
 
 1. 幻梦桌面 LivePaper（zm）— Apache License 2.0
    版权归 defeatedperson 及 zm 项目贡献者所有。
@@ -686,6 +686,16 @@ NeoBox 整体以 GNU General Public License v3.0（GPL-3.0）发布。
    许可全文：licenses/Apache-2.0.txt
    NeoBox 的桌面壁纸子系统（src-tauri/src/wallpaper.rs、fullscreen.rs、timed.rs、
    timed_sched.rs、transcode.rs、mfthumb.rs、probe.rs、kfcheck.rs、av1.rs、
-   settings.rs、gallery.rs 及其前端壁纸页面）改编自 zm，并按 GPL-3.0 发布。
-   修改说明与文件清单详见 THIRD_PARTY_NOTICES.md。
+   settings.rs、gallery.rs 及其前端壁纸页面）改编自 zm。
+
+2. Cloudy — GNU Affero General Public License v3.0（AGPL-3.0）
+   版权归 nya-owo 及 Cloudy 项目贡献者所有。
+   项目地址：https://github.com/nya-owo/cloudy
+   许可全文：licenses/AGPL-3.0.txt
+   NeoBox 音乐模块的「分析」播放样式、音量均衡、歌曲过渡与音效功能
+   （public/audio-fx-worklet.js、src/lib/audio-effects.ts、src/lib/loudness-normalize.ts、
+   src/lib/song-transition.ts、src/lib/music-analysis.ts、src/components/MusicAnalysisView.tsx、
+   src/components/MusicEffectsModal.tsx、src/stores/music-store.ts）移植/改编自 Cloudy。
+   依据 GPL-3.0 第 13 条，NeoBox 可与 AGPL-3.0 作品组合发布；上述源自 Cloudy 的部分
+   继续受 AGPL-3.0 约束（包括其第 13 条关于网络交互的要求），NeoBox 整体仍以 GPL-3.0 分发。
 ================================================================================

@@ -74,8 +74,10 @@ import { useFileDrop } from "@/hooks/use-file-drop";
 import { FileDropOverlay } from "@/components/ui/file-drop-overlay";
 import { LiquidGlassButton } from "@/components/special/liquid-glass-button";
 import { LiquidGlassMenuItem } from "@/components/special/liquid-glass-menu-item";
-// 幻梦桌面 LivePaper（zm）Apache-2.0 许可全文（构建期以 ?raw 内联）
+// 第三方组件许可全文（构建期以 ?raw 内联）
+// 幻梦桌面 LivePaper（zm）Apache-2.0 与 Cloudy AGPL-3.0
 import apacheLicenseText from "@/assets/licenses/apache-2.0.txt?raw";
+import agplLicenseText from "@/assets/licenses/agpl-3.0.txt?raw";
 import { ThemeSwitch } from "@/components/special/theme-switch";
 import { CustomSelect } from "@/components/special/custom-select";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -2732,7 +2734,7 @@ function AboutSettings() {
   // 原作者与原始仓库
   const ORIGIN_AUTHOR_NAME = "MuLiuSaMa";
   const ORIGIN_REPO_URL = "https://github.com/MuLiuSaMa/NexBox";
-  // 音乐模块功能参考的项目（独立实现，未使用其源码）
+  // 音乐模块功能移植/改编自 cloudy（AGPL-3.0）
   const CLOUDY_REPO_URL = "https://github.com/nya-owo/cloudy";
   const acknowledgements = [
     {
@@ -2746,7 +2748,7 @@ function AboutSettings() {
     {
       key: "cloudy",
       title: "cloudy",
-      subtitle: "nya-owo · github.com/nya-owo/cloudy",
+      subtitle: "nya-owo · github.com/nya-owo/cloudy · AGPL-3.0",
       desc: t("settings.aboutSettings.ackCloudyDesc"),
       url: CLOUDY_REPO_URL,
       icon: <LuCloud size={20} />,
@@ -2760,8 +2762,22 @@ function AboutSettings() {
       icon: <LuMonitorPlay size={20} />,
     },
   ];
-  // 「查看协议」弹窗：展示 zm 的 Apache-2.0 许可全文与改编说明
-  const [zmLicenseOpen, setZmLicenseOpen] = useState(false);
+  // 「查看协议」弹窗：展示第三方组件许可全文与改编说明（zm: Apache-2.0 / cloudy: AGPL-3.0）
+  const [licenseModal, setLicenseModal] = useState<"zm" | "cloudy" | null>(null);
+  const licenseModalInfo =
+    licenseModal === "cloudy"
+      ? {
+          title: t("settings.aboutSettings.licenseTitleCloudy"),
+          desc: t("settings.aboutSettings.ackCloudyDesc"),
+          text: agplLicenseText,
+        }
+      : licenseModal === "zm"
+      ? {
+          title: t("settings.aboutSettings.licenseTitle"),
+          desc: t("settings.aboutSettings.ackZmDesc"),
+          text: apacheLicenseText,
+        }
+      : null;
 
   // ⚠️ 版本号必须运行时从 Tauri 读取，不能硬编码。
   // 这里曾写死 "1.2.1"，导致「关于」页永远显示 1.2.1，
@@ -3309,14 +3325,14 @@ function AboutSettings() {
                   <Text fontSize="xs" color={subLabelColor} mt={1} lineHeight={1.6} whiteSpace="normal">
                     {item.desc}
                   </Text>
-                  {item.key === "zm" && (
+                  {(item.key === "zm" || item.key === "cloudy") && (
                     <Button
                       size="xs"
                       mt={2}
                       variant="outline"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setZmLicenseOpen(true);
+                        setLicenseModal(item.key as "zm" | "cloudy");
                       }}
                     >
                       {t("settings.aboutSettings.ackZmLicense")}
@@ -3330,23 +3346,21 @@ function AboutSettings() {
             </LiquidGlassCard>
           ))}
         </SimpleGrid>
-        {/* 第三方组件（zm）许可协议全文弹窗 */}
+        {/* 第三方组件（zm / cloudy）许可协议全文弹窗 */}
         <Modal
-          isOpen={zmLicenseOpen}
-          onClose={() => setZmLicenseOpen(false)}
+          isOpen={!!licenseModalInfo}
+          onClose={() => setLicenseModal(null)}
           size="3xl"
           isCentered
           scrollBehavior="inside"
         >
           <ModalOverlay />
           <ModalContent>
-            <ModalHeader fontSize="md">
-              {t("settings.aboutSettings.licenseTitle")}
-            </ModalHeader>
+            <ModalHeader fontSize="md">{licenseModalInfo?.title}</ModalHeader>
             <ModalCloseButton />
             <ModalBody>
               <Text fontSize="sm" color={subLabelColor} mb={3} lineHeight={1.7}>
-                {t("settings.aboutSettings.ackZmDesc")}
+                {licenseModalInfo?.desc}
               </Text>
               <Box
                 as="pre"
@@ -3360,11 +3374,11 @@ function AboutSettings() {
                 maxH="55vh"
                 overflowY="auto"
               >
-                {apacheLicenseText}
+                {licenseModalInfo?.text}
               </Box>
             </ModalBody>
             <ModalFooter>
-              <Button size="sm" onClick={() => setZmLicenseOpen(false)}>
+              <Button size="sm" onClick={() => setLicenseModal(null)}>
                 {t("settings.aboutSettings.licenseClose")}
               </Button>
             </ModalFooter>

@@ -45,9 +45,9 @@ NeoBox 内置多平台音乐搜索与播放，不依赖浏览器切换即可完�
 
 ## 参考与致谢
 
-音乐模块的「分析」播放样式、音量均衡、歌曲过渡与音效功能，在功能设计、交互方式与听感上参考了 [cloudy](https://github.com/nya-owo/cloudy)。
+音乐模块的「分析」播放样式、音量均衡、歌曲过渡与音效功能移植/改编自 [cloudy](https://github.com/nya-owo/cloudy)（作者 nya-owo，**AGPL-3.0**，https://cloudy-music.cn ）。
 
-以上功能均为 NeoBox 独立实现，**未使用 cloudy 的源码**（未复制、引入或链接其代码与构建产物）。
+具体移植的文件与修改说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) 与 `licenses/AGPL-3.0.txt`。依据 GPL-3.0 第 13 条，NeoBox 可与 AGPL-3.0 作品组合分发；上述源自 cloudy 的部分继续受 AGPL-3.0 约束，NeoBox 整体仍以 GPL-3.0 发布。也可在「设置 → 关于 → 鸣谢 → 查看协议」中查看。
 
 ## 说明
 
