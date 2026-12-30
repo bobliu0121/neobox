@@ -1769,7 +1769,12 @@ mod win32 {
         UpdateLayeredWindow(
             hwnd,
             ptr::null_mut(),
-            &ppt_dst,
+            // 拖动时系统持有实时位置。传入旧设置会在每次刷新时把窗口拉回去。
+            if super::DRAG_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+                ptr::null()
+            } else {
+                &ppt_dst
+            },
             &psize,
             mem_dc,
             &ppt_src,
@@ -2119,7 +2124,12 @@ mod win32 {
         UpdateLayeredWindow(
             hwnd,
             ptr::null_mut(),
-            &ppt_dst,
+            // 拖动时系统持有实时位置。传入旧设置会在每次刷新时把窗口拉回去。
+            if super::DRAG_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+                ptr::null()
+            } else {
+                &ppt_dst
+            },
             &psize,
             mem_dc,
             &ppt_src,
@@ -2159,9 +2169,12 @@ mod win32 {
                 EndPaint(hwnd, &ps);
                 0
             }
+            WM_ENTERSIZEMOVE => {
+                // 拖动期间暂缓传感器采集，避免在窗口消息线程上阻塞移动。
+                KillTimer(hwnd, 1);
+                0
+            }
             WM_TIMER => {
-                // 定时器 0.5s 刷新
-                SetTimer(hwnd, 1, 500, None);
                 let data = super::collect_hardware_data();
                 *super::CURRENT_HARDWARE_DATA.lock().unwrap() = Some(data.clone());
                 let settings = super::get_or_init_settings();
@@ -2181,6 +2194,7 @@ mod win32 {
                 }
             }
             WM_EXITSIZEMOVE => {
+                SetTimer(hwnd, 1, 500, None);
                 // 拖动结束后只保存位置，不退出拖动模式
                 // 退出由前端按钮控制，避免样式切换导致位置重置
                 if super::DRAG_MODE.load(std::sync::atomic::Ordering::SeqCst) {

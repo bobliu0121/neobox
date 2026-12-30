@@ -304,7 +304,10 @@ pub async fn set_vertical_overlay_click_through(
     enabled: bool,
 ) -> Result<OverlayResult, String> {
     if let Some(window) = app_handle.get_webview_window("vertical-overlay") {
-        let _ = window.set_ignore_cursor_events(enabled);
+        window.set_ignore_cursor_events(enabled).map_err(|e| e.to_string())?;
+        if enabled {
+            let _ = app_handle.emit_to("main", "vertical-overlay-fixed", ());
+        }
     }
     Ok(OverlayResult {
         success: true,

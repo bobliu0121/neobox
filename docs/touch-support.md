@@ -2,48 +2,27 @@
 
 > 本文记录 NeoBox 在触屏设备上的已知问题、根因与处理方式。
 
-## 核心限制：原生拖动循环只认鼠标
+## 窗口拖动
 
-Tauri 的 `startDragging()` 走 Windows 原生标题栏拖动循环
-（向窗口发 `WM_NCLBUTTONDOWN` + `HTCAPTION`）。这套机制**只处理鼠标消息**，
-手指按下产生的是触摸/指针事件，系统不会把它当作标题栏拖动，
-因此「手指按在标题栏上拖不动窗口」是原生行为，与前端拖拽阈值无关。
+主窗口（含独立播放器）、桌面歌词窗和竖排悬浮窗都从 `pointerdown` 开始处理手势。鼠标使用系统拖动，触摸和笔使用 `src/hooks/use-touch-drag-window.ts`。不监听 `mousedown` 来启动拖动，避免触摸兼容事件重复启动系统拖动。
 
-另一个前提：WebView2 默认 `touch-action: auto`，会把手指拖动解释成滚动或缩放，
-连 `pointermove` 都可能被浏览器先消费，所以只换事件不够，还必须显式设
-`touch-action: none`。
+- 拖动区域设置 `touch-action: none`。手势开始时捕获指针，按首个指针的类型和 ID 过滤事件。主窗口移动和顶部缩放共用一份手势状态，第二根手指不能同时改动外框。
+- `src/hooks/window-gesture.ts` 以按下时的屏幕坐标和缩放比为基准计算物理位移。移动达到 6 CSS 像素、顶部缩放达到 2 CSS 像素后启动。过滤相对上次有效采样不超过 1 CSS 像素的抖动。坐标始终相对于按下点计算，慢拖不会因逐帧取整丢失行程。
+- 每个动画帧最多提交一次，前一条命令尚未返回时只保留最新目标。松手、系统取消、捕获丢失或失焦时，等待已发命令完成后再补交最后一次有效移动。新手势等上一轮提交及保存结束再读起点。
+- Rust 的 `move_touch_window` 只允许调用方移动自己的窗口。它同步调用 `SetWindowPos`，保持窗口尺寸、层级和激活状态。最大化、最小化和全屏时不改外框。要用触摸移动最大化窗口，先点还原。
+- 歌词窗的触摸和鼠标路径共用 `utils/cursor.rs` 中的工作区边界计算。竖排悬浮窗用 `ResizeObserver` 监听实际尺寸变化，拖完后保存位置并恢复穿透。
+- 原生 Win32 悬浮框的普通和灵动岛样式均由系统拖动。拖动模式下 `UpdateLayeredWindow` 不传目标坐标，避免重绘时写回旧位置。进入系统拖动循环时暂停该窗口的 500 毫秒采集定时器，退出时恢复。
 
-## 处理方式：触摸走自实现的拖窗
+## 回归验证
 
-`src/hooks/use-touch-drag-window.ts` 提供触摸拖窗：
+运行 `node --experimental-strip-types --test scripts/window-gesture.test.mjs`（Node 22.6+），用模拟指针事件、动画帧和异步窗口命令验证手势逻辑。
 
-- `pointerdown`（`pointerType === "touch"`）→ 记录手指**屏幕坐标**（`screenX/screenY`）与窗口当前坐标
-- `pointermove` → `setPosition(起始窗口坐标 + 累计位移 × devicePixelRatio)`
-- `pointerup` / `pointercancel` → 补交最后一帧并保存最终位置
+Win10 触屏实机还需检查以下场景。
 
-鼠标路径保持原样（系统拖动循环，手感最佳），两条路互不干扰。
-
-要点：
-
-- **必须用 `screenX/screenY`，不能用 `clientX/clientY`**：`clientX` 相对窗口客户区，
-  每帧 `setPosition` 后窗口原点变化，下一条 `pointermove` 的 `clientX` 会反向跳变，
-  再用它和起点求差就把窗口甩回起点 → 形成「移动 → 坐标反向 → 回弹」的负反馈振荡，
-  触摸输入在手指静止时仍持续派发 `pointermove`，表现就是窗口贴着手指不停抽搐。
-  屏幕坐标与窗口自身位置无关，不会形成反馈环。
-- `screenX/screenY` 是 CSS 像素，`outerPosition` / `setPosition` 是物理像素，
-  位移需乘 `devicePixelRatio`；按事件累加浮点位移再取整，避免逐帧舍入漂移，也兼容跨缩放显示器。
-- 监听挂在 `window` 的捕获阶段，手指移出元素边界仍能继续收到事件
-- `pointermove` 用 `requestAnimationFrame` 合并到每帧一次 `setPosition`，
-  避免 120Hz 触摸屏上高频 IPC 卡顿；松手时若还有未提交的一帧会立即补交
-- 超过 6px 才算拖动，区分点按与拖动；只认发起拖动的那根 `pointerId`，
-  第二根手指按下/抬起不会打断当前拖动
-- 拖动结束后拦掉紧随的 `click`，避免松手误点下方按钮
-- 触摸结束后浏览器会补发兼容鼠标事件（`sourceCapabilities.firesTouchEvents`），
-  各窗口的 `mousedown` 拖动逻辑会忽略它们，避免重复触发原生拖动
-- 桌面歌词窗在鼠标路径由 Rust `WM_MOVING` 钩子钳制在工作区内，
-  触摸路径通过 `clampToWorkArea: true` 在每次 `setPosition` 前做同样的跨屏钳制
-
-已接入：主窗口标题栏、桌面歌词窗、竖排悬浮窗。
+1. 在 100%、125%、150% 缩放下，按住标题栏中部慢拖、静止两秒、快速折返、松手后立即再次拖动。观察窗口是否往返抖动或松手回跳。
+2. 拖动时用第二根手指碰顶边和两个顶角，确认不会同时缩放。单独拖动顶边和两个角，确认底边不跳动。再检查鼠标拖动、双击最大化、还原和搜索框输入。
+3. 在不同缩放的双屏间移动窗口，检查经过屏幕边界时的落点。歌词窗应留在工作区，拖音量和字号滑条时窗口应保持原位。
+4. 分别拖动普通、灵动岛样式和竖排悬浮框，持续超过两秒。松手检查刷新恢复、竖排窗自动固定及位置保存，重新开启后核对落点。
 
 ## 把窗口的一部分拖出屏幕
 
@@ -98,14 +77,8 @@ Win10 相关配套修复：
 - `HardwareModelCard` 的 UA 兜底不再把 `NT 10.0` 误标为 Windows 10（Win11 同为 NT 10.0）。
 - 虚拟声卡驱动路径改用 `SystemRoot` 拼接，不再硬编码 `C:\Windows`。
 
-### 拖动「抽搐/抖动」专项复查（跟进修复）
+### 控件手势冲突
 
-四类根因与处理：
-
-1. **拖窗坐标负反馈振荡（已在 a1fa235 修复，81569b1 保持）**：旧 `use-touch-drag-window` 用相对窗口客户区的 `clientX/clientY` 计算位移，`setPosition` 移动窗口后下一条 pointermove 的 client 坐标反向跳变，位移被抵消又弹回，形成高频振荡。现改为 `screenX/screenY` 累加 + rAF 合帧 + `Math.round`，与窗口位置解耦。
-2. **触摸兼容鼠标事件双流（本轮补修）**：`handlePointerDown` 此前未取消 pointerdown 默认动作，Chromium 仍会派发 compat mousedown/mousemove/mouseup。拖窗时这套坐标随窗口原点变化，可能误触发窗口内鼠标逻辑，或（旧 WebView2 上 `firesTouchEvents` 失效时）同时进入 `startDragging()` 与 `setPosition` 两个拖动循环 → 剧烈抽搐。现接管触摸时立即 `preventDefault()`，只保留 pointer 单流；同时 `pointermove/up/cancel` 增加 `pointerType === "touch"` 校验（鼠标与首个触摸指针 pointerId 可能同为 1）。
-3. **拖窗 IPC 反压与拖动启动延迟（本轮补修）**：`setPosition` 改为单飞（同一时刻仅一个在途，返回后补发最新目标），避免 Win10 慢机 IPC 超过一帧时旧指令积压、松手后再补跳几帧；歌词窗钳制模式取 `outerPosition/outerSize/availableMonitors` 由串行改为并行，减少首帧「不动然后突然弹到位」。
-4. **子控件事件冒泡 / 手势抢占（本轮补修）**：
    - 桌面歌词控制栏补 `onPointerDown` 阻止冒泡，触屏拖音量/字号滑条不再被外层拖窗链路接管；
    - `input[type="range"]` 全局 `touch-action: none`，原生滑条拖动不再被浏览器滚动/缩放手势中途抢走；
    - 灵动岛进度条触摸拖动跟踪起始 `pointerId`、拖动期间暂停宿主「移出即收起」兜底与岛窗口鼠标穿透判定（`pointerdown/up/cancel` 参与拖动锁），避免拖出边缘时胶囊收缩/穿透导致进度跳变；
@@ -119,7 +92,7 @@ Win10 相关配套修复：
 **处理**（`src/hooks/use-touch-edge-resize.ts` + `title-bar.tsx`）：
 
 - 标题栏顶部划出缩放命中带，**优先于标题栏拖窗**：触摸 14 CSS px（左右角 18px）、鼠标 5px（左右角 10px）；按钮 / 输入框 / 搜索框区域仍优先走原点击逻辑，不抢控件。
-- **触摸**：`startDragging` / `startResizeDragging` 都是 `WM_NCLBUTTONDOWN` 原生模态循环，只跟踪鼠标消息，触摸指针在 WebView2 中由 Chromium 持有，原生循环无法稳定跟随（与拖窗无效同因），因此走指针手动缩放：`pointerdown` 同步 `preventDefault`、记录 `screenX/screenY` 与起始外框矩形（`outerPosition` / `outerSize` / `currentMonitor().workArea` 并行取），`pointermove` 累加屏幕位移 × `devicePixelRatio`，rAF 合帧 + 单飞调用 Rust 命令 `set_main_window_outer_rect`（`SetWindowPos` 一次原子完成移动 + 改尺寸，避免 `setSize`+`setPosition` 两段 IPC 的闪跳）；限制最小 640×480（CSS px）并钳制在工作区内；缩放时设置 `ns-resize` / `nwse-resize` / `nesw-resize` 光标；最大化 / 全屏 / 最小化时忽略。
+- **触摸**：`startDragging` / `startResizeDragging` 都是 `WM_NCLBUTTONDOWN` 原生模态循环，只跟踪鼠标消息，触摸指针在 WebView2 中由 Chromium 持有，原生循环无法稳定跟随（与拖窗无效同因），因此走指针手动缩放：`pointerdown` 同步 `preventDefault`、记录 `screenX/screenY` 与起始外框矩形（`outerPosition` / `outerSize` / `currentMonitor().workArea` 并行取），`pointermove` 按起点计算屏幕位移并换算为物理像素，rAF 合帧 + 单飞调用 Rust 命令 `set_main_window_outer_rect`（`SetWindowPos` 一次原子完成移动 + 改尺寸，避免 `setSize`+`setPosition` 两段 IPC 的闪跳）；限制最小 640×480（CSS px）并钳制在工作区内；缩放时设置 `ns-resize` / `nwse-resize` / `nesw-resize` 光标；最大化 / 全屏 / 最小化时忽略。
 - **鼠标**：保持原行为——系统 `WM_NCHITTEST` 先接住时 DOM 收不到事件；若 DOM 收到（系统未拦截），窄带内调用 `startResizeDragging(North / NorthWest / NorthEast)` 走原生缩放而不是拖窗（`capabilities/default.json` 补 `core:window:allow-start-resize-dragging`）。
 
 ## 已知但尚未处理

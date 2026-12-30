@@ -360,6 +360,13 @@ export default function OverlayPanelPage() {
     };
   }, []);
 
+  // 竖排窗拖完会自动恢复穿透，按钮状态也要同步，避免下次点一下仍然拖不动。
+  useEffect(() => {
+    if (!isDragMode || settings.style !== "vertical_panel") return;
+    const off = listen("vertical-overlay-fixed", () => setIsDragMode(false));
+    return () => { void off.then((unlisten) => unlisten()); };
+  }, [isDragMode, settings.style]);
+
   // 悬窗硬件数据刷新：1s 一次 get_overlay_hardware_data（IPC）。
   // 交给 useVisibleInterval 调度：页面不可见时停表（用户看不到数值），
   // 切回来立刻刷新一次，避免看到暂停期间的陈旧数据。
@@ -496,6 +503,7 @@ export default function OverlayPanelPage() {
             isClosable: true,
           });
         } else {
+          await invoke("set_vertical_overlay_click_through", { enabled: true });
           setIsDragMode(false);
           toast({
             title: t("overlayPanel.positionSaved") || "位置已保存",

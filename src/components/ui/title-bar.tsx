@@ -8,14 +8,10 @@ import { useCallback, useState, useEffect, useRef } from "react";
 import { GlobalSearch } from "./global-search";
 import { CloseConfirmDialog } from "../CloseConfirmDialog";
 import { store } from "@/lib/store";
-import {
-  isTouchCompatMouseEvent,
-  useTouchDragWindow,
-} from "@/hooks/use-touch-drag-window";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 import {
   hitTestTopResizeEdge,
   TOP_RESIZE_DIRECTION,
-  useTopEdgeResize,
 } from "@/hooks/use-touch-edge-resize";
 
 export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
@@ -103,102 +99,55 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
     })();
   }, []);
 
-  /**
-   * 标题栏拖动。
-   *
-   * `startDragging()` 会让 Windows 进入**系统级模态拖动循环**：鼠标捕获从 WebView
-   * 转交 OS，直到松开左键才退出。原来的写法在 `mousedown` 里无条件调用它，带来两个问题：
-   *
-   * 1. **拖出窗口后松开**：鼠标移出窗口再松手时，WebView 可能收不到 `mouseup`，
-   *    而系统循环已经结束，前端却没有任何信号，表现为“窗口还黏在鼠标上”。
-   * 2. **快速点击误触发**：双击标题栏、或想点空白处却带了一两像素位移时，
-   *    也会进入模态拖动循环，与随后的点击事件互相干扰。
-   *
-   * 处理方式：按下后先不拖动，等指针**移动超过阈值**（4px）才启动系统拖动；
-   * 若 `mouseup` 先于阈值发生，就当作普通点击、完全不进入拖动循环。
-   * 这样既保留“按住就能拖”的手感，又不会为一次点击付出模态循环的代价。
-   */
-  const dragStateRef = useRef<{ x: number; y: number; started: boolean } | null>(null);
+  const { handlePointerDown: handleTouchDragStart, busy, touchDragStyle } = useTouchDragWindow();
+  const stopTracking = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopTracking.current?.(), []);
 
-  /** 结束本轮拖动跟踪，清理挂在 window 上的监听 */
-  const stopDragTracking = useCallback(() => {
-    dragStateRef.current = null;
-    window.removeEventListener("mousemove", handleDragMove, true);
-    window.removeEventListener("mouseup", handleDragUp, true);
-    // 函数声明提升让这两个引用始终指向同一份实现，无需 ref 间接层
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  function handleDragMove(e: MouseEvent) {
-    const state = dragStateRef.current;
-    if (!state || state.started) return;
-    if (Math.abs(e.clientX - state.x) < 4 && Math.abs(e.clientY - state.y) < 4) return;
-    state.started = true;
-    // 不 await：await 期间鼠标可能已松开，导致拖动不触发
-    getCurrentWindow()
-      .startDragging()
-      .catch(() => {
-        /* 拖动失败（如窗口不可移动）不应影响后续交互 */
-      })
-      .finally(stopDragTracking);
-  }
-
-  function handleDragUp() {
-    // 松手时还没越过阈值 → 这是一次点击，不进入拖动循环
-    stopDragTracking();
-  }
-
-  // 触摸拖窗：Windows 原生拖动循环只认鼠标消息，手指拖不动窗口，
-  // 这里改由前端跟踪 pointer 位移并直接 setPosition（详见该 hook 的说明）。
-  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow();
-  // 触摸顶部边缘缩放：Win10 无边框窗口顶部 inset 为 0，系统只剩一条
-  // 4~8px 的极窄热区，手指落在标题栏上会被判成拖窗；这里在顶部留一条
-  // 更厚、优先于拖窗的缩放命中带（触摸走指针手动缩放，鼠标走系统缩放）。
-  const { handleTouchResizePointerDown } = useTopEdgeResize();
-
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    // 只响应左键：右键/中键不应触发窗口拖动
-    if (e.button !== 0) return;
-    // 触摸结束后补发的兼容 mousedown 不应进入系统拖动循环（触摸走 useTouchDragWindow）
-    if (isTouchCompatMouseEvent(e)) return;
-    const target = e.target as HTMLElement;
-    if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
+  // 鼠标也从 pointerdown 进入，触摸结束后补发的 mousedown 无法再启动第二个拖动循环。
+  function handlePointerDown(e: React.PointerEvent) {
+    if (e.button !== 0 || (e.target as Element).closest('button, input, [role="search"]')) return;
+    const mouse = e.pointerType === "mouse";
+    const edge = isMaximized
+      ? null
+      : hitTestTopResizeEdge(e.clientX, e.clientY, window.innerWidth, !mouse);
+    if (!mouse) {
+      stopTracking.current?.();
+      if (!isMaximized) handleTouchDragStart(e, edge);
       return;
     }
-    // 顶部窄带：系统 WM_NCHITTEST 没先接住时，鼠标走原生缩放循环而不是拖窗
-    // （最大化状态下顶边不缩放，维持原行为）
-    if (!isMaximized) {
-      const topEdge = hitTestTopResizeEdge(e.clientX, e.clientY, window.innerWidth, false);
-      if (topEdge) {
-        e.preventDefault();
-        getCurrentWindow()
-          .startResizeDragging(TOP_RESIZE_DIRECTION[topEdge])
-          .catch(() => {
-            /* 缩放失败（如窗口不可缩放）不应影响后续交互 */
-          });
-        return;
-      }
+    if (busy()) return;
+    stopTracking.current?.();
+    if (edge) {
+      e.preventDefault();
+      void getCurrentWindow().startResizeDragging(TOP_RESIZE_DIRECTION[edge]).catch(() => {});
+      return;
     }
-    // 已在拖动中（系统循环进行时）不要重复进入
-    if (dragStateRef.current?.started) return;
 
-    dragStateRef.current = { x: e.clientX, y: e.clientY, started: false };
-    // 捕获阶段监听：即使鼠标移出窗口，只要事件仍派发到文档也能收到
-    window.addEventListener("mousemove", handleDragMove, true);
-    window.addEventListener("mouseup", handleDragUp, true);
-    // handleDragMove / handleDragUp 是稳定的函数声明；isMaximized 变化时需要
-    // 重新生成闭包，否则最大化后仍按「非最大化」去顶边缩放。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopDragTracking, isMaximized]);
-
-  useEffect(() => {
-    // 组件卸载时务必解绑，避免残留监听器在窗口销毁后继续持有闭包
-    return () => {
-      window.removeEventListener("mousemove", handleDragMove, true);
-      window.removeEventListener("mouseup", handleDragUp, true);
+    // 先等待 4px 位移以保留双击。离开窗口后丢失抬键事件时，不能凭下一次悬停触发拖动。
+    const { pointerId, screenX, screenY } = e;
+    const stop = () => {
+      window.removeEventListener("pointermove", move, { capture: true });
+      window.removeEventListener("pointerup", up, { capture: true });
+      window.removeEventListener("pointercancel", up, { capture: true });
+      window.removeEventListener("blur", stop);
+      stopTracking.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerType === "mouse" && ev.pointerId === pointerId) stop();
+    };
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerType !== "mouse" || ev.pointerId !== pointerId) return;
+      if (!(ev.buttons & 1)) return stop();
+      if (Math.max(Math.abs(ev.screenX - screenX), Math.abs(ev.screenY - screenY)) < 4) return;
+      stop();
+      void getCurrentWindow().startDragging().catch(() => {});
+    };
+    stopTracking.current = stop;
+    window.addEventListener("pointermove", move, { capture: true });
+    window.addEventListener("pointerup", up, { capture: true });
+    window.addEventListener("pointercancel", up, { capture: true });
+    window.addEventListener("blur", stop);
+  }
 
   const handleMinimize = async () => {
     try {
@@ -309,20 +258,7 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
         right={0}
         h="48px"
         zIndex={999}
-        onMouseDown={handleMouseDown}
-        // 触摸按下：顶部缩放命中带优先于拖窗（Win10 顶边无系统热区，
-        // 手指落点稍偏上就会落进标题栏 → 此前一律被当成移动窗口）
-        onPointerDown={(e) => {
-          const target = e.target as HTMLElement;
-          if (target.closest("button") || target.closest("input") || target.closest('[role="search"]')) {
-            return;
-          }
-          if (e.pointerType === "touch" && !isMaximized) {
-            const edge = hitTestTopResizeEdge(e.clientX, e.clientY, window.innerWidth, true);
-            if (edge && handleTouchResizePointerDown(e, edge)) return;
-          }
-          void handleTouchDragStart(e);
-        }}
+        onPointerDown={handlePointerDown}
         // touchAction: none 必须加，否则 WebView2 会把手指拖动当成滚动/缩放，
         // pointermove 直接被浏览器消费，窗口依然不动。
         style={{ touchAction: touchDragStyle.touchAction }}
@@ -344,7 +280,7 @@ export function TitleBar({ musicOnly = false }: { musicOnly?: boolean }) {
             gap={3}
             ml={musicOnly ? "16px" : navPosition === "top" ? "16px" : "112px"}
             transition="margin 0.4s cubic-bezier(0.4, 0, 0.2, 1)"
-            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
           >
             {/* 品牌图标：标题栏最左侧，配合全屏启动动画统一视觉标识。
                 纯播放器模式不显示品牌 Logo，避免遮挡播放器。 */}

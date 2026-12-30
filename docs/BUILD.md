@@ -13,6 +13,33 @@
 
 `monitor/` 的目标框架是 .NET Framework 4.8。若 `dotnet build` 报缺少 targeting pack，请安装 .NET Framework 4.8 Developer Pack，或安装 Visual Studio Build Tools 的“.NET Framework 4.8 SDK”组件。
 
+### Windows 双击编译
+
+首次构建先在仓库根目录执行 `npm ci`。之后双击根目录的 [build.bat](../build.bat)，即可依次构建前端、传感器监视器和 Rust Release 主程序。任一步失败都会停止，窗口会保留结果，按任意键关闭。命令行或自动化调用可用 `build.bat --no-pause`。
+
+- 主程序默认输出到 `C:\rust\target\release\neobox.exe`。脚本只编译，跳过便携目录和 ZIP，已有 `artifacts` 不受影响。
+- `CARGO_HOME` 和 `CARGO_TARGET_DIR` 默认分别为 `C:\rust\CARGO_HOME` 和 `C:\rust\target`，已有环境变量优先。
+- 仓库路径含中文时，脚本将本次编译所需的源码和资源复制到 `C:\rust\tmp` 下的独立临时目录，构建结束后自动清理。无需手动同步旧工作副本。
+
+### Windows 图形构建工作台
+
+双击根目录的 [build-gui.pyw](../build-gui.pyw) 可直接进入工作台，不打开控制台。再次双击会切回已有窗口。若系统未关联 `.pyw`，可用 [build-gui.bat](../build-gui.bat) 启动。需要带 Tkinter 的 Windows Python 3.10 或更高版本，无需安装第三方 Python 包。打开窗口不会执行编译。
+
+在左侧输入目录或点击「浏览」，确认后设置会自动保存到 `%LOCALAPPDATA%\NeoBox\BuildGUI\paths.json`。点击「恢复默认」可回到工作台所在仓库和 `C:\rust`。
+
+- **项目主目录** 应包含 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json`。版本号、源码、前端、监视器和便携版都取自这个目录。构建脚本由工作台提供。
+- **编译区** 用于存放 `CARGO_HOME`、`tmp` 和 `target`，主程序输出到该目录下的 `target\release\neobox.exe`。工作台按选择的编译区配置子进程，不修改系统环境变量。Windows GNU 工具链建议选择纯英文路径。
+
+1. 默认编译前端、监视器和 Rust Release 主程序。取消前两项中的任一项会复用已有文件，相应的源码修改不会进入本次构建。缺少可复用文件时界面会提示。
+2. 需要分发时勾选「打包便携版」，可另选「生成 ZIP」。每次打包使用独立的 `artifacts\gui-日期-时间-微秒\`，保留旧版产物。若中途停止打包，该目录可能只包含部分文件。
+3. 点击「开始编译」或按 F5。完成后点击「打开输出目录」。停止按钮只终止本次构建进程组，关闭正在构建的窗口时会先询问。
+
+CPU 为本次构建进程组占整机的比例，内存为进程组已提交的内存。界面还显示采样峰值和耗时。总进度与预计剩余时间均为估算，Cargo 提供任务计数时会显示实际完成数与总数。首次使用预设耗时，之后参考成功构建的分阶段耗时，分别记录 Rust 缓存存在和缺失的情况。记录保存在 `%LOCALAPPDATA%\NeoBox\BuildGUI\times.json`。
+
+日志只在窗口内保留最近 6,000 行。可筛选警告和错误、关闭自动滚动或按 Ctrl+S 导出全部保留的日志。工作台依赖 [build_gui.py](../build_gui.py)、[scripts/build_runner.py](../scripts/build_runner.py) 和 [scripts/build-portable.ps1](../scripts/build-portable.ps1)，请保持仓库目录结构。
+
+在仓库根目录运行 `python -B -m unittest -v scripts.test_build_gui` 可执行隔离测试。测试使用临时目录、模拟命令和隐藏窗口，不编译项目。
+
 ## 2. 前端
 
 ```bash

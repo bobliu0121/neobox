@@ -336,7 +336,14 @@ pub fn capture_current<R: Runtime>(app: &AppHandle<R>) {
     // 兜底：最大化瞬间 `is_maximized()` 可能还没返回 true（Resized 事件先到），
     // 此时 inner size 已经是最大化尺寸。若这个尺寸正好等于某块显示器，
     // 说明我们抓到的不是「普通状态」几何，直接丢弃，保留之前记录的正确值。
-    if looks_maximized(app, size.width, size.height) {
+    // 纯移动时尺寸没有变化，不必在每个 Moved 事件里重新枚举所有显示器。
+    // 尺寸变化（包括跨屏 DPI 切换）仍走完整检查。
+    let known_size = NORMAL_GEOMETRY
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|g| !g.maximized && g.width == size.width && g.height == size.height);
+    if !known_size && looks_maximized(app, size.width, size.height) {
         return;
     }
     if let Ok(mut slot) = NORMAL_GEOMETRY.lock() {
@@ -508,7 +515,22 @@ pub fn save_current_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-// ─────────────────────────── 触摸顶部边缘缩放 ───────────────────────────
+// ─────────────────────────── 触摸拖窗与顶部边缘缩放 ───────────────────────────
+
+/// 只移动发起手势的窗口。tao 的 set_outer_position 会重置最大化标记、
+/// 使用 SWP_ASYNCWINDOWPOS 并让整个窗口重绘。此处同步提交，前端等返回后
+/// 再发下一帧或保存位置，避免松手时仍有旧位置排队。
+#[tauri::command]
+pub fn move_touch_window(
+    window: tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    if !matches!(window.label(), "main" | "desktop-lyrics" | "vertical-overlay") {
+        return Err("该窗口不支持触摸拖动".into());
+    }
+    apply_touch_rect(window, x, y, None)
+}
 
 /// 主窗口顶部边缘触摸缩放：按**外框矩形**（物理像素）一次性完成移动 + 改尺寸。
 ///
@@ -529,36 +551,65 @@ pub fn set_main_window_outer_rect(
     if window.label() != "main" {
         return Err("set_main_window_outer_rect 仅允许主窗口调用".into());
     }
+    apply_touch_rect(window, x, y, Some((width, height)))
+}
+
+fn apply_touch_rect(
+    window: tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    size: Option<(u32, u32)>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             IsIconic, IsZoomed, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-            SWP_NOZORDER,
+            SWP_NOSIZE, SWP_NOZORDER,
         };
         let raw = window.hwnd().map_err(|e| e.to_string())?;
         let hwnd = HWND(raw.0);
-        if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
-            return Ok(());
+        if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+            || window.is_fullscreen().map_err(|e| e.to_string())?
+        {
+            return Err("当前窗口状态不允许移动或缩放".into());
         }
-        let w = width.max(MIN_VALID_WIDTH) as i32;
-        let h = height.max(MIN_VALID_HEIGHT) as i32;
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-        }
-        .map_err(|e| e.to_string())
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let (w, h) = match size {
+            Some((w, h)) => (
+                w.clamp(MIN_VALID_WIDTH, i32::MAX as u32) as i32,
+                h.clamp(MIN_VALID_HEIGHT, i32::MAX as u32) as i32,
+            ),
+            None => {
+                flags |= SWP_NOSIZE;
+                (0, 0)
+            }
+        };
+        // 歌词窗与鼠标 WM_MOVING 共用钳制逻辑，按当下的实际尺寸处理跨屏 DPI 变化。
+        let (x, y) = if window.label() == "desktop-lyrics" {
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: 0, top: 0, right: 0, bottom: 0,
+            };
+            unsafe {
+                if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd.0, &mut rect) == 0 {
+                    return Err("无法读取歌词窗口尺寸".into());
+                }
+                rect.right = x.checked_add(rect.right - rect.left).ok_or("无效的窗口横坐标")?;
+                rect.bottom = y.checked_add(rect.bottom - rect.top).ok_or("无效的窗口纵坐标")?;
+                rect.left = x;
+                rect.top = y;
+                crate::utils::cursor::clamp_rect_to_work_area(&mut rect);
+            }
+            (rect.left, rect.top)
+        } else {
+            (x, y)
+        };
+        unsafe { SetWindowPos(hwnd, HWND_TOP, x, y, w, h, flags) }
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, x, y, width, height);
+        let _ = (window, x, y, size);
         Ok(())
     }
 }

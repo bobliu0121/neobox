@@ -12,10 +12,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import {
-  isTouchCompatMouseEvent,
-  useTouchDragWindow,
-} from "@/hooks/use-touch-drag-window";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -276,16 +273,21 @@ export default function VerticalOverlayPage() {
   // 每秒 tick：驱动时间显示刷新
   const [, setTick] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
-  const win = getCurrentWindow();
+  const win = useRef(getCurrentWindow()).current;
   // 记录拖动过程中的最新窗口位置，避免 startDragging 返回后读取到旧坐标
   const movedPosRef = useRef<{ x: number; y: number } | null>(null);
-  // 触摸拖窗：原生拖动循环只认鼠标消息，触摸改用 pointer 跟踪 + setPosition
-  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow({
-    onDragEnd: (pos) => {
-      void persistPosition(pos.x, pos.y);
+  // 触摸移动提交完成后再读取实际位置，避免保存跨屏调整前的坐标。
+  const { handlePointerDown: handleTouchDragStart, busy, touchDragStyle } = useTouchDragWindow({
+    onDragEnd: async () => {
+      try {
+        const pos = await win.outerPosition();
+        await persistPosition(pos.x, pos.y);
+      } finally {
+        await invoke("set_vertical_overlay_click_through", { enabled: true }).catch(() => {});
+      }
     },
   });
-  const lastSaveRef = useRef(0);
+
   // 移动停止后的兜底保存定时器（拖动结束 → 立即关闭时防止最后一次位置丢失）
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -300,25 +302,22 @@ export default function VerticalOverlayPage() {
     }
   }, []);
 
-  // 监听窗口移动，拖动过程中实时保存位置（节流），保证不依赖 startDragging 结束后的捕获
+  // 鼠标进入系统循环后可能收不到 mouseup，停止移动后兜底保存。
+  // 触摸由 onDragEnd 统一保存，不在拖动期间反复改 settings.json。
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     (async () => {
       const off = await win.onMoved(({ payload }) => {
         if (disposed) return;
+        if (busy()) return;
         movedPosRef.current = { x: payload.x, y: payload.y };
-        const now = Date.now();
-        if (now - lastSaveRef.current > 300) {
-          lastSaveRef.current = now;
-          persistPosition(payload.x, payload.y);
-        }
         // 移动停止约 200ms 后兜底保存最终位置（配合 Rust 端关闭时保存，双保险）
         if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
         flushTimerRef.current = setTimeout(() => {
           flushTimerRef.current = null;
           const pos = movedPosRef.current;
-          if (pos) persistPosition(pos.x, pos.y);
+          if (pos && !busy()) persistPosition(pos.x, pos.y);
         }, 200);
       });
       // 注册可能在卸载/StrictMode cleanup 之后才 resolve：此时立刻注销，避免残留监听器。
@@ -330,7 +329,7 @@ export default function VerticalOverlayPage() {
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       unlisten?.();
     };
-  }, [win, persistPosition]);
+  }, [win, persistPosition, busy]);
 
   // 页面渲染完成后通知 Rust 端 show 窗口（避免加载时的白屏闪烁）
   useEffect(() => {
@@ -417,18 +416,19 @@ export default function VerticalOverlayPage() {
     invoke("set_vertical_overlay_click_through", { enabled: true }).catch(() => {});
   }, []);
 
-  // 窗口大小自适应：每次渲染后同步调整，确保绘制前窗口尺寸正确
+  // 硬件数据和时间每秒刷新。仅在内容尺寸改变时调整窗口，避免拖动中反复 set_size。
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    // 用 requestAnimationFrame 确保 DOM 布局已稳定
-    requestAnimationFrame(() => {
+    const observer = new ResizeObserver(() => {
       const height = el.scrollHeight;
       if (height > 0) {
         invoke("resize_vertical_overlay", { height }).catch(() => {});
       }
     });
-  });
+    observer.observe(el, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
 
   // 计算启用的项
   const enabledItems = settings.display_items.filter((i) => i.enabled);
@@ -458,15 +458,12 @@ export default function VerticalOverlayPage() {
         // 禁用浏览器默认触摸手势，否则手指拖动被当成滚动、面板不动
         touchAction: touchDragStyle.touchAction,
       }}
-      onPointerDown={(e) => void handleTouchDragStart(e)}
-      onMouseDown={(e) => {
-        e.preventDefault();
-        // 触摸按下时由 onPointerDown 接管，这里只处理鼠标，
-        // 否则手指按下也会调用原生拖动循环（对触摸无效，还会吞掉 pointer 事件）
+      onPointerDown={(e) => {
         if (e.button !== 0) return;
-        // 触摸结束后补发的兼容 mousedown 同样不能进入原生拖动
-        if (isTouchCompatMouseEvent(e)) return;
+        if (e.pointerType !== "mouse") return handleTouchDragStart(e);
+        if (busy()) return;
         // 发起 OS 级拖动（不依赖其返回时机，避免读到拖动前位置）
+        movedPosRef.current = null;
         win.startDragging().catch(() => {});
         // 拖动结束后（mouseup）保存最终位置
         const handleUp = async () => {

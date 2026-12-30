@@ -18,10 +18,7 @@ import { useCoarsePointer } from "@/hooks/use-coarse-pointer";
 import type { ControlAction } from "@/hooks/useDesktopLyricsSync";
 import { LyricsCanvas } from "@/components/desktop-lyrics/LyricsCanvas";
 import { LyricsControlBar } from "@/components/desktop-lyrics/LyricsControlBar";
-import {
-  isTouchCompatMouseEvent,
-  useTouchDragWindow,
-} from "@/hooks/use-touch-drag-window";
+import { useTouchDragWindow } from "@/hooks/use-touch-drag-window";
 import {
   startDragging,
   setIgnoreCursorEvents,
@@ -152,11 +149,10 @@ export default function DesktopLyricsPage() {
     enableUnlockHook();
 
     let active = true;
-    let intervalId: ReturnType<typeof setInterval>;
 
     // 每 200ms 轮询：光标在窗口内且未隐藏按钮 → 显示内嵌按钮并激活钩子拦截，
     // 否则隐藏；悬停态由光标是否落在按钮区域内决定
-    intervalId = setInterval(async () => {
+    const intervalId = setInterval(async () => {
       if (!active || !isLockedRef.current) return;
       try {
         // 隐藏解锁按钮开关开启时，强制隐藏，鼠标移入也不自动显示
@@ -221,25 +217,6 @@ export default function DesktopLyricsPage() {
     }
   }, []);
 
-  // 拖动窗口（未锁定时）
-  const handleMouseDown = useCallback(
-    (e: React.MouseEvent) => {
-      if (isLockedRef.current) return;
-      // 触摸结束后补发的兼容 mousedown 不应再走原生拖动（触摸由 useTouchDragWindow 接管）
-      if (isTouchCompatMouseEvent(e)) return;
-      // 仅在非控制栏区域触发拖动
-      // 控制栏内部会 stopPropagation，所以这里收到的都是背景区域
-      startDragging();
-      // 拖动结束后保存位置
-      const handleUp = () => {
-        saveWindowPosition();
-        window.removeEventListener("mouseup", handleUp);
-      };
-      window.addEventListener("mouseup", handleUp);
-    },
-    []
-  );
-
   // 控制指令
   const handleControl = useCallback(
     (action: ControlAction, value?: number) => {
@@ -259,17 +236,18 @@ export default function DesktopLyricsPage() {
   );
 
   // 窗口样式
-  // 触摸拖窗：Windows 原生拖动循环只认鼠标消息，手指拖不动窗口。
-  // 未锁定时由前端跟踪 pointer 位移直接移动窗口。
-  const { handlePointerDown: handleTouchDragStart, touchDragStyle } = useTouchDragWindow({
+  const { handlePointerDown: handleTouchDragStart, busy, touchDragStyle } = useTouchDragWindow({
     enabled: () => !isLockedRef.current,
-    // 鼠标路径由 Rust 侧 WM_MOVING 钩子钳制在工作区内，触摸路径需做同样的钳制
-    clampToWorkArea: true,
-    // 触摸拖动结束后与鼠标路径一致：先钳制回工作区再保存位置
-    onDragEnd: () => {
-      void saveWindowPosition();
-    },
+    onDragEnd: saveWindowPosition,
   });
+
+  function handlePointerDown(e: React.PointerEvent) {
+    if (isLockedRef.current || e.button !== 0) return;
+    if (e.pointerType !== "mouse") return handleTouchDragStart(e);
+    if (busy()) return;
+    void startDragging();
+    window.addEventListener("mouseup", saveWindowPosition, { once: true });
+  }
 
   const containerStyle: React.CSSProperties = {
     width: "100%",
@@ -301,8 +279,7 @@ export default function DesktopLyricsPage() {
         onMouseLeave={handleMouseLeave}
         onPointerEnter={handleMouseEnter}
         onPointerLeave={handleMouseLeave}
-        onMouseDown={handleMouseDown}
-        onPointerDown={(e) => void handleTouchDragStart(e)}
+        onPointerDown={handlePointerDown}
       >
         <span
           style={{
@@ -342,8 +319,7 @@ export default function DesktopLyricsPage() {
       onMouseLeave={handleMouseLeave}
       onPointerEnter={handleMouseEnter}
       onPointerLeave={handleMouseLeave}
-      onMouseDown={handleMouseDown}
-      onPointerDown={(e) => void handleTouchDragStart(e)}
+      onPointerDown={handlePointerDown}
     >
       <div
         style={{

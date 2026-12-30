@@ -1294,6 +1294,7 @@ pub fn run() {
             utils::sys_info::get_system_username,
             tray::minimize_to_tray,
             tray::show_window,
+            main_window::move_touch_window,
             main_window::set_main_window_outer_rect,
             tray::get_close_behavior,
             tray::set_close_behavior,

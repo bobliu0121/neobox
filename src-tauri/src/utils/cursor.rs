@@ -100,7 +100,7 @@ unsafe fn work_area_at(x: i32, y: i32) -> Option<windows_sys::Win32::Foundation:
 /// 交集永远 100%，目标显示器永远不变，窗口因此被钉在当前屏、永远无法拖到副屏。
 /// 这里改为按窗口各条边分别定位所在显示器，允许窗口跨屏。
 #[cfg(windows)]
-unsafe fn clamp_rect_to_work_area(rect: &mut windows_sys::Win32::Foundation::RECT) {
+pub(crate) unsafe fn clamp_rect_to_work_area(rect: &mut windows_sys::Win32::Foundation::RECT) {
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
     if w <= 0 || h <= 0 {
