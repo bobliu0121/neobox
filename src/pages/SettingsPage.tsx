@@ -79,6 +79,8 @@ import { LiquidGlassMenuItem } from "@/components/special/liquid-glass-menu-item
 import gplLicenseText from "@/assets/licenses/gpl-3.0.txt?raw";
 import apacheLicenseText from "@/assets/licenses/apache-2.0.txt?raw";
 import agplLicenseText from "@/assets/licenses/agpl-3.0.txt?raw";
+// 仓库根目录 LICENSE：完整 NeoBox 协议（GPL-3.0 全文 + 第三方组件与许可说明）
+import neoboxLicenseText from "../../LICENSE?raw";
 import { ThemeSwitch } from "@/components/special/theme-switch";
 import { CustomSelect } from "@/components/special/custom-select";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -2764,10 +2766,17 @@ function AboutSettings() {
     },
   ];
   // 「查看协议」弹窗：展示第三方 / 原始项目许可全文与说明
-  // nexbox: GPL-3.0（原始项目）/ zm: Apache-2.0 / cloudy: AGPL-3.0
-  const [licenseModal, setLicenseModal] = useState<"nexbox" | "zm" | "cloudy" | null>(null);
+  // full: NeoBox 完整协议（GPL-3.0 + 第三方说明）/ nexbox: GPL-3.0（原始项目）/
+  // zm: Apache-2.0 / cloudy: AGPL-3.0
+  const [licenseModal, setLicenseModal] = useState<"full" | "nexbox" | "zm" | "cloudy" | null>(null);
   const licenseModalInfo =
-    licenseModal === "nexbox"
+    licenseModal === "full"
+      ? {
+          title: t("settings.aboutSettings.licenseTitleNeoboxFull"),
+          desc: t("settings.aboutSettings.neoboxLicenseDesc"),
+          text: neoboxLicenseText,
+        }
+      : licenseModal === "nexbox"
       ? {
           title: t("settings.aboutSettings.licenseTitleNexbox"),
           desc: t("settings.aboutSettings.ackNexboxDesc"),
@@ -2804,7 +2813,7 @@ function AboutSettings() {
       } catch (e) {
         // 拿不到就回退到包版本，至少不会显示空白
         console.error("读取应用版本失败:", e);
-        if (!cancelled) setCurrentVersion("1.5.0");
+        if (!cancelled) setCurrentVersion("1.5.1");
       }
     })();
     return () => {
@@ -3289,9 +3298,19 @@ function AboutSettings() {
 
       {/* 鸣谢：NexBox 原始项目 + cloudy（音乐增强功能参考） */}
       <Box mb={4}>
-        <Text fontSize="md" fontWeight="bold" mb={3} color={titleColor}>
-          {t("settings.aboutSettings.acknowledgementsTitle")}
-        </Text>
+        <HStack mb={3} justify="space-between" align="center">
+          <Text fontSize="md" fontWeight="bold" color={titleColor}>
+            {t("settings.aboutSettings.acknowledgementsTitle")}
+          </Text>
+          <Button
+            size="xs"
+            variant="outline"
+            leftIcon={<LuShieldCheck size={14} />}
+            onClick={() => setLicenseModal("full")}
+          >
+            {t("settings.aboutSettings.viewNeoboxLicense")}
+          </Button>
+        </HStack>
         <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
           {acknowledgements.map((item) => (
             <LiquidGlassCard

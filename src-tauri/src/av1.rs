@@ -36,7 +36,7 @@ use crate::probe;
 /// 生成命令（需要 ffmpeg 带 libaom-av1）：
 /// `ffmpeg -f lavfi -i color=c=0x3b6ef5:s=160x90:r=30:d=0.5 -c:v libaom-av1
 ///  -cpu-used 8 -crf 40 -pix_fmt yuv420p -g 15 -an av1-probe.mp4`
-const PROBE_BYTES: &[u8] = include_bytes!("../resources/av1-probe.mp4");
+const PROBE_BYTES: &[u8] = include_bytes!("../assets/av1-probe.mp4");
 
 /// AV1 编码的 fourcc（MP4 stsd 中的样本描述类型）
 const AV1_TAG: &str = "av01";

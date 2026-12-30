@@ -9,6 +9,7 @@ param(
     [string]$OutputRoot = "",
     [switch]$SkipFrontend,
     [switch]$SkipMonitor,
+    [switch]$SkipRust,
     [switch]$SkipZip,
     [switch]$CompileOnly,
     [switch]$Gui,
@@ -86,8 +87,9 @@ if (-not $SkipMonitor) {
     }
 }
 
-Write-BuildProgress "rust"
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "src-tauri\target" }
+if (-not $SkipRust) {
+Write-BuildProgress "rust"
 $rustRoot = $Root
 $scratch = $null
 try {
@@ -124,6 +126,7 @@ try {
         $scratch.Name -match '^neobox-[0-9a-f]{32}$') {
         Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
     }
+}
 }
 
 $exe = Join-Path $targetRoot "release\neobox.exe"

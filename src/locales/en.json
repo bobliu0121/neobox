@@ -1472,6 +1472,9 @@
       "licenseTitleCloudy": "Third-Party License · Cloudy (AGPL-3.0)",
       "ackZmDesc": "LivePaper (zm): NeoBox's wallpaper module adapts its multi-monitor desktop-layer mounting, fullscreen/lock pause, scheduled switching, video cover capture and video optimization/repair from zm (Apache License 2.0), distributed here under GPL-3.0.",
       "ackZmLicense": "View license",
+      "viewNeoboxLicense": "View full NeoBox license",
+      "licenseTitleNeoboxFull": "NeoBox Full License (GPL-3.0 + third-party notices)",
+      "neoboxLicenseDesc": "NeoBox is released under GNU GPL v3.0; this includes the full GPL-3.0 text and copyright/license notices for third-party components (NexBox / LivePaper zm / Cloudy).",
       "licenseTitle": "Third-Party License · LivePaper (zm)",
       "licenseClose": "Close",
       "specialThanks": {

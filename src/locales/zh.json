@@ -1298,6 +1298,9 @@
       "licenseTitleCloudy": "第三方组件许可 · Cloudy (AGPL-3.0)",
       "ackZmDesc": "幻梦桌面 LivePaper（zm）：NeoBox 壁纸模块的多屏桌面层挂载、全屏/锁屏暂停、定时切换、视频封面抓帧与视频优化/修复等底层实现改编自 zm，遵循 Apache License 2.0，并按 GPL-3.0 发布。",
       "ackZmLicense": "查看协议",
+      "viewNeoboxLicense": "查看完整 NeoBox 协议",
+      "licenseTitleNeoboxFull": "NeoBox 完整协议（GPL-3.0 + 第三方组件说明）",
+      "neoboxLicenseDesc": "NeoBox 整体以 GNU General Public License v3.0（GPL-3.0）发布，包含 GPL-3.0 全文与第三方组件（NexBox / 幻梦桌面 LivePaper zm / Cloudy）的版权与许可说明。",
       "licenseTitle": "第三方组件许可 · 幻梦桌面 LivePaper (zm)",
       "licenseClose": "关闭",
       "specialThanks": {
